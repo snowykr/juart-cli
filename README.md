@@ -33,7 +33,7 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
   - Native Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
 - **Hardware**: Matching JTAG cable OS driver, running JTAG server, and an FPGA already configured with a JTAG UART design.
-  - `juart-cli` does **not** bundle vendor libraries, OS drivers, or bitstreams, and never programs or flashes the FPGA automatically.
+  - `juart-cli` does **not** bundle vendor libraries, OS drivers, or bitstreams, and expects an already configured FPGA. External commands or Tcl scripts you invoke run with your authority and are not sandboxed.
 
 ## Quick Start
 
@@ -133,7 +133,7 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `:s` / `:status` | Show connection state, mode, pending byte count, view, log, shell, and last error. |
 | `:i` / `:info` | Show driver, resolved target (`cable`, `device`, `instance`), state, and worker metadata. |
 | `:h` / `:help` | Display the in-terminal help summary. |
-| `:q` / `:quit`, `Ctrl+C` | Release resources, flush/stop any active log, and exit. |
+| `:q` / `:quit`, `Ctrl+C` | Release resources, flush/stop any active log, and exit. During a memory operation, `Ctrl+C` cancels that operation instead of quitting. |
 | `:hex <pairs>` | Send 1–4096 space-separated two-digit hex bytes (requires empty buffer and idle connection). |
 | `:view text\|hex` | Toggle RX display between sanitized ASCII text and uppercase hex bytes. |
 | `:log start <path>` | Create a new JSONL log file exclusively (quote paths containing spaces). |
@@ -146,6 +146,8 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `Tab`, `Up` / `Down` | Command completion and session-local command history (in command mode). |
 
 ## Memory Read/Write
+
+Linux memory operations require kernel **5.3 or newer** and working `pidfd_open` / `pidfd_send_signal` support; this capability is checked before launching a tool. Only one `juart` process may own hardware per OS account and state directory: a connected UART holds the shared lease until its worker is closed and reaped. Disconnect it before another process accesses memory.
 
 Memory commands require Quartus `quartus_stp` and teacher-supplied `memset.tcl` / `memget.tcl` in `--hdl-dir`; these external scripts are not bundled. The default directory is `/usr/local/lib/hdl`. For Windows Python, pass native Windows paths:
 
@@ -166,7 +168,7 @@ Use an exact, uniquely named memory instance, never wildcards, and a lowercase `
 :memget ram_inst "memory files/readback.hex"
 ```
 
-`:mset` and `:mget` are aliases. Choose a new output file for `:memget` / `:mget`; existing files are never overwritten. The safety guard permits only a single cable and a single FPGA matching the selected UART target, with a unique exact memory name. These commands do not program or flash the FPGA.
+`:mset` and `:mget` are aliases. Choose a new output file for `:memget` / `:mget`; existing files are never overwritten. The safety guard permits only a single cable and a single FPGA matching the selected UART target, with a unique exact memory name. `juart` does not itself request FPGA programming or flash writes. **External Tcl is trusted code, not sandboxed**: it runs with your authority and can program/flash hardware or launch other tools. Use only reviewed memory-only teacher scripts; the target guard does not restrict arbitrary script effects.
 
 The UART disconnects automatically before the tool runs. Only a previously connected UART is reconnected, after the tool has been safely terminated and reaped, even when the tool fails; otherwise it stays disconnected. Pending buffer input is preserved and never resent automatically. Tool output appears live in the terminal, with a combined stdout/stderr limit of 1 MiB and a 120-second timeout. Tool and reconnection failures are shown. The existing `:!` shell handoff remains available and still requires manual disconnection with `:d`.
 

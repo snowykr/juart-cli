@@ -1,8 +1,8 @@
-"""Fail-closed ownership of external memory tools (native Linux and Windows only).
+"""Fail-closed hardware leases and memory ownership (native Linux and Windows).
 
-The journal is evidence, not a PID kill list. Linux binds the directly exec'd
-native tool, not arbitrary descendants which deliberately escape its lifetime.
-The inherited lease also covers a launcher not yet registered in the journal.
+The memory journal is evidence, not a PID kill list. Linux binds the directly
+exec'd native tool, not descendants which deliberately escape its lifetime.
+The inherited lease covers unregistered launchers and journal-free UART workers.
 """
 
 from __future__ import annotations
@@ -20,7 +20,10 @@ from pathlib import Path
 
 from juart.backends.base import TransportError
 
-_RECOVERY = "Memory ownership is uncertain; stop the prior operation and retry explicit disconnect."
+_RECOVERY = (
+    "Hardware ownership is busy or uncertain; disconnect the owning juart session "
+    "and stop any prior operation before retrying :disconnect."
+)
 _PHASES = {
     "acquired",
     "launching",
@@ -135,7 +138,7 @@ def _validate(record: object) -> None:
     if record["phase"] in {"contained", "exec-pending", "running", "exec-failed"}:
         if record["child"] is None:
             raise ValueError("missing launcher identity")
-    expected_job = "Local\\juart-memory-" + record["operation"]
+    expected_job = "Global\\juart-memory-" + record["operation"]
     if record["job"] != (expected_job if record["platform"] == "win32" else None):
         raise ValueError("invalid job identity")
 
@@ -243,7 +246,7 @@ def _reserve(path: Path) -> _Lease:
     try:
         return _Lease(path.with_suffix(path.suffix + ".lock"))
     except OSError as exc:
-        raise _error("Memory operation is active or its lease cannot be acquired.") from exc
+        raise _error("Hardware is in use or its lease cannot be acquired.") from exc
 
 
 def _owned(path: Path, operation: str) -> dict:
@@ -251,6 +254,119 @@ def _owned(path: Path, operation: str) -> dict:
     if record is None or record["operation"] != operation:
         raise _error("Memory journal ownership changed.")
     return record
+
+
+def _helper_argv(module: str, lease: int) -> list[str]:
+    # Windows venv redirectors may retain inherited handles outside the real
+    # interpreter. The base executable and isolated script avoid that leak and
+    # never resolve helper imports through CWD, PYTHONPATH or site startup hooks.
+    interpreter = sys._base_executable if sys.platform == "win32" else sys.executable
+    return [
+        interpreter,
+        "-I",
+        "-S",
+        str(Path(__file__).resolve().with_name("_bootstrap.py")),
+        module,
+        str(lease),
+        "--",
+    ]
+
+
+def _close_handles(handles: list[int]) -> None:
+    while handles:
+        handle = handles[-1]
+        if sys.platform == "win32":
+            _windows().close(handle)
+        else:
+            os.close(handle)
+        handles.pop()
+
+
+def _require_linux_pidfds() -> None:
+    fd = None
+    try:
+        fd = os.pidfd_open(os.getpid())
+        signal.pidfd_send_signal(fd, 0)
+    except (AttributeError, OSError) as exc:
+        raise TransportError(
+            "Memory operations require Linux kernel >=5.3 and working pidfds "
+            "(pidfd_open and pidfd_send_signal must be permitted).",
+            code="release",
+        ) from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+class HardwareLease:
+    """Hardware exclusion without a memory journal or process-killing authority.
+
+    Call spawned() only once creation has resolved, and close() only after the
+    caller has waited/reaped every worker or discovery process using this lease.
+    The inherited worker copy protects hardware even if this parent dies.
+    """
+
+    def __init__(self, state_path: Path | None = None):
+        self.path = _state_path(state_path)
+        self._lease: _Lease | None = None
+        self._launch_handles: list[int] = []
+        self._process = None
+        self._spawn_pending = False
+        self._attempted = False
+        self._closed = False
+
+    def acquire(self) -> None:
+        if self._lease is not None or self._closed:
+            raise _error("Hardware lease cannot be reused.")
+        lease = _reserve(self.path)
+        try:
+            if _read(self.path) is not None:
+                raise _error("An unreconciled memory journal blocks hardware access.")
+            self._lease = lease
+        except BaseException:
+            lease.close()
+            raise
+
+    def launch_worker(self, env: dict) -> tuple[list[str], dict]:
+        if self._lease is None or self._attempted:
+            raise _error("Hardware lease is not ready to launch a worker.")
+        lease = self._lease.duplicate()
+        self._launch_handles.append(lease)
+        try:
+            kwargs: dict = {"env": env, "close_fds": True}
+            if sys.platform == "win32":
+                startup = subprocess.STARTUPINFO()
+                startup.lpAttributeList = {"handle_list": [lease]}
+                kwargs["startupinfo"] = startup
+            else:
+                kwargs["pass_fds"] = (lease,)
+            argv = _helper_argv("juart.backends._quartus_worker", lease)
+        except BaseException:
+            _close_handles(self._launch_handles)
+            raise
+        self._attempted = True
+        self._spawn_pending = True
+        return argv, kwargs
+
+    def spawned(self, process=None) -> None:
+        """Resolve creation (None means failure), closing parent duplicates."""
+        _close_handles(self._launch_handles)
+        if not self._spawn_pending:
+            return
+        self._spawn_pending = False
+        self._process = process
+
+    def close(self) -> None:
+        """Release only after the caller confirms worker/discovery wait/reap."""
+        if self._spawn_pending:
+            raise _error("Hardware worker spawn has not been adopted.")
+        if self._process is not None and self._process.returncode is None:
+            raise _error("Hardware worker has not been waited/reaped.")
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
+        self._process = None
+        self._closed = True
 
 
 class MemoryOwner:
@@ -271,6 +387,8 @@ class MemoryOwner:
     def acquire(self) -> None:
         if self._lease is not None or self._finished:
             raise _error("Memory owner cannot be reused.")
+        if sys.platform == "linux":
+            _require_linux_pidfds()
         lease = _reserve(self.path)
         try:
             if _read(self.path) is not None:
@@ -283,7 +401,9 @@ class MemoryOwner:
                 "owner": _identity(),
                 "child": None,
                 "phase": "acquired",
-                "job": "Local\\juart-memory-" + operation if sys.platform == "win32" else None,
+                # Global is visible across desktop/SSH logon sessions. Unlike
+                # global file mappings/symlinks, jobs need no SeCreateGlobalPrivilege.
+                "job": "Global\\juart-memory-" + operation if sys.platform == "win32" else None,
             }
             if sys.platform == "win32":
                 self._job = _windows().create_job(record["job"])
@@ -307,18 +427,7 @@ class MemoryOwner:
         self._launch_handles.append(lease)
         job = 0
         kwargs: dict = {"env": env, "close_fds": True}
-        interpreter = sys.executable
         if sys.platform == "win32":
-            # A venv python.exe may be a redirector that retains inherited job
-            # handles outside containment. Launch the real interpreter directly;
-            # explicitly expose this installation's package to that interpreter.
-            interpreter = sys._base_executable
-            package_parent = str(Path(__file__).resolve().parent.parent)
-            pythonpath = env.get("PYTHONPATH")
-            kwargs["env"] = {
-                **env,
-                "PYTHONPATH": package_parent + (os.pathsep + pythonpath if pythonpath else ""),
-            }
             assert self._job is not None
             job = _windows().duplicate(self._job)
             self._launch_handles.append(job)
@@ -329,9 +438,7 @@ class MemoryOwner:
             kwargs["pass_fds"] = (lease,)
         owner = record["owner"]
         launcher = [
-            interpreter,
-            "-m",
-            "juart._memory_child",
+            *_helper_argv("juart._memory_child", lease),
             str(self.path),
             self._operation,
             str(owner["pid"]),
@@ -368,13 +475,7 @@ class MemoryOwner:
             self._process = process
 
     def _close_launch_handles(self) -> None:
-        while self._launch_handles:
-            handle = self._launch_handles[-1]
-            if sys.platform == "win32":
-                _windows().close(handle)
-            else:
-                os.close(handle)
-            self._launch_handles.pop()
+        _close_handles(self._launch_handles)
 
     @property
     def started(self) -> bool:

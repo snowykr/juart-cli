@@ -17,7 +17,7 @@ Confirm the following before connecting to hardware:
 - [ ] **Quartus** (or **Quartus Programmer**) installed with its JTAG server and the OS driver matching your JTAG cable.
 - [ ] **FPGA already configured** with a JTAG UART design.
 
-> **Scope boundary**: `juart-cli` does **not** bundle vendor DLLs/shared libraries, cable OS drivers, or FPGA bitstreams, and never programs, resets, or flashes hardware on its own.
+> **Scope boundary**: `juart-cli` does **not** bundle vendor DLLs/shared libraries, cable OS drivers, or FPGA bitstreams, and expects an already configured FPGA. External commands and Tcl scripts run with your authority and can change hardware state; they are not sandboxed.
 
 ### 1.2 Project Installation & Local Smoke Check
 
@@ -209,7 +209,7 @@ Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores 
 | `:s` / `:status` | Print full status summary including `shell` and `last_error`. |
 | `:i` / `:info` | Print driver, resolved `cable` / `device` / `instance`, state, and worker PIDs. |
 | `:h` / `:help` | Print in-terminal command and keybinding help. |
-| `:q` / `:quit`, `Ctrl+C` | Release UART resources, discard pending buffer (with byte count notice), flush/stop logging, and exit. |
+| `:q` / `:quit`, `Ctrl+C` | Release UART resources, discard pending buffer (with byte count notice), flush/stop logging, and exit. During memory access, `Ctrl+C` cancels the operation without quitting. |
 | `:hex <pairs>` | Send 1–4096 space-separated two-digit hex bytes without appending CR/LF (requires empty buffer and idle connection). |
 | `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write memory from an existing input file with a lowercase `.mif` or `.hex` extension. Instance name must match exactly; no wildcards. |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | Dump/read back memory to a fresh output filename with a lowercase `.mif` or `.hex` extension; refuses an existing output file. Instance name must match exactly; no wildcards. |
@@ -304,7 +304,9 @@ Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclus
 
 ### SOP 4: Dump, Write, and Read Back In-System Memory
 
-These commands access memory in the **already loaded FPGA design**; they do not program the FPGA or write flash. They require a safely identified **single cable and single device matching the current UART target**, plus a **unique exact memory instance name**. Ambiguous/multiple targets or duplicate/missing instance names are rejected; specifying `--cable` / `--device` does not make an unsafe multi-target setup acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.
+Linux memory operations require kernel **5.3+** and usable `pidfd_open` / `pidfd_send_signal` calls. Capability checks reject unsupported or syscall-restricted environments before tool launch. A shared cross-process lease permits only one hardware-owning `juart` per OS account and state directory. A connected UART keeps that lease until its worker is closed and reaped; another CLI must wait for disconnection before memory access.
+
+With reviewed memory-only teacher scripts, these commands access memory in the **already loaded FPGA design** without requesting FPGA programming or flash writes. External Tcl runs with your full user authority and is **not sandboxed**: a configured script can program/flash hardware or execute other tools. The selection guard does not constrain arbitrary Tcl effects; inspect and trust the scripts before use. They require a safely identified **single cable and single device matching the current UART target**, plus a **unique exact memory instance name**. Ambiguous/multiple targets or duplicate/missing instance names are rejected; specifying `--cable` / `--device` does not make an unsafe multi-target setup acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.
 
 1. Complete the setup in §1.3. Identify the actual instance name (the example `RAM_A` is illustrative), prepare an existing input file, and create the destination directory. Extensions must be lowercase `.mif` or `.hex` (not `.MIF` / `.HEX`).
 2. Wait until UART transmission is idle: an active sender causes the memory command to be rejected, not queued.

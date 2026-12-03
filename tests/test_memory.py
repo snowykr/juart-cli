@@ -329,18 +329,19 @@ async def test_acquire_precedes_temporary_creation_and_spawn(configured, monkeyp
 
 
 @pytest.mark.parametrize("operation", ["discover", "list", "connect"])
-async def test_dirty_guard_blocks_direct_hardware_entry(configured, monkeypatch, operation):
+async def test_dirty_lease_blocks_direct_hardware_entry(configured, monkeypatch, operation):
     runner, _ = configured
     calls = []
 
-    def blocked():
-        calls.append("guard")
-        raise TransportError("dirty prior owner", code="release")
+    class BlockedLease:
+        def acquire(self):
+            calls.append("acquire")
+            raise TransportError("dirty prior owner", code="release")
 
     async def forbidden(*args, **kwargs):
         pytest.fail("Hardware subprocess started while memory ownership is dirty")
 
-    monkeypatch.setattr(quartus, "assert_hardware_clear", blocked)
+    monkeypatch.setattr(quartus, "HardwareLease", BlockedLease)
     monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", forbidden)
     transport = quartus.QuartusTransport(runner.root)
     with pytest.raises(TransportError, match="dirty prior owner"):
@@ -350,31 +351,42 @@ async def test_dirty_guard_blocks_direct_hardware_entry(configured, monkeypatch,
             await quartus.list_cables(runner.root)
         else:
             await quartus._discover(quartus._installation(runner.root), [], 1.0, owner=transport)
-    assert calls == ["guard"]
+    assert calls == ["acquire"]
     assert quartus.availability(runner.root)["available"]
 
 
-async def test_worker_launch_rechecks_dirty_guard_after_discovery(configured, monkeypatch):
+async def test_worker_launch_borrows_lease_reserved_before_discovery(configured, monkeypatch):
     runner, _ = configured
     checks = []
 
-    def guard():
-        checks.append("guard")
-        if len(checks) > 1:
-            raise TransportError("new dirty owner", code="release")
+    class Lease:
+        def acquire(self):
+            assert not checks, "Hardware lease must not be acquired reentrantly"
+            checks.append("acquire")
 
-    async def discover(*args, **kwargs):
+        def launch_worker(self, env):
+            checks.append("launch")
+            raise TransportError("worker launch rejected", code="worker")
+
+        def close(self):
+            checks.append("close")
+
+    async def discover(*args, owner, **kwargs):
+        assert isinstance(owner._lease, Lease)
+        checks.append("discovery")
         return f"1) {CABLE}\n"
 
     async def forbidden(*args, **kwargs):
-        pytest.fail("UART worker started after ownership became dirty")
+        pytest.fail("UART worker started after launch was rejected")
 
-    monkeypatch.setattr(quartus, "assert_hardware_clear", guard)
+    monkeypatch.setattr(quartus, "HardwareLease", Lease)
     monkeypatch.setattr(quartus, "_discover", discover)
     monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", forbidden)
-    with pytest.raises(TransportError, match="new dirty owner"):
-        await quartus.QuartusTransport(runner.root).connect(Target(CABLE, 1, 0))
-    assert checks == ["guard", "guard"]
+    transport = quartus.QuartusTransport(runner.root)
+    with pytest.raises(TransportError, match="worker launch rejected"):
+        await transport.connect(Target(CABLE, 1, 0))
+    assert checks == ["acquire", "discovery", "launch", "close"]
+    assert transport._lease is None
 
 
 async def test_success_waits_for_child_exit(configured, monkeypatch):

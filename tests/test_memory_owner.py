@@ -1,7 +1,9 @@
 """Ownership tests use Python sleepers, never Quartus or physical hardware."""
 
+import errno
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from juart import _bootstrap as bootstrap
 from juart import _memory_child as child
 from juart import _memory_owner as ownership
 from juart.backends.base import TransportError
@@ -50,6 +53,7 @@ def journal(monkeypatch, tmp_path):
                 locked.remove(self.path)
 
     monkeypatch.setattr(ownership, "_Lease", Lease)
+    monkeypatch.setattr(ownership, "_require_linux_pidfds", lambda: None)
     return tmp_path / "memory.json", identity, locked
 
 
@@ -95,8 +99,15 @@ def test_launch_contract_failed_spawn_closes_duplicates_and_is_not_started(journ
     owner = ownership.MemoryOwner(path)
     owner.acquire()
     argv, kwargs = owner.launch(["native", "argument with spaces"], {"ONLY": "value"})
-    assert argv[:3] == [sys.executable, "-m", "juart._memory_child"]
-    assert argv[3:8] == [str(path), ownership._read(path)["operation"], "123", "456", BOOT]
+    assert argv[:5] == [
+        sys.executable,
+        "-I",
+        "-S",
+        str(Path(ownership.__file__).resolve().with_name("_bootstrap.py")),
+        "juart._memory_child",
+    ]
+    assert argv[6] == "--"
+    assert argv[7:12] == [str(path), ownership._read(path)["operation"], "123", "456", BOOT]
     assert argv[-3:] == ["--", "native", "argument with spaces"]
     assert kwargs["env"] == {"ONLY": "value"}
     assert kwargs["close_fds"] is True
@@ -237,6 +248,242 @@ def test_reconcile_does_not_kill_a_reused_pid(journal, monkeypatch):
     signal.pidfd_send_signal.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "failure",
+    ["missing-open", "missing-send", "open-enosys", "open-eperm", "send-enosys", "send-eperm"],
+)
+def test_linux_pidfd_preflight_refuses_before_state_or_launch(monkeypatch, tmp_path, failure):
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    opener = Mock(return_value=901)
+    sender = Mock()
+    monkeypatch.setattr(os, "pidfd_open", opener, raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", sender, raising=False)
+    if failure == "missing-open":
+        monkeypatch.delattr(os, "pidfd_open")
+    elif failure == "missing-send":
+        monkeypatch.delattr(signal, "pidfd_send_signal")
+    else:
+        target, error = failure.split("-")
+        number = errno.ENOSYS if error == "enosys" else errno.EPERM
+        (opener if target == "open" else sender).side_effect = OSError(number, failure)
+    closed = []
+    monkeypatch.setattr(os, "close", closed.append)
+    reserve = Mock(side_effect=AssertionError("must not reserve before capability check"))
+    monkeypatch.setattr(ownership, "_reserve", reserve)
+    spawn = Mock(side_effect=AssertionError("must not launch without pidfds"))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    path = tmp_path / "absent" / "memory.json"
+    with pytest.raises(TransportError, match=r"Linux kernel >=5\.3 and working pidfds"):
+        ownership.MemoryOwner(path).acquire()
+    reserve.assert_not_called()
+    spawn.assert_not_called()
+    assert not path.parent.exists()
+    assert closed == ([901] if failure.startswith("send-") or failure == "missing-send" else [])
+
+
+def test_linux_pidfd_preflight_probes_self_and_closes_descriptor(monkeypatch):
+    opener, sender, close = Mock(return_value=901), Mock(), Mock()
+    monkeypatch.setattr(os, "pidfd_open", opener, raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", sender, raising=False)
+    monkeypatch.setattr(os, "close", close)
+    ownership._require_linux_pidfds()
+    opener.assert_called_once_with(os.getpid())
+    sender.assert_called_once_with(901, 0)
+    close.assert_called_once_with(901)
+
+
+def test_hardware_lease_excludes_memory_without_pidfds_or_journal(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(
+        ownership,
+        "_require_linux_pidfds",
+        Mock(side_effect=AssertionError("UART must not require pidfds")),
+    )
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    assert not path.exists()
+    with pytest.raises(TransportError, match="lease") as busy:
+        ownership.assert_hardware_clear()
+    assert "Hardware" in str(busy.value)
+    assert "disconnect the owning juart session" in str(busy.value)
+    assert ":disconnect" in str(busy.value)
+    with pytest.raises(TransportError, match="lease"):
+        ownership.reconcile()
+    lease.close()
+    assert not locked and not path.exists()
+    ownership.assert_hardware_clear()
+
+
+def test_hardware_lease_rejects_dirty_memory_journal(journal):
+    path, _, locked = journal
+    owner = ownership.MemoryOwner(path)
+    owner.acquire()
+    contents = path.read_bytes()
+    owner._lease.close()
+    owner._lease = None
+    with pytest.raises(TransportError, match="unreconciled"):
+        ownership.HardwareLease(path).acquire()
+    assert not locked and path.read_bytes() == contents
+
+
+def test_hardware_worker_spawn_and_reap_contract(journal):
+    path, _, locked = journal
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    argv, kwargs = lease.launch_worker({"PYTHONPATH": "untrusted", "OTHER": "preserved"})
+    assert argv[:5] == [
+        sys.executable,
+        "-I",
+        "-S",
+        str(Path(ownership.__file__).resolve().with_name("_bootstrap.py")),
+        "juart.backends._quartus_worker",
+    ]
+    descriptor = kwargs["pass_fds"][0]
+    assert argv[5:] == [str(descriptor), "--"]
+    assert kwargs["env"] == {"PYTHONPATH": "untrusted", "OTHER": "preserved"}
+    assert kwargs["close_fds"] is True
+    assert os.fstat(descriptor)
+    with pytest.raises(TransportError, match="adopted"):
+        lease.close()
+    process = SimpleNamespace(returncode=None)
+    lease.spawned(process)
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+    with pytest.raises(TransportError, match="waited/reaped"):
+        lease.close()
+    assert locked and not path.exists()
+    process.returncode = 0  # Caller has completed wait/reap.
+    lease.close()
+    lease.close()
+    assert not locked and not path.exists()
+    with pytest.raises(TransportError, match="reused"):
+        lease.acquire()
+
+
+def test_hardware_failed_spawn_releases_duplicate_but_retains_original(journal):
+    path, _, locked = journal
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    _, kwargs = lease.launch_worker({})
+    descriptor = kwargs["pass_fds"][0]
+    lease.spawned(None)
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+    assert locked and not path.exists()
+    lease.close()
+    assert not locked
+
+
+def test_windows_hardware_worker_uses_base_executable_and_inherited_lease(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    monkeypatch.setattr(ownership.sys, "executable", "venv-redirector-python")
+    monkeypatch.setattr(ownership.sys, "_base_executable", "actual-cpython")
+    monkeypatch.setattr(subprocess, "STARTUPINFO", SimpleNamespace, raising=False)
+    windows = SimpleNamespace(close=Mock(side_effect=os.close))
+    monkeypatch.setattr(ownership, "_windows", lambda: windows)
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    environment = {"PYTHONPATH": "attacker-path"}
+    argv, kwargs = lease.launch_worker(environment)
+    assert argv[:3] == ["actual-cpython", "-I", "-S"]
+    assert kwargs["env"] == environment
+    handles = kwargs["startupinfo"].lpAttributeList["handle_list"]
+    assert handles == [int(argv[5])]
+    assert "pass_fds" not in kwargs and kwargs["close_fds"] is True
+    lease.spawned(None)
+    windows.close.assert_called_once_with(handles[0])
+    lease.close()
+    assert not path.exists() and not locked
+
+
+@pytest.mark.parametrize("module", ["juart._memory_child", "juart.backends._quartus_worker"])
+def test_bootstrap_forwards_exact_arguments_and_marks_lease_non_inheritable(
+    journal, monkeypatch, module
+):
+    path, _, _ = journal
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    argv, kwargs = lease.launch_worker({})
+    descriptor = kwargs["pass_fds"][0]
+    os.set_inheritable(descriptor, True)
+    forwarded = ["argument with spaces", "", "--", "λ"]
+    helper_sys = SimpleNamespace(
+        flags=SimpleNamespace(isolated=1, no_site=1),
+        path=sys.path.copy(),
+        argv=[argv[3], module, str(descriptor), "--", *forwarded],
+        platform="linux",
+    )
+    monkeypatch.setattr(bootstrap, "sys", helper_sys)
+    observations = []
+
+    def run(name, *, run_name):
+        observations.append(
+            (name, run_name, helper_sys.argv.copy(), os.get_inheritable(descriptor))
+        )
+
+    monkeypatch.setattr(bootstrap.runpy, "run_module", run)
+    try:
+        bootstrap.main()
+        assert observations == [(module, "__main__", [module, *forwarded], False)]
+        assert helper_sys.path[0] == str(Path(bootstrap.__file__).resolve().parent.parent)
+    finally:
+        lease.spawned(None)
+        lease.close()
+
+
+def test_bootstrap_windows_marks_lease_handle_non_inheritable_before_import(monkeypatch):
+    steps = []
+    helper_sys = SimpleNamespace(
+        flags=SimpleNamespace(isolated=1, no_site=1),
+        path=sys.path.copy(),
+        argv=["bootstrap", "juart.backends._quartus_worker", "701", "--"],
+        platform="win32",
+    )
+    monkeypatch.setattr(bootstrap, "sys", helper_sys)
+    monkeypatch.setattr(
+        os,
+        "set_handle_inheritable",
+        lambda handle, value: steps.append((handle, value)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        bootstrap.runpy,
+        "run_module",
+        lambda module, **kwargs: steps.append((module, kwargs["run_name"])),
+    )
+    bootstrap.main()
+    assert steps == [(701, False), ("juart.backends._quartus_worker", "__main__")]
+
+
+@pytest.mark.parametrize(
+    ("isolated", "no_site", "args"),
+    [
+        (0, 1, ["juart._memory_child", "1", "--"]),
+        (1, 0, ["juart._memory_child", "1", "--"]),
+        (1, 1, ["attacker_module", "1", "--"]),
+        (1, 1, ["juart.cli", "1", "--"]),
+        (1, 1, ["juart._memory_child", "1"]),
+        (1, 1, ["juart._memory_child", "1", "wrong"]),
+    ],
+)
+def test_bootstrap_refuses_nonisolated_or_nonwhitelisted_entry(
+    monkeypatch, isolated, no_site, args
+):
+    monkeypatch.setattr(
+        bootstrap,
+        "sys",
+        SimpleNamespace(
+            flags=SimpleNamespace(isolated=isolated, no_site=no_site), argv=["bootstrap", *args]
+        ),
+    )
+    run = Mock(side_effect=AssertionError("untrusted module must not import"))
+    monkeypatch.setattr(bootstrap.runpy, "run_module", run)
+    with pytest.raises(SystemExit, match="Invalid private isolated helper"):
+        bootstrap.main()
+    run.assert_not_called()
+
+
 def test_linux_identity_compares_boot_and_birth(monkeypatch):
     monkeypatch.setattr(ownership.sys, "platform", "linux")
     expected = {"pid": 123, "start": "456", "boot": BOOT}
@@ -367,19 +614,24 @@ def test_windows_job_handle_contract_and_uncertain_release(journal, monkeypatch)
     monkeypatch.setattr(ownership.sys, "_base_executable", "actual-cpython")
     owner = ownership.MemoryOwner()
     owner.acquire()
+    record = ownership._read(path)
+    assert record["job"] == "Global\\juart-memory-" + record["operation"]
+    windows.create_job.assert_called_once_with(record["job"])
     environment = {"PYTHONPATH": "existing-import-path", "OTHER": "retained"}
     argv, kwargs = owner.launch(["native"], environment)
-    assert argv[:3] == ["actual-cpython", "-m", "juart._memory_child"]
-    package_parent = str(Path(ownership.__file__).resolve().parent.parent)
-    assert kwargs["env"] == {
-        "PYTHONPATH": package_parent + os.pathsep + "existing-import-path",
-        "OTHER": "retained",
-    }
+    assert argv[:5] == [
+        "actual-cpython",
+        "-I",
+        "-S",
+        str(Path(ownership.__file__).resolve().with_name("_bootstrap.py")),
+        "juart._memory_child",
+    ]
+    assert kwargs["env"] == environment
     assert environment == {"PYTHONPATH": "existing-import-path", "OTHER": "retained"}
     handles = kwargs["startupinfo"].lpAttributeList["handle_list"]
     lease = handles[0]
     assert handles == [lease, 701]
-    assert argv[9] == "701"
+    assert argv[13] == "701"
     assert kwargs["close_fds"] is True and "pass_fds" not in kwargs
 
     # Fake Win32 close must actually close the mocked POSIX lease duplicate.
@@ -426,9 +678,27 @@ def test_windows_reconcile_only_terminates_dead_owners_named_job(journal, monkey
     windows.open_job.assert_not_called()
     monkeypatch.setattr(ownership, "_alive", lambda value: False)
     assert ownership.reconcile()
+    assert record["job"] == "Global\\juart-memory-" + record["operation"]
     windows.open_job.assert_called_once_with(record["job"])
     windows.terminate.assert_called_once_with(701)
     windows.close.assert_any_call(701)
+
+
+def test_windows_journal_rejects_session_local_job_namespace(journal, monkeypatch):
+    path, identity, _ = journal
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    identity["boot"] = ""
+    windows = SimpleNamespace(
+        create_job=Mock(return_value=700), close=Mock(), active=Mock(return_value=0)
+    )
+    monkeypatch.setattr(ownership, "_windows", lambda: windows)
+    owner = ownership.MemoryOwner(path)
+    owner.acquire()
+    record = ownership._read(path)
+    record["job"] = "Local\\juart-memory-" + record["operation"]
+    with pytest.raises(ValueError, match="invalid job identity"):
+        ownership._validate(record)
+    owner.finish()
 
 
 def test_launcher_parent_mismatch_never_invokes_native(journal, monkeypatch):
@@ -442,7 +712,7 @@ def test_launcher_parent_mismatch_never_invokes_native(journal, monkeypatch):
         child.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(prctl=Mock(return_value=0))
     )
     monkeypatch.setattr(child, "_parent", Mock(side_effect=RuntimeError("lost owner")))
-    assert child.main(argv[3:]) == 125
+    assert child.main(argv[7:]) == 125
     exec_native.assert_not_called()
     assert ownership._read(path)["phase"] == "exec-failed"
     # A resolved real child, not a failed spawn, wrote the failure evidence.
@@ -487,18 +757,36 @@ if str(mode) == "venv":
     assert not os.path.samefile(sys.executable, sys._base_executable)
 owner = MemoryOwner(state)
 owner.acquire()
-code = "import json,sys,time; from pathlib import Path; from juart._memory_owner import _identity; assert sys.stdin.read() == ''; Path(sys.argv[1]).write_text(json.dumps(_identity())); time.sleep(60)"
+code = r'''
+import ctypes, json, os, sys, time
+from pathlib import Path
+assert sys.stdin.read() == ''
+if sys.platform == "win32":
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    birth = kernel.GetProcessTimes
+    birth.restype = w.BOOL
+    birth.argtypes = [w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)]
+    times = [w.FILETIME() for _ in range(4)]
+    assert birth(ctypes.c_void_p(-1), *(ctypes.byref(value) for value in times))
+    identity = {"pid": os.getpid(), "start": str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime), "boot": ""}
+else:
+    fields = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()
+    identity = {"pid": os.getpid(), "start": fields[19], "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+Path(sys.argv[1]).write_text(json.dumps(identity))
+time.sleep(60)
+'''
 if str(mode) == "lost-cleanup":
     code = "pass"
 environment = dict(os.environ)
 if str(mode) == "venv":
-    # The base launcher must import this installation even without an existing
-    # PYTHONPATH or the venv's site-packages in its interpreter search path.
+    # The isolated bootstrap must import this installation even without an
+    # existing PYTHONPATH or the venv's site-packages in its search path.
     environment.pop("PYTHONPATH", None)
 argv, kwargs = owner.launch([sys.executable, "-c", code, str(tool_marker)], environment)
 if str(mode) == "delayed":
-    wrapper = "import runpy,sys,time; from pathlib import Path; Path(sys.argv[1]).write_text('ready'); deadline=time.monotonic()+8\nwhile not Path(sys.argv[2]).exists() and time.monotonic()<deadline: time.sleep(.01)\nsys.argv=['juart._memory_child',*sys.argv[3:]]; runpy.run_module('juart._memory_child',run_name='__main__')"
-    argv = [sys.executable, "-c", wrapper, str(ready), str(release), *argv[3:]]
+    wrapper = "import runpy,sys,time; from pathlib import Path; Path(sys.argv[1]).write_text('ready'); deadline=time.monotonic()+8\nwhile not Path(sys.argv[2]).exists() and time.monotonic()<deadline: time.sleep(.01)\nsys.argv=sys.argv[3:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+    argv = [*argv[:3], "-c", wrapper, str(ready), str(release), *argv[3:]]
 process = subprocess.Popen(argv, **kwargs)
 owner.spawned(process)
 if str(mode) == "venv":
@@ -567,6 +855,206 @@ def _fresh_gate(env):
     )
     assert result.returncode != 0
     assert b"unreconciled" in result.stderr or b"lease" in result.stderr
+
+
+def _hostile_imports(directory, environment):
+    cwd, pythonpath = directory / "attacker cwd", directory / "attacker pythonpath"
+    markers = []
+    for root in (cwd, pythonpath):
+        package = root / "juart"
+        package.mkdir(parents=True)
+        marker = root / "executed"
+        markers.append(marker)
+        payload = (
+            f"from pathlib import Path; Path({str(marker)!r}).write_text('unsafe import'); "
+            "raise RuntimeError('attacker import executed')"
+        )
+        (package / "__init__.py").write_text(payload)
+        (root / "sitecustomize.py").write_text(payload)
+        (root / "usercustomize.py").write_text(payload)
+        (root / "attacker.pth").write_text("import sitecustomize\n")
+    return cwd, {**environment, "PYTHONPATH": str(pythonpath)}, markers
+
+
+def _bootstrap_layout(argv, directory, layout):
+    if layout == "installed":
+        # A wheel installs this same self-contained package tree, without the
+        # source checkout or its PYTHONPATH. No build tooling is used here.
+        installed = directory / "installed site-packages" / "juart"
+        shutil.copytree(
+            Path(ownership.__file__).resolve().parent,
+            installed,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        argv[3] = str(installed / "_bootstrap.py")
+    return argv
+
+
+@pytest.mark.skipif(not NATIVE, reason="native Windows/Linux only")
+@pytest.mark.parametrize("layout", ["source", "installed"])
+def test_native_memory_bootstrap_ignores_attacker_imports_and_preserves_native_args(
+    native_state, layout
+):
+    path, environment, directory = native_state
+    cwd, environment, markers = _hostile_imports(directory, environment)
+    arguments = ["relative/file name", "", "--", "UTF-8 λ"]
+    code = "import json,os,sys; print(json.dumps([os.getcwd(),sys.argv[1:]]))"
+    # The fake native tool is isolated independently: this regression tests our
+    # private bootstrap, not a sandbox for arbitrary external tools or Tcl.
+    native = [sys._base_executable, "-I", "-S", "-c", code, *arguments]
+    owner = ownership.MemoryOwner(path)
+    owner.acquire()
+    argv, kwargs = owner.launch(native, environment)
+    argv = _bootstrap_layout(argv, directory, layout)
+    process = subprocess.Popen(
+        argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs
+    )
+    owner.spawned(process)
+    try:
+        output, errors = process.communicate(timeout=8)
+        assert process.returncode == 0, errors.decode()
+        assert json.loads(output) == [str(cwd), arguments]
+        assert owner.started
+        assert not any(marker.exists() for marker in markers)
+    finally:
+        if process.poll() is None:
+            owner.terminate()
+            process.wait(timeout=8)
+        owner.finish()
+        process.stdout.close()
+        process.stderr.close()
+
+
+@pytest.mark.skipif(not NATIVE, reason="native Windows/Linux only")
+@pytest.mark.parametrize("layout", ["source", "installed"])
+def test_native_uart_worker_lease_and_isolated_bootstrap(native_state, layout):
+    path, environment, directory = native_state
+    cwd, environment, markers = _hostile_imports(directory, environment)
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    argv, kwargs = lease.launch_worker(environment)
+    argv = _bootstrap_layout(argv, directory, layout)
+    process = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **kwargs,
+    )
+    lease.spawned(process)
+    try:
+        assert not path.exists()
+        for action in (ownership.assert_hardware_clear, ownership.reconcile):
+            with pytest.raises(TransportError, match="lease"):
+                action()
+        with pytest.raises(TransportError, match="lease"):
+            ownership.MemoryOwner(path).acquire()
+        with pytest.raises(TransportError, match="waited/reaped"):
+            lease.close()
+        if sys.platform == "linux":
+            descriptor = int(argv[5])
+
+            def protected():
+                info = Path(f"/proc/{process.pid}/fdinfo/{descriptor}")
+                try:
+                    flags = next(
+                        line.split()[1]
+                        for line in info.read_text().splitlines()
+                        if line.startswith("flags:")
+                    )
+                except FileNotFoundError:
+                    return False
+                return bool(int(flags, 8) & os.O_CLOEXEC)
+
+            _until(protected)
+            assert os.readlink(f"/proc/{process.pid}/fd/{descriptor}") == str(
+                path.with_suffix(".json.lock")
+            )
+        # A disconnected protocol request exercises trusted worker imports but
+        # never loads a vendor DLL or touches hardware.
+        output, errors = process.communicate(b'{"id":7,"op":"read","length":1}\n', timeout=8)
+        assert process.returncode == 0, errors.decode()
+        response = json.loads(output)
+        assert response["id"] == 7 and response["error"]["code"] == "closed"
+        assert not any(marker.exists() for marker in markers)
+        # Parent retains the original lease even after worker rundown.
+        with pytest.raises(TransportError, match="lease"):
+            ownership.assert_hardware_clear()
+    finally:
+        if process.poll() is None:
+            process.kill()  # Retained Popen identity; HardwareLease never kills.
+            process.wait(timeout=8)
+        lease.close()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            stream.close()
+    ownership.assert_hardware_clear()
+    assert ownership.reconcile() is None and not path.exists()
+
+
+_HARDWARE_OWNER_SCRIPT = r"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+from juart._memory_owner import HardwareLease, _identity
+state, ready = map(Path, sys.argv[1:])
+lease = HardwareLease(state)
+lease.acquire()
+argv, kwargs = lease.launch_worker(dict(os.environ))
+process = subprocess.Popen(argv, stdin=sys.stdin, stdout=subprocess.DEVNULL, **kwargs)
+lease.spawned(process)
+ready.write_text(json.dumps(_identity(process.pid)))
+process.wait(timeout=20)
+lease.close()
+"""
+
+
+@pytest.mark.skipif(not NATIVE, reason="native Windows/Linux only")
+def test_native_uart_worker_retains_lease_after_cli_parent_death(native_state):
+    path, environment, directory = native_state
+    ready = directory / "uart-ready"
+    process = subprocess.Popen(
+        [sys._base_executable, "-c", _HARDWARE_OWNER_SCRIPT, str(path), str(ready)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=environment,
+    )
+    try:
+        _until(ready.exists)
+        worker = json.loads(ready.read_text())
+        assert ownership._alive(worker)
+        assert not path.exists()
+        with pytest.raises(TransportError, match="lease"):
+            ownership.MemoryOwner(path).acquire()
+        process.kill()
+        process.wait(timeout=8)
+        assert ownership._alive(worker)
+        # The test's writer keeps worker stdin open even after its CLI dies.
+        with pytest.raises(TransportError, match="lease"):
+            ownership.MemoryOwner(path).acquire()
+        with pytest.raises(TransportError, match="lease"):
+            ownership.reconcile()
+        process.stdin.close()  # EOF asks the real worker to exit normally.
+        _until(lambda: not ownership._alive(worker))
+
+        def released():
+            try:
+                ownership.assert_hardware_clear()
+                return True
+            except TransportError:
+                return False
+
+        _until(released)
+        owner = ownership.MemoryOwner(path)
+        owner.acquire()
+        owner.finish()
+        assert ownership.reconcile() is None
+    finally:
+        process.stdin.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=8)
+        process.stderr.close()
 
 
 @pytest.mark.skipif(not NATIVE, reason="native Windows/Linux only")

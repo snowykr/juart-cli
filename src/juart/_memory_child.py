@@ -1,4 +1,4 @@
-"""Private fail-closed launcher. Never invoke a native tool before containment."""
+"""Private bootstrap-launched helper. Never execute native tools before containment."""
 
 from __future__ import annotations
 
@@ -78,8 +78,9 @@ def _linux(path: Path, operation: str, expected: dict, lease: int, argv: list[st
     if _linux_process(os.getpid())[2] != expected["pid"]:
         raise RuntimeError("unexpected memory child parent")
     record = _register(path, operation, expected)
-    # Registration is durable before relinquishing the startup lease at exec.
-    # Native forked daemons must not retain the application's coordination lock.
+    # The isolated bootstrap already made the startup lease non-inheritable.
+    # Keep that invariant here too: registration is durable before exec closes
+    # it, and native forked daemons must not retain the coordination lock.
     os.set_inheritable(lease, False)
     with open(os.devnull, "rb") as null:
         os.dup2(null.fileno(), 0)

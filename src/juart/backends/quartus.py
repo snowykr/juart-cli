@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from juart._memory_owner import assert_hardware_clear
+from juart._memory_owner import HardwareLease
 
 from .base import Target, TransportError
 
@@ -107,6 +107,7 @@ def _environment(installation: Installation) -> dict[str, str]:
 
 
 _DISCOVERY_OUTPUT_LIMIT = 1024 * 1024
+_SPAWN_RELEASE_TIMEOUT = 1.0
 
 _CABLE = re.compile(r"^\s*\d+\)\s+(.+?)\s*$")
 _DEVICE = re.compile(r"^ {2}([0-9a-fA-F]{8})\s+[ !]\s*(.*)$")
@@ -203,15 +204,46 @@ async def _discover(
     *,
     owner: "QuartusTransport",
 ) -> str:
-    assert_hardware_clear()
-    process = await asyncio.create_subprocess_exec(
-        str(installation.jtagconfig),
-        *arguments,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_environment(installation),
+    if owner._discovery_process is not None or owner._discovery_spawn is not None:
+        raise TransportError(
+            "A Quartus discovery process is still owned; retry disconnect.", code="release"
+        )
+    temporary = owner._lease is None
+    if temporary:
+        owner._acquire_lease()
+    try:
+        return await _discover_owned(installation, arguments, timeout, owner=owner)
+    finally:
+        if temporary and owner._discovery_process is None and owner._discovery_spawn is None:
+            owner._close_lease()
+
+
+async def _discover_owned(
+    installation: Installation,
+    arguments: list[str],
+    timeout: float,
+    *,
+    owner: "QuartusTransport",
+) -> str:
+    owner._discovery_spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            str(installation.jtagconfig),
+            *arguments,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_environment(installation),
+        )
     )
-    owner._discovery_process = process
+    try:
+        await asyncio.shield(owner._discovery_spawn)
+        owner._adopt_spawn(discovery=True)
+    except BaseException:
+        await owner._resolve_spawn(discovery=True)
+        if owner._discovery_process is not None:
+            await _reap(owner._discovery_process)
+            owner._discovery_process = None
+        raise
+    process = owner._discovery_process
     captured = 0
     overflow = False
 
@@ -365,6 +397,9 @@ class QuartusTransport:
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._discovery_process: asyncio.subprocess.Process | None = None
+        self._worker_spawn: asyncio.Task | None = None
+        self._discovery_spawn: asyncio.Task | None = None
+        self._lease: HardwareLease | None = None
         self._selected: Target | None = None
         self._connected = False
         self._sequence = 0
@@ -378,16 +413,66 @@ class QuartusTransport:
             **asdict(self._selected or Target()),
             "root": self.root,
             "worker_pid": self._process.pid if self._process is not None else None,
+            "lease_owned": self._lease is not None,
             "discovery_pid": (
                 self._discovery_process.pid if self._discovery_process is not None else None
             ),
         }
 
-    def _worker_argv(self) -> list[str]:
-        return [sys.executable, "-m", "juart.backends._quartus_worker"]
+    def _acquire_lease(self) -> None:
+        lease = HardwareLease()
+        lease.acquire()
+        self._lease = lease
+
+    def _close_lease(self) -> None:
+        if self._lease is not None:
+            try:
+                self._lease.close()
+            except OSError as exc:
+                raise TransportError(
+                    "Cannot release the Quartus hardware lease; retry disconnect.", code="release"
+                ) from exc
+            self._lease = None
+
+    def _adopt_spawn(self, *, discovery: bool) -> None:
+        attribute = "_discovery_spawn" if discovery else "_worker_spawn"
+        task = getattr(self, attribute)
+        if task is None:
+            return
+        failed = task.cancelled() or task.exception() is not None
+        process = None if failed else task.result()
+        if discovery:
+            self._discovery_process = process
+        else:
+            self._process = process
+            try:
+                self._lease.spawned(process)
+            except OSError as exc:
+                raise TransportError(
+                    "Cannot release Quartus worker launch handles; retry disconnect.",
+                    code="release",
+                ) from exc
+        # Keep the task until parent launch handles have also been released.
+        setattr(self, attribute, None)
+
+    async def _resolve_spawn(self, *, discovery: bool) -> None:
+        task = self._discovery_spawn if discovery else self._worker_spawn
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), _SPAWN_RELEASE_TIMEOUT)
+        except BaseException as exc:
+            if not task.done():
+                raise TransportError(
+                    "Cannot confirm Quartus process creation; retry disconnect.", code="release"
+                ) from exc
+            # Failed creation has no child; still close inherited launch duplicates.
+        self._adopt_spawn(discovery=discovery)
 
     async def _stop(self) -> None:
         self._connected = False
+        await self._resolve_spawn(discovery=True)
+        await self._resolve_spawn(discovery=False)
         discovery = self._discovery_process
         if discovery is not None:
             await _reap(discovery)
@@ -398,6 +483,7 @@ class QuartusTransport:
             await _reap(process)
             if self._process is process:
                 self._process = None
+        self._close_lease()
 
     async def _rpc(self, operation: str, *, timeout: float | None = None, **fields: Any) -> Any:
         process = self._process
@@ -491,9 +577,9 @@ class QuartusTransport:
             self._connecting = asyncio.current_task()
             try:
                 await self._stop()
-                assert_hardware_clear()
+                installation = _installation(self.root)
+                self._acquire_lease()
                 async with asyncio.timeout(self.operation_timeout):
-                    installation = _installation(self.root)
                     cables = _parse_cables(
                         await _discover(
                             installation, ["--listhardware"], self.operation_timeout, owner=self
@@ -518,15 +604,19 @@ class QuartusTransport:
                                 code="target",
                             ) from exc
                     selected = _resolve_target(target, cables, nodes)
-                    assert_hardware_clear()
-                    self._process = await asyncio.create_subprocess_exec(
-                        *self._worker_argv(),
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        limit=2 * 1024 * 1024 + 4096,
-                        env=_environment(installation),
+                    argv, kwargs = self._lease.launch_worker(_environment(installation))
+                    self._worker_spawn = asyncio.create_task(
+                        asyncio.create_subprocess_exec(
+                            *argv,
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL,
+                            limit=2 * 1024 * 1024 + 4096,
+                            **kwargs,
+                        )
                     )
+                    await asyncio.shield(self._worker_spawn)
+                    self._adopt_spawn(discovery=False)
                     result = await self._rpc(
                         "connect", root=str(installation.root), target=asdict(selected)
                     )

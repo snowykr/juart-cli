@@ -1,20 +1,19 @@
-"""Exercise real ctypes/IPC against a compiled test-only Atlantic ABI on Linux.
+"""Exercise native leases and IPC, plus a compiled test-only Atlantic ABI on Linux.
 
-The fixture implements a deterministic loopback, not hardware verification.
+The fixtures are deterministic stand-ins, not hardware verification.
 """
 
+import asyncio
+import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
+import juart
 from juart.backends.base import Target, TransportError
-
-pytestmark = pytest.mark.skipif(
-    sys.platform != "linux" or shutil.which("g++") is None,
-    reason="requires Linux and g++ for the native ABI fixture",
-)
 
 SOURCE = r"""
 #include <algorithm>
@@ -53,7 +52,10 @@ int jtagatlantic_get_error(const char **) { return -8; }
 
 
 @pytest.fixture
-def native_root(tmp_path):
+def native_root(tmp_path, monkeypatch):
+    if sys.platform != "linux" or shutil.which("g++") is None:
+        pytest.skip("requires Linux and g++ for the native ABI fixture")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     root = tmp_path / "Quartus installation with spaces"
     libraries = root / "linux64"
     libraries.mkdir(parents=True)
@@ -92,6 +94,181 @@ def native_root(tmp_path):
     return root
 
 
+_PROBE = r"""
+import asyncio, sys
+sys.path.insert(0, sys.argv[1])
+from juart._memory_owner import MemoryOwner
+from juart.backends import quartus
+from juart.backends.base import Target, TransportError
+async def discover(*args, **kwargs):
+    return '1) USB-Blaster [fixture]\n'
+quartus._discover = discover
+async def main():
+    if sys.argv[3] == 'memory':
+        owner = MemoryOwner()
+        owner.acquire()
+        owner.finish()
+    else:
+        transport = quartus.QuartusTransport(sys.argv[2])
+        try:
+            await transport.connect(Target('USB-Blaster [fixture]', 1, 0))
+        finally:
+            await transport.close()
+try:
+    asyncio.run(main())
+except TransportError as exc:
+    if exc.code != 'release':
+        raise
+    print('blocked', flush=True)
+else:
+    print('acquired', flush=True)
+"""
+
+
+async def _fresh_probe(package_parent, root, environment, operation):
+    process = await asyncio.create_subprocess_exec(
+        sys._base_executable,
+        "-I",
+        "-S",
+        "-c",
+        _PROBE,
+        str(package_parent),
+        str(root),
+        operation,
+        env=environment,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+        assert process.returncode == 0, stderr.decode("utf-8", "replace")
+        return stdout.strip()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+
+
+async def test_real_connected_uart_excludes_fresh_uart_and_memory_processes(native_root):
+    from juart.backends.quartus import QuartusTransport
+
+    package_parent = Path(juart.__file__).resolve().parent.parent
+    environment = os.environ.copy()
+    transport = QuartusTransport(str(native_root))
+    second = QuartusTransport(str(native_root))
+    try:
+        await transport.connect(Target("USB-Blaster [fixture]", 1, 0))
+        with pytest.raises(TransportError) as error:
+            await second.connect(Target("USB-Blaster [fixture]", 1, 0))
+        assert error.value.code == "release"
+        for operation in ("uart", "memory"):
+            result = await _fresh_probe(package_parent, native_root, environment, operation)
+            assert result == b"blocked"
+        assert await transport.write(b"\x00\xff", 1) == 2
+        assert await transport.read(8, 1) == b"\x00\xff"
+        await transport.close()
+        for operation in ("uart", "memory"):
+            result = await _fresh_probe(package_parent, native_root, environment, operation)
+            assert result == b"acquired"
+        await second.connect(Target("USB-Blaster [fixture]", 1, 0))
+    finally:
+        await second.close()
+        await transport.close()
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "win32"}, reason="native Windows/Linux lease")
+@pytest.mark.parametrize("layout", ["source", "installed"])
+async def test_connected_transport_excludes_memory_across_processes_and_package_layouts(
+    tmp_path, layout
+):
+    # Copy the currently imported package, whether tests run against source or an
+    # installed wheel. Only the vendor RPC endpoint is replaced; the transport,
+    # isolated bootstrap and inherited native OS lease are the production code.
+    package_parent = (
+        tmp_path / "source" / "src" if layout == "source" else tmp_path / "installed site-packages"
+    )
+    package = package_parent / "juart"
+    shutil.copytree(
+        Path(juart.__file__).resolve().parent,
+        package,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    (package / "backends" / "_quartus_worker.py").write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        " request = json.loads(line)\n"
+        " result = request['target'] if request['op'] == 'connect' else None\n"
+        " print(json.dumps({'id': request['id'], 'ok': True, 'result': result}), flush=True)\n"
+        " if request['op'] == 'close': break\n"
+    )
+    root = tmp_path / "Quartus fixture"
+    directory = root / ("bin64" if sys.platform == "win32" else "linux64")
+    directory.mkdir(parents=True)
+    names = (
+        ("jtag_client.dll", "jtag_atlantic.dll", "jtagconfig.exe")
+        if sys.platform == "win32"
+        else ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig")
+    )
+    for name in names:
+        (directory / name).touch()
+    environment = os.environ.copy()
+    environment["XDG_STATE_HOME"] = str(tmp_path / "state")
+    environment["LOCALAPPDATA"] = str(tmp_path / "state")
+    script = r"""
+import asyncio, sys
+sys.path.insert(0, sys.argv[1])
+from juart.backends import quartus
+from juart.backends.base import Target
+async def discover(*args, **kwargs):
+    return '1) USB-Blaster [fixture]\n'
+quartus._discover = discover
+async def main():
+    transport = quartus.QuartusTransport(sys.argv[2])
+    try:
+        await transport.connect(Target('USB-Blaster [fixture]', 1, 0))
+        assert transport.info()['connected'] and transport.info()['lease_owned']
+        print('connected', flush=True)
+        await asyncio.to_thread(sys.stdin.readline)
+    finally:
+        await transport.close()
+    print('disconnected', flush=True)
+asyncio.run(main())
+"""
+    process = await asyncio.create_subprocess_exec(
+        sys._base_executable,
+        "-I",
+        "-S",
+        "-c",
+        script,
+        str(package_parent),
+        str(root),
+        env=environment,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        ready = await asyncio.wait_for(process.stdout.readline(), 10)
+        assert ready.strip() == b"connected"
+        for operation in ("uart", "memory"):
+            result = await _fresh_probe(package_parent, root, environment, operation)
+            assert result == b"blocked"
+        assert not (tmp_path / "state" / "juart" / "memory.json").exists()
+        process.stdin.write(b"disconnect\n")
+        await process.stdin.drain()
+        stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+        assert process.returncode == 0, stderr.decode("utf-8", "replace")
+        assert stdout.strip() == b"disconnected"
+        for operation in ("uart", "memory"):
+            result = await _fresh_probe(package_parent, root, environment, operation)
+            assert result == b"acquired"
+        assert not (tmp_path / "state" / "juart" / "memory.json").exists()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+
+
 async def test_real_native_symbols_short_write_binary_read_and_reopen(native_root):
     from juart.backends.quartus import QuartusTransport
 
@@ -127,7 +304,6 @@ async def test_real_flush_timeout_preserves_acceptance(native_root, monkeypatch)
 
 
 async def test_native_session_direct_buffer_hex_and_real_log(native_root, tmp_path):
-    import asyncio
     import json
 
     from juart.backends.quartus import QuartusTransport
