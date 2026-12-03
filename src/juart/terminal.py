@@ -1,0 +1,375 @@
+"""Scrolling prompt_toolkit front end; transport and editor state live in Session."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING
+
+from prompt_toolkit import Application
+from prompt_toolkit.application import in_terminal
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.input import Input
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import HSplit, Layout, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.output import Output
+from prompt_toolkit.shortcuts import print_formatted_text
+from prompt_toolkit.utils import get_cwidth
+
+from juart.shell import resolve_shell, run_shell
+
+if TYPE_CHECKING:
+    from juart.commands import CommandResult
+    from juart.session import Session
+
+
+def render_rx(data: bytes, view: str = "text") -> str:
+    """Render bytes without allowing device-controlled terminal escape sequences."""
+    if view == "hex":
+        return " ".join(f"{byte:02X}" for byte in data)
+    return "".join(
+        chr(byte) if byte in (9, 10, 13) or 32 <= byte <= 126 else f"\\x{byte:02X}" for byte in data
+    )
+
+
+def _safe_text(text: str, *, column: int = 0) -> str:
+    """Keep diagnostic/editor text on one line, including unknown error strings."""
+    parts = []
+    for char in text:
+        if char == "\t":
+            rendered = " " * (8 - column % 8)
+        elif char.isprintable():
+            rendered = char
+        else:
+            code = ord(char)
+            rendered = f"\\x{code:02X}" if code <= 255 else f"\\u{code:04X}"
+        parts.append(rendered)
+        column += get_cwidth(rendered)
+    return "".join(parts)
+
+
+class _Terminal:
+    """One app instance and its ordered input/output workers."""
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        shell: str | None,
+        input: Input | None,
+        output: Output | None,
+        auto_connect: bool,
+    ) -> None:
+        self.session = session
+        self.shell = shell
+        self.output = output
+        self.auto_connect = auto_connect
+        self.input_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self.output_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self.pending_output: tuple[str, str] | None = None
+        self.output_lock = asyncio.Lock()
+        self.tasks: list[asyncio.Task] = []
+        self.shell_executable: str | None = None
+        self.return_code = 0
+        self.status_control = FormattedTextControl(self.status)
+        self.editor_control = FormattedTextControl(self.editor, focusable=True, show_cursor=True)
+        self.app: Application[int] = Application(
+            layout=Layout(
+                HSplit(
+                    [
+                        Window(self.status_control, height=1, wrap_lines=False),
+                        Window(self.editor_control, wrap_lines=True, dont_extend_height=True),
+                    ]
+                ),
+                focused_element=self.editor_control,
+            ),
+            key_bindings=self.bindings(),
+            full_screen=False,
+            mouse_support=False,
+            input=input,
+            output=output,
+        )
+        # A lone Esc must cancel promptly rather than waiting for another key.
+        self.app.ttimeoutlen = 0.05
+
+    def status(self) -> str:
+        session = self.session
+        logger = getattr(session, "logger", None)
+        logging = "on" if logger is not None and logger.active else "off"
+        pending = len(session.buffer.encode("ascii", errors="replace"))
+        sending = ""
+        if session.sending:
+            accepted = getattr(session, "send_accepted", 0)
+            requested = getattr(session, "send_requested", 0)
+            sending = f" [sending {accepted}/{requested}]"
+        return (
+            f"[{session.state.lower()}] [{session.mode}] [{session.context}] "
+            f"[pending {pending} bytes]{sending} [log {logging}] [view {session.view}]"
+        )
+
+    def editor(self) -> FormattedText:
+        session = self.session
+        if session.context == "COMMAND":
+            prefix, text, cursor = ":", session.command, session.command_cursor
+        elif session.mode == "buffer":
+            prefix, text, cursor = "TX> ", session.buffer, session.cursor
+        else:
+            prefix, text, cursor = "TX> ", "", 0
+        cursor = max(0, min(cursor, len(text)))
+        before = _safe_text(text[:cursor], column=len(prefix))
+        after = _safe_text(text[cursor:], column=len(prefix) + get_cwidth(before))
+        return FormattedText(
+            [
+                ("", prefix + before),
+                ("[SetCursorPosition]", ""),
+                ("", after),
+            ]
+        )
+
+    def notify(self, text: str) -> None:
+        # FormattedText is deliberately plain text, never ANSI/HTML.
+        lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        self.output_queue.put_nowait(("juart", "\n".join(_safe_text(line) for line in lines)))
+        self.app.invalidate()
+
+    def on_rx(self, data: bytes) -> None:
+        if data:
+            self.output_queue.put_nowait(("RX", render_rx(data, self.session.view)))
+        self.app.invalidate()
+
+    def bindings(self) -> KeyBindings:
+        bindings = KeyBindings()
+        names = {
+            "enter": "enter",
+            # ICRNL can translate a physical Enter while output/shell handoff is cooked.
+            "c-j": "enter",
+            "escape": "escape",
+            "backspace": "backspace",
+            "delete": "delete",
+            "left": "left",
+            "right": "right",
+            "home": "home",
+            "end": "end",
+            "up": "up",
+            "down": "down",
+            "tab": "tab",
+            "c-c": "ctrl-c",
+            "c-d": "ctrl-d",
+        }
+        for key, name in names.items():
+
+            def handler(event, name=name):
+                self.input_queue.put_nowait(("key", name))
+
+            bindings.add(key)(handler)
+
+        @bindings.add(Keys.SIGINT)
+        def interrupt(event):
+            # In cooked mode the foreground child already receives the OS signal.
+            if self.session.context != "SHELL":
+                self.input_queue.put_nowait(("key", "ctrl-c"))
+
+        @bindings.add(Keys.SIGINT)
+        def terminal_signal(event):
+            # POSIX foreground SIGINT reaches both CLI and child shell. During
+            # shell handoff the child handles it; otherwise use normal cleanup.
+            if self.session.context != "SHELL":
+                self.input_queue.put_nowait(("key", "ctrl-c"))
+
+        @bindings.add(Keys.BracketedPaste)
+        def paste(event):
+            self.input_queue.put_nowait(("paste", event.data))
+
+        @bindings.add(Keys.Any)
+        def literal(event):
+            # Unknown terminal/function/control sequences must not become TX bytes.
+            key = event.key_sequence[-1].key
+            if isinstance(key, str) and not isinstance(key, Keys) and len(key) == 1:
+                self.input_queue.put_nowait(("key", key))
+
+        return bindings
+
+    def print_message(self, label: str, text: str) -> None:
+        # A label on every physical line distinguishes device output from diagnostics.
+        # CR is allowed by the RX contract but cannot move over the RX label.
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        print_formatted_text(
+            FormattedText([("", "\n".join(f"[{label}] {line}" for line in lines))]),
+            output=self.app.output,
+        )
+
+    async def print_output(self) -> None:
+        while True:
+            self.pending_output = await self.output_queue.get()
+            async with self.output_lock:
+                async with in_terminal():
+                    self.print_message(*self.pending_output)
+                    self.pending_output = None
+                    for _ in range(63):
+                        try:
+                            message = self.output_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        self.print_message(*message)
+
+    async def handle_result(self, result: CommandResult | None) -> bool:
+        if result is None:
+            return False
+        if result.exit_requested:
+            if not result.ok:
+                self.return_code = 1
+            self.app.exit(result=self.return_code)
+            return True
+        if result.shell_requested:
+            await self.invoke_shell(result.shell_command)
+        return False
+
+    async def invoke_shell(self, command: str | None) -> None:
+        session = self.session
+        # Session.execute enforces this too; retain the boundary at terminal handoff.
+        if session.state != "DISCONNECTED":
+            self.notify(f"Shell requires DISCONNECTED (currently {session.state}); use :d.")
+            return
+        saved = (session.mode, session.buffer, session.cursor)
+        session.context = "SHELL"
+        self.app.invalidate()
+        try:
+            if self.shell_executable is None:
+                self.shell_executable = resolve_shell(self.shell)
+                session.shell = self.shell_executable
+            async with self.output_lock:
+                async with in_terminal():
+                    status = await run_shell(command, self.shell_executable)
+            self.notify(f"Shell exited with status {status}.")
+        except asyncio.CancelledError:
+            self.notify("Shell interrupted.")
+            raise
+        except KeyboardInterrupt:
+            self.notify("Shell interrupted (status 130).")
+        except Exception as exc:
+            self.notify(f"Shell failed: {exc}")
+        finally:
+            session.mode, session.buffer, session.cursor = saved
+            session.context = "TRANSMIT"
+            self.app.invalidate()
+
+    async def dispatch(self) -> None:
+        while True:
+            operation, value = await self.input_queue.get()
+            try:
+                if operation == "connect":
+                    await self.session.connect()
+                    result = None
+                elif operation == "paste":
+                    result = await self.session.paste(value)
+                else:
+                    result = await self.session.key(value)
+                if await self.handle_result(result):
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.notify(f"Input operation failed: {exc}")
+            finally:
+                self.app.invalidate()
+
+    def worker_done(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        failure = task.exception()
+        if failure is not None and self.app.is_running and not self.app.is_done:
+            self.app.exit(exception=failure)
+
+    def start(self) -> None:
+        try:
+            self.shell_executable = resolve_shell(self.shell)
+            self.session.shell = self.shell_executable
+        except (OSError, ValueError) as exc:
+            self.notify(f"Shell unavailable: {exc}")
+        if self.auto_connect:
+            self.input_queue.put_nowait(("connect", ""))
+        self.tasks = [
+            asyncio.create_task(self.dispatch()),
+            asyncio.create_task(self.print_output()),
+        ]
+        for task in self.tasks:
+            task.add_done_callback(self.worker_done)
+
+    async def run(self) -> int:
+        session = self.session
+        previous = (session.notify, session.on_rx, session.on_change)
+        session.notify, session.on_rx, session.on_change = (
+            self.notify,
+            self.on_rx,
+            self.app.invalidate,
+        )
+        failures: list[BaseException] = []
+        try:
+            try:
+                result = await self.app.run_async(pre_run=self.start)
+                self.return_code = max(self.return_code, result)
+            except (EOFError, KeyboardInterrupt):
+                pass
+            except BaseException as exc:
+                failures.append(exc)
+            try:
+                for task in self.tasks:
+                    task.cancel()
+                for task in self.tasks:
+                    while True:
+                        try:
+                            await asyncio.shield(task)
+                            break
+                        except asyncio.CancelledError as exc:
+                            if task.cancelled():
+                                break
+                            # Cancellation of run() must not interrupt worker cleanup.
+                            failures.append(exc)
+                        except BaseException as exc:
+                            failures.append(exc)
+                            break
+            finally:
+                try:
+                    await session.shutdown()
+                    if session.state == "ERROR":
+                        self.return_code = 1
+                except BaseException as exc:
+                    self.return_code = 1
+                    failures.append(exc)
+                finally:
+                    try:
+                        # run_async restored cooked mode; show final discard/close notices.
+                        if self.pending_output is not None:
+                            self.print_message(*self.pending_output)
+                            self.pending_output = None
+                        while not self.output_queue.empty():
+                            self.print_message(*self.output_queue.get_nowait())
+                    except BaseException as exc:
+                        failures.append(exc)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            session.notify, session.on_rx, session.on_change = previous
+        if failures:
+            failure = failures[0]
+            for extra in failures[1:]:
+                if extra is not failure:
+                    failure.add_note(f"Additional terminal cleanup failure: {extra!r}")
+            raise failure
+        return self.return_code
+
+
+async def run_terminal(
+    session: Session,
+    *,
+    shell: str | None = None,
+    input: Input | None = None,
+    output: Output | None = None,
+    auto_connect: bool = True,
+) -> int:
+    """Run the inline CLI and always release session resources, including on EOF."""
+    terminal = _Terminal(
+        session, shell=shell, input=input, output=output, auto_connect=auto_connect
+    )
+    return await terminal.run()

@@ -1,0 +1,517 @@
+"""Exercise the real prompt_toolkit parser without a terminal or FPGA."""
+
+import asyncio
+from contextlib import asynccontextmanager
+
+import pytest
+from prompt_toolkit.application import get_app
+from prompt_toolkit.application.current import set_app
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+
+from juart import terminal
+from juart.logging import JsonLogger
+from juart.session import Session
+from juart.terminal import _Terminal, render_rx, run_terminal
+
+
+class RecordingOutput(DummyOutput):
+    def __init__(self):
+        self.parts = []
+
+    def write(self, data):
+        self.parts.append(data)
+
+    def write_raw(self, data):
+        self.parts.append(data)
+
+    @property
+    def text(self):
+        return "".join(self.parts)
+
+
+class MemoryTransport:
+    def __init__(self):
+        self.incoming = asyncio.Queue()
+        self.written = bytearray()
+        self.connect_error = None
+        self.connected = False
+        self.close_calls = 0
+        self.close_error = None
+        self.write_gate = None
+        self.write_started = asyncio.Event()
+
+    async def connect(self, target):
+        if self.connect_error:
+            raise self.connect_error
+        self.connected = True
+
+    async def read(self, max_bytes, timeout):
+        try:
+            return await asyncio.wait_for(self.incoming.get(), min(timeout, 0.01))
+        except TimeoutError:
+            return b""
+
+    async def write(self, data, timeout):
+        self.write_started.set()
+        if self.write_gate is not None:
+            await self.write_gate.wait()
+        self.written.extend(data)
+        return len(data)
+
+    async def close(self):
+        self.close_calls += 1
+        if self.close_error:
+            raise self.close_error
+        self.connected = False
+
+    def info(self):
+        return {"driver": "test"}
+
+
+async def eventually(condition, timeout=3):
+    async def wait():
+        while not condition():
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(wait(), timeout)
+
+
+@asynccontextmanager
+async def running(*, auto_connect=False, transport=None):
+    transport = transport or MemoryTransport()
+    session = Session(transport, write_timeout=0.2)
+    output = RecordingOutput()
+    with create_pipe_input() as pipe:
+        ui = _Terminal(session, shell=None, input=pipe, output=output, auto_connect=auto_connect)
+        task = asyncio.create_task(ui.run())
+        await eventually(lambda: bool(ui.tasks))
+        try:
+            if auto_connect:
+                await eventually(
+                    lambda: (
+                        session.state in {"CONNECTED", "DISCONNECTED"}
+                        and bool(transport.connected or session.last_error)
+                    )
+                )
+            yield ui, pipe, transport, output
+        finally:
+            if not task.done():
+                pipe.send_text("\x03")
+            try:
+                await asyncio.wait_for(task, 4)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+
+def test_render_rx_escapes_all_unsafe_bytes_and_hex_preserves_every_byte():
+    data = bytes(range(256))
+    text = render_rx(data, "text")
+    assert "\x1b" not in text
+    assert "\x00" not in text
+    assert "\\x1B" in text and "\\x80" in text and "\\xFF" in text
+    assert "\t\n" in text and "\r" in text
+    assert bytes.fromhex(render_rx(data, "hex")) == data
+    assert render_rx(b"Hello\r\n\t!", "text") == "Hello\r\n\t!"
+    assert render_rx(b"\x1b[2J\x07", "text") == "\\x1B[2J\\x07"
+
+
+async def test_actual_direct_sequences_controls_navigation_and_colon_escape():
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        pipe.send_text("a\t\x7f\x04\x1b[D\x1b[3~\x1bOP::\r")
+        await eventually(lambda: bytes(transport.written) == b"a\t\x08\x04:\r")
+        assert ui.session.buffer == ""
+        # Direct mode never exposes the locally typed payload in its editor.
+        assert "a" not in "".join(fragment[1] for fragment in ui.editor())
+        assert ui.session.context == "TRANSMIT"
+        pipe.send_text("\x01")
+        await asyncio.sleep(0.02)
+        assert bytes(transport.written) == b"a\t\x08\x04:\r"
+
+
+def rendered_cursor_x(ui):
+    # FormattedTextControl caches by the active application's render counter.
+    # Inspect the live app, not the test task's unrelated DummyApplication.
+    with set_app(ui.app):
+        return ui.editor_control.create_content(80, 1).cursor_position.x
+
+
+async def test_buffer_and_command_have_independent_real_cursors():
+    async with running() as (ui, pipe, transport, output):
+        pipe.send_text(":buffer\rabc\x1b[DX")
+        await eventually(lambda: ui.session.buffer == "abXc")
+        assert ui.session.cursor == 3
+        await eventually(lambda: rendered_cursor_x(ui) == len("TX> abX"))
+        pipe.send_text(":viw\x1b[De\x1b[F hex")
+        await eventually(lambda: ui.session.command == "view hex")
+        assert ui.session.command_cursor == 8
+        assert ui.session.buffer == "abXc" and ui.session.cursor == 3
+        await eventually(lambda: rendered_cursor_x(ui) == len(":view hex"))
+        assert "[buffer]" in ui.status() and "[COMMAND]" in ui.status()
+        pipe.send_text("\r")
+        await eventually(lambda: ui.session.view == "hex")
+        assert ui.session.context == "TRANSMIT"
+        assert ui.session.buffer == "abXc" and ui.session.cursor == 3
+        pipe.send_text("\x1b[H\x1b[3~\x1b[F\x7f")
+        await eventually(lambda: ui.session.buffer == "bX")
+        assert ui.session.cursor == 2
+        pipe.send_text("\x1b")
+        await eventually(lambda: ui.session.buffer == "")
+
+
+async def test_linefeed_enter_after_cooked_mode_submits_command_and_buffer():
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        pipe.send_text(":buffer\nab\n")
+        await eventually(lambda: bytes(transport.written) == b"ab")
+        await ui.session.wait_idle()
+        assert ui.session.mode == "buffer"
+        assert ui.session.buffer == ""
+
+
+async def test_bracketed_paste_is_atomic_and_honors_colon_rules():
+    async with running() as (ui, pipe, transport, output):
+        pipe.send_text(":buffer\r\x1b[200~ab::c\tZ\x1b[201~")
+        await eventually(lambda: ui.session.buffer == "ab:c\tZ")
+        before = (ui.session.buffer, ui.session.cursor)
+        pipe.send_text("\x1b[200~unsafe\nline\x1b[201~")
+        await eventually(lambda: "Paste rejected" in ui.session.last_error)
+        assert (ui.session.buffer, ui.session.cursor) == before
+        pipe.send_text("\x1b[200~\x1b[2J\x1b[201~")
+        await asyncio.sleep(0.03)
+        assert (ui.session.buffer, ui.session.cursor) == before
+        assert not transport.written
+
+
+async def test_rx_redraw_preserves_editing_and_labels_unsafe_bytes():
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        pipe.send_text(":buffer\rabc\x1b[D")
+        await eventually(lambda: ui.session.buffer == "abc" and ui.session.cursor == 2)
+        await transport.incoming.put(b"reply\x1b[2J\x00\r\n")
+        await eventually(lambda: "[RX] reply\\x1B[2J\\x00" in output.text)
+        assert ui.session.buffer == "abc" and ui.session.cursor == 2
+        await eventually(lambda: rendered_cursor_x(ui) == 6)
+        pipe.send_text(":view hex\r")
+        await eventually(lambda: ui.session.view == "hex")
+        await transport.incoming.put(b"\x00\x1b\xff")
+        await eventually(lambda: "[RX] 00 1B FF" in output.text)
+        assert ui.session.buffer == "abc" and ui.session.cursor == 2
+
+
+async def test_sending_does_not_block_command_editing_rx_or_status():
+    transport = MemoryTransport()
+    transport.write_gate = asyncio.Event()
+    async with running(auto_connect=True, transport=transport) as (ui, pipe, _, output):
+        pipe.send_text(":buffer\rabc\r")
+        await asyncio.wait_for(transport.write_started.wait(), 2)
+        assert ui.session.sending
+        assert "[sending 0/3]" in ui.status()
+        pipe.send_text(":s\r")
+        await eventually(lambda: "status" in ui.session.history or "s" in ui.session.history)
+        assert ui.session.sending
+        # The status command executed while the asynchronous write was still blocked.
+        assert ui.session.context == "TRANSMIT"
+        assert ui.session.buffer == "abc"
+        transport.write_gate.set()
+        await eventually(lambda: not ui.session.sending)
+        assert bytes(transport.written) == b"abc"
+        assert ui.session.buffer == ""
+        assert "[sending" not in ui.status()
+
+
+@pytest.mark.parametrize("command,status", [("echo 'a b'", 7), (None, 0)])
+async def test_shell_handoff_is_cooked_and_restores_editor(monkeypatch, command, status):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    observed = []
+    monkeypatch.setattr(terminal, "resolve_shell", lambda explicit=None: "/test/sh")
+
+    async def shell_runner(text, executable):
+        app = get_app()
+        observed.append((text, executable, app._running_in_terminal))
+        entered.set()
+        await release.wait()
+        return status
+
+    monkeypatch.setattr(terminal, "run_shell", shell_runner)
+    async with running() as (ui, pipe, transport, output):
+        pipe.send_text(":buffer\rabc\x1b[D:!" + (" " + command if command else "") + "\r")
+        await asyncio.wait_for(entered.wait(), 2)
+        assert ui.session.context == "SHELL"
+        assert ui.session.buffer == "abc" and ui.session.cursor == 2
+        assert observed == [(command, "/test/sh", True)]
+        # A diagnostic arriving during the child must not redraw over its terminal.
+        ui.session.notify("queued while shell runs")
+        await asyncio.sleep(0.02)
+        assert "queued while shell runs" not in output.text
+        release.set()
+        await eventually(lambda: ui.session.context == "TRANSMIT")
+        await eventually(lambda: f"Shell exited with status {status}." in output.text)
+        assert not ui.app._running_in_terminal
+        assert (ui.session.mode, ui.session.buffer, ui.session.cursor) == ("buffer", "abc", 2)
+        assert "queued while shell runs" in output.text
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        (OSError("cannot execute\x1b[2J"), "Shell failed: cannot execute\\x1B[2J"),
+        (KeyboardInterrupt(), "Shell interrupted (status 130)."),
+    ],
+)
+async def test_shell_exception_restores_context_and_editor(monkeypatch, failure, expected):
+    monkeypatch.setattr(terminal, "resolve_shell", lambda explicit=None: "/test/sh")
+
+    async def failing_shell(command, executable):
+        raise failure
+
+    monkeypatch.setattr(terminal, "run_shell", failing_shell)
+    async with running() as (ui, pipe, transport, output):
+        pipe.send_text(":buffer\rabc\x1b[D:! fail\r")
+        await eventually(lambda: expected in output.text)
+        assert ui.session.context == "TRANSMIT"
+        assert (ui.session.mode, ui.session.buffer, ui.session.cursor) == ("buffer", "abc", 2)
+        assert not ui.app._running_in_terminal
+        pipe.send_text("X")
+        await eventually(lambda: ui.session.buffer == "abXc")
+
+
+async def test_connected_shell_request_does_not_spawn(monkeypatch):
+    calls = []
+
+    async def unexpected_shell(command, executable):
+        calls.append(command)
+        return 0
+
+    monkeypatch.setattr(terminal, "run_shell", unexpected_shell)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        pipe.send_text(":! unsafe\r")
+        await eventually(lambda: ":d" in ui.session.last_error)
+        assert calls == []
+        assert ui.session.context == "TRANSMIT"
+        assert ui.session.state == "CONNECTED"
+
+
+async def test_startup_failure_remains_usable_then_quit_releases():
+    transport = MemoryTransport()
+    transport.connect_error = OSError("missing cable\x1b[2J")
+    async with running(auto_connect=True, transport=transport) as (ui, pipe, _, output):
+        assert ui.session.state == "DISCONNECTED"
+        await eventually(lambda: "missing cable\\x1B[2J" in output.text)
+        pipe.send_text(":buffer\rretained")
+        await eventually(lambda: ui.session.buffer == "retained")
+        pipe.send_text(":q\r")
+        await eventually(lambda: ui.session.closed)
+    assert not transport.connected
+    assert "8" in output.text and "Discard" in output.text
+
+
+@pytest.mark.parametrize(
+    "exit_method,fail_release", [("eof", False), ("quit", True), ("eof", True)]
+)
+async def test_public_exit_status_shutdown_and_hook_restoration(exit_method, fail_release):
+    transport = MemoryTransport()
+    if fail_release:
+        transport.close_error = OSError("release failed")
+    session = Session(transport)
+    notices = []
+    session.notify = notices.append
+    previous_notify = session.notify
+    output = RecordingOutput()
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_terminal(session, input=pipe, output=output, auto_connect=fail_release)
+        )
+        await eventually(lambda: session.notify != previous_notify)
+        if fail_release:
+            await eventually(lambda: session.state == "CONNECTED")
+        pipe.send_text(":buffer\rabc")
+        await eventually(lambda: session.buffer == "abc")
+        if exit_method == "eof":
+            pipe.close()
+        else:
+            pipe.send_text(":q\r")
+        assert await asyncio.wait_for(task, 3) == int(fail_release)
+    assert session.state == ("ERROR" if fail_release else "DISCONNECTED")
+    assert session.closed
+    assert session.buffer == ""
+    assert session.notify is previous_notify
+    assert session.on_rx is None and session.on_change is None
+    assert "3" in output.text and "Discard" in output.text
+
+
+@pytest.mark.parametrize(
+    "fail_application,fail_final_render", [(False, False), (False, True), (True, True)]
+)
+async def test_failed_print_worker_releases_resources_and_restores_hooks(
+    monkeypatch, tmp_path, fail_application, fail_final_render
+):
+    transport = MemoryTransport()
+    logger = JsonLogger()
+    await logger.start(tmp_path / "worker-failure.jsonl")
+    notices, received = [], []
+    session = Session(
+        transport,
+        logger=logger,
+        notify=notices.append,
+        on_rx=received.append,
+        on_change=lambda: None,
+    )
+    previous = (session.notify, session.on_rx, session.on_change)
+    application_failure = OSError("application output failed")
+    worker_failure = BrokenPipeError("output pipe closed")
+    final_failure = OSError("final output unavailable")
+    original_print = terminal.print_formatted_text
+    attempts = 0
+
+    def failing_print(text, **kwargs):
+        nonlocal attempts
+        if attempts or any("worker output" in fragment[1] for fragment in text):
+            attempts += 1
+            if attempts == 1:
+                raise worker_failure
+            if fail_final_render:
+                raise final_failure
+        return original_print(text, **kwargs)
+
+    monkeypatch.setattr(terminal, "print_formatted_text", failing_print)
+    with create_pipe_input() as pipe:
+        ui = _Terminal(session, shell=None, input=pipe, output=RecordingOutput(), auto_connect=True)
+        if fail_application:
+            original_run = ui.app.run_async
+
+            async def failing_run(**kwargs):
+                try:
+                    return await original_run(**kwargs)
+                except BrokenPipeError as exc:
+                    assert exc is worker_failure
+                    raise application_failure from exc
+
+            monkeypatch.setattr(ui.app, "run_async", failing_run)
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            session.notify("worker output")
+            # Keep input open: a fatal worker failure must exit without EOF or a key.
+            expected_failure = application_failure if fail_application else worker_failure
+            with pytest.raises(type(expected_failure)) as raised:
+                await asyncio.wait_for(task, 3)
+            assert raised.value is expected_failure
+            assert ui.tasks[1].exception() is worker_failure
+            assert attempts >= 2
+            if fail_application:
+                assert any("output pipe closed" in note for note in expected_failure.__notes__)
+            if fail_final_render:
+                assert any(
+                    "final output unavailable" in note for note in expected_failure.__notes__
+                )
+            assert session.closed and session.state == "DISCONNECTED"
+            assert transport.close_calls == 1 and not transport.connected
+            assert not logger.active and logger._process is None
+            assert (session.notify, session.on_rx, session.on_change) == previous
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+            await logger.stop()
+
+
+async def test_cancellation_during_worker_join_still_shuts_down(monkeypatch, tmp_path):
+    transport = MemoryTransport()
+    logger = JsonLogger()
+    await logger.start(tmp_path / "join-cancellation.jsonl")
+    notices, received = [], []
+    session = Session(
+        transport,
+        logger=logger,
+        notify=notices.append,
+        on_rx=received.append,
+        on_change=lambda: None,
+    )
+    previous = (session.notify, session.on_rx, session.on_change)
+    await session.connect()
+    joining = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_dispatch_cleanup():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            joining.set()
+            await release.wait()
+
+    with create_pipe_input() as pipe:
+        ui = _Terminal(
+            session, shell=None, input=pipe, output=RecordingOutput(), auto_connect=False
+        )
+        monkeypatch.setattr(ui, "dispatch", slow_dispatch_cleanup)
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: bool(ui.tasks))
+            pipe.close()
+            await asyncio.wait_for(joining.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+            assert all(worker.done() for worker in ui.tasks)
+            assert session.closed and session.state == "DISCONNECTED"
+            assert transport.close_calls == 1 and not transport.connected
+            assert not logger.active and logger._process is None
+            assert (session.notify, session.on_rx, session.on_change) == previous
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+            await logger.stop()
+
+
+async def test_final_diagnostic_flush_failure_releases_resources_and_restores_hooks(tmp_path):
+    failure = OSError("diagnostic flush failed")
+
+    class FailingOutput(RecordingOutput):
+        def flush(self):
+            if "Discarded 3 pending byte(s)." in self.text:
+                raise failure
+            super().flush()
+
+    transport = MemoryTransport()
+    logger = JsonLogger()
+    await logger.start(tmp_path / "flush-failure.jsonl")
+    notices, received = [], []
+    session = Session(
+        transport,
+        logger=logger,
+        notify=notices.append,
+        on_rx=received.append,
+        on_change=lambda: None,
+    )
+    previous = (session.notify, session.on_rx, session.on_change)
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_terminal(session, input=pipe, output=FailingOutput(), auto_connect=True)
+        )
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            pipe.send_text(":buffer\rabc")
+            await eventually(lambda: session.buffer == "abc")
+            pipe.close()
+            with pytest.raises(OSError) as raised:
+                await asyncio.wait_for(task, 3)
+            assert raised.value is failure
+            assert session.closed and session.state == "DISCONNECTED"
+            assert session.buffer == ""
+            assert transport.close_calls == 1 and not transport.connected
+            assert not logger.active and logger._process is None
+            assert (session.notify, session.on_rx, session.on_change) == previous
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+            await logger.stop()
