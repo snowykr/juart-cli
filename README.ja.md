@@ -28,7 +28,7 @@ Intel/Altera Quartus FPGA 環境向けの対話型 JTAG UART ターミナルで�
 ## 動作要件
 
 - **Python**: 3.12 以上（64-bit）
-- **パッケージマネージャ**: [`uv`](https://docs.astral.sh/uv/)
+- **パッケージマネージャ**: [`uv`](https://docs.astral.sh/uv/)（推奨）または標準の `pip` + `venv`
 - **ベンダー環境**: Python ランタイムのアーキテクチャと一致する Intel/Altera Quartus（または Quartus Programmer）
   - ネイティブ Windows x64 Python + Quartus `bin64`（`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`）
   - Linux x64 Python + Quartus `linux64`（`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`）
@@ -37,13 +37,32 @@ Intel/Altera Quartus FPGA 環境向けの対話型 JTAG UART ターミナルで�
 
 ## クイックスタート
 
-```bash
-# 開発依存を含めてセットアップ
-uv sync --dev
+### `uv` でインストール（推奨）
 
-# ヘルプを確認
+```bash
+uv sync --dev
 uv run juart --help
 ```
+
+### `pip` でインストール（`uv` を使わない場合）
+
+```powershell
+# PowerShell (Windows)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\juart.exe --help
+```
+
+```bash
+# Linux (bash)
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/juart --help
+```
+
+> `pip` 環境では、`uv run juart` の代わりに `.venv\Scripts\juart.exe`（または仮想環境有効化後の `juart` / `python -m juart`）を使用してください。
+
+### 実機への接続
 
 Quartus のインストール先を指定し、接続前にドライバとケーブルを確認します。
 
@@ -58,6 +77,12 @@ uv run juart --quartus-root $env:QUARTUS_ROOTDIR
 ```
 
 ```bash
+# Cygwin (Bash / Mintty) — ネイティブ Windows Python の仮想環境を使い、:! に Cygwin Bash を指定
+export QUARTUS_ROOTDIR='C:\altera_lite\25.1std\quartus'
+/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"
+```
+
+```bash
 # Linux (bash) — 実際の Quartus インストールパスに置き換えてください
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 uv run juart --list-drivers
@@ -67,7 +92,7 @@ uv run juart --list-cables
 uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 ```
 
-CLI は `juart` コマンドまたは `python -m juart` のどちらからでも起動できます。
+CLI は `juart` コマンドまたは `python -m juart` のどちらからでも起動できます。CMD、Git Bash、Cygwin の `PATH` 設定、WSL の詳細は[運用ランブック・ユーザーガイド](docs/user-guide.ja.md)を参照してください。
 
 ## CLI オプション
 
@@ -129,6 +154,3 @@ uv build
   - [English (`docs/user-guide.en.md`)](docs/user-guide.en.md)
   - [日本語 (`docs/user-guide.ja.md`)](docs/user-guide.ja.md)
   - [한국어 (`docs/user-guide.ko.md`)](docs/user-guide.ko.md)
-- **仕様書・実装計画**
-  - [`docs/specification.en.html`](docs/specification.en.html) / [`docs/specification.ja.html`](docs/specification.ja.html) / [`docs/specification.ko.html`](docs/specification.ko.html)
-  - [`docs/implementation-plan.en.html`](docs/implementation-plan.en.html)

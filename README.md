@@ -28,7 +28,7 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
 ## Requirements
 
 - **Python**: 3.12 or newer (64-bit)
-- **Package manager**: [`uv`](https://docs.astral.sh/uv/)
+- **Package manager**: [`uv`](https://docs.astral.sh/uv/) (recommended) or standard `pip` + `venv`
 - **Vendor stack**: Intel/Altera Quartus (or Quartus Programmer) matching the Python runtime architecture:
   - Native Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
@@ -37,13 +37,32 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
 
 ## Quick Start
 
-```bash
-# Install dependencies (including dev tools)
-uv sync --dev
+### Install with `uv` (recommended)
 
-# Inspect CLI help
+```bash
+uv sync --dev
 uv run juart --help
 ```
+
+### Install with `pip` (without `uv`)
+
+```powershell
+# PowerShell (Windows)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\juart.exe --help
+```
+
+```bash
+# Linux (bash)
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/juart --help
+```
+
+> With `pip`, run `.venv\Scripts\juart.exe` (or `python -m juart` with the venv active) instead of `uv run juart`.
+
+### Connect to Hardware
 
 Set your Quartus installation root and verify cable visibility before connecting:
 
@@ -58,6 +77,12 @@ uv run juart --quartus-root $env:QUARTUS_ROOTDIR
 ```
 
 ```bash
+# Cygwin (Bash / Mintty) — use the native Windows Python venv with Cygwin Bash for :!
+export QUARTUS_ROOTDIR='C:\altera_lite\25.1std\quartus'
+/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"
+```
+
+```bash
 # Linux (bash) — adjust path to your Quartus installation
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 uv run juart --list-drivers
@@ -67,7 +92,7 @@ uv run juart --list-cables
 uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 ```
 
-You can invoke the CLI either as `juart` or via `python -m juart`.
+You can invoke the CLI either as `juart` or via `python -m juart`. See the [User Guide & Operations Runbook](docs/user-guide.en.md) for CMD, Git Bash, Cygwin `PATH`, and WSL details.
 
 ## CLI Options
 
@@ -129,6 +154,3 @@ Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) 
   - [English (`docs/user-guide.en.md`)](docs/user-guide.en.md)
   - [日本語 (`docs/user-guide.ja.md`)](docs/user-guide.ja.md)
   - [한국어 (`docs/user-guide.ko.md`)](docs/user-guide.ko.md)
-- **Specifications & Plan**
-  - [`docs/specification.en.html`](docs/specification.en.html) / [`docs/specification.ja.html`](docs/specification.ja.html) / [`docs/specification.ko.html`](docs/specification.ko.html)
-  - [`docs/implementation-plan.en.html`](docs/implementation-plan.en.html)

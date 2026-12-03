@@ -28,7 +28,7 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 ## 요구 사항
 
 - **Python**: 3.12 이상 (64-bit)
-- **패키지 관리자**: [`uv`](https://docs.astral.sh/uv/)
+- **패키지 관리자**: [`uv`](https://docs.astral.sh/uv/) (권장) 또는 기본 `pip` + `venv`
 - **벤더 스택**: Python 런타임 아키텍처와 일치하는 Intel/Altera Quartus(또는 Quartus Programmer)
   - 네이티브 Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
@@ -37,13 +37,32 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 
 ## 빠른 시작
 
-```bash
-# 개발 의존성 포함 설치
-uv sync --dev
+### `uv`로 설치 (권장)
 
-# CLI 도움말 확인
+```bash
+uv sync --dev
 uv run juart --help
 ```
+
+### `pip`로 설치 (`uv` 없이 사용)
+
+```powershell
+# PowerShell (Windows)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\juart.exe --help
+```
+
+```bash
+# Linux (bash)
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/juart --help
+```
+
+> `pip` 환경에서는 `uv run juart` 대신 `.venv\Scripts\juart.exe`(또는 가상 환경 활성화 후 `juart` / `python -m juart`)로 실행하세요.
+
+### 하드웨어 연결
 
 Quartus 설치 경로를 지정하고 연결 전에 드라이버와 케이블을 확인합니다.
 
@@ -58,6 +77,12 @@ uv run juart --quartus-root $env:QUARTUS_ROOTDIR
 ```
 
 ```bash
+# Cygwin (Bash / Mintty) — 네이티브 Windows Python 가상 환경으로 실행하고 :! 셸을 Cygwin Bash로 지정
+export QUARTUS_ROOTDIR='C:\altera_lite\25.1std\quartus'
+/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"
+```
+
+```bash
 # Linux (bash) — 실제 Quartus 설치 경로로 변경하세요
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 uv run juart --list-drivers
@@ -67,7 +92,7 @@ uv run juart --list-cables
 uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 ```
 
-CLI는 `juart` 또는 `python -m juart`로 실행할 수 있습니다.
+CLI는 `juart` 또는 `python -m juart`로 실행할 수 있습니다. CMD, Git Bash, Cygwin `PATH`, WSL 세부 절차는 [운영 런북 및 사용자 가이드](docs/user-guide.ko.md)를 참고하세요.
 
 ## CLI 옵션
 
@@ -129,6 +154,3 @@ uv build
   - [English (`docs/user-guide.en.md`)](docs/user-guide.en.md)
   - [日本語 (`docs/user-guide.ja.md`)](docs/user-guide.ja.md)
   - [한국어 (`docs/user-guide.ko.md`)](docs/user-guide.ko.md)
-- **사양서 및 구현 계획**
-  - [`docs/specification.en.html`](docs/specification.en.html) / [`docs/specification.ja.html`](docs/specification.ja.html) / [`docs/specification.ko.html`](docs/specification.ko.html)
-  - [`docs/implementation-plan.en.html`](docs/implementation-plan.en.html)
