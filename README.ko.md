@@ -33,7 +33,7 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
   - 네이티브 Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
 - **하드웨어**: 케이블용 OS 드라이버, 실행 중인 JTAG 서버, JTAG UART 디자인이 이미 로드된 FPGA
-  - `juart-cli`는 벤더 라이브러리, OS 드라이버, 비트스트림을 배포하지 않으며 FPGA를 자동으로 프로그래밍하거나 플래시하지 않습니다.
+  - `juart-cli`는 벤더 라이브러리, OS 드라이버, 비트스트림을 배포하지 않으며 이미 구성된 FPGA를 사용합니다. 사용자가 실행하는 외부 명령·Tcl 스크립트는 사용자 권한으로 동작하며 샌드박스로 제한되지 않습니다.
 
 ## 빠른 시작
 
@@ -116,6 +116,7 @@ CLI는 `juart` 또는 `python -m juart`로 실행할 수 있습니다. CMD, Git 
 | `--instance N` | JTAG UART 인스턴스 인덱스(`0`–`255`). |
 | `--quartus-root PATH` | Quartus 설치 디렉터리(`QUARTUS_ROOTDIR`보다 우선). |
 | `--shell PATH` | `:!`에 사용할 셸 실행 파일(`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
+| `--hdl-dir PATH` | 외부 메모리 Tcl 스크립트 디렉터리(기본값: `/usr/local/lib/hdl`; Windows Python에서는 네이티브 Windows 경로 사용). |
 
 > `--list-drivers`와 `--list-cables`는 상호 배타적이며 비대화형으로 실행됩니다. 대화형 세션을 시작하려면 TTY가 필요합니다.
 
@@ -132,15 +133,48 @@ CLI는 `juart` 또는 `python -m juart`로 실행할 수 있습니다. CMD, Git 
 | `:s` / `:status` | 연결 상태, 모드, 대기 바이트 수, 표시 형식, 로그, 셸, 마지막 오류를 표시합니다. |
 | `:i` / `:info` | 드라이버, 확정된 대상(`cable`, `device`, `instance`), 상태, 워커 메타데이터를 표시합니다. |
 | `:h` / `:help` | 터미널 내 도움말을 표시합니다. |
-| `:q` / `:quit`, `Ctrl+C` | 리소스를 해제하고 활성 로그를 플러시·종료한 뒤 나갑니다. |
+| `:q` / `:quit`, `Ctrl+C` | 리소스를 해제하고 활성 로그를 플러시·종료한 뒤 나갑니다. 메모리 작업 중 `Ctrl+C`는 종료 대신 해당 작업만 취소합니다. |
 | `:hex <pairs>` | 공백으로 구분된 2자리 HEX 바이트(1~4096바이트) 전송(빈 버퍼 및 유휴 연결 필요). |
 | `:view text\|hex` | 수신 표시를 이스케이프된 텍스트와 대문자 HEX 간에 전환합니다. |
 | `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백이 포함된 경로는 따옴표로 감쌈). |
 | `:log stop` | 활성 JSONL 로그 파일을 플러시하고 닫습니다. |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽습니다. 기존 대상 파일은 거부합니다. |
 | `:! [command]` | 셸 명령을 실행하거나 대화형 셸을 엽니다(`:d`로 `DISCONNECTED` 상태가 먼저 필요). |
 | `::` | 리터럴 `:`를 전송(`direct`)하거나 버퍼에 삽입(`buffer`)합니다. |
 | `Esc` | 명령 입력 취소 또는 `buffer` 모드에서 대기 중인 버퍼 비우기. |
 | `Tab`, `Up` / `Down` | 명령 자동 완성 및 세션 로컬 명령 이력 탐색(명령 입력 모드). |
+
+## 메모리 읽기/쓰기
+
+**업그레이드 전에 이전 버전의 모든 `juart` 세션을 종료하고 워커 종료를 확인하세요.** 이전 버전과 다른 JTAG 프로그램은 공통 잠금에 참여하지 않으며 자동으로 탐지·종료되지 않습니다. 메모리 작업과 동시에 실행하지 마세요.
+
+`:memeset` / `:mset`은 UART 연결 해제 전에 입력 파일의 비공개 복사본을 만듭니다. 이후 원본을 수정하거나 교체해도 해당 작업의 입력은 바뀌지 않습니다. 도구 해제가 확인된 뒤 복사본을 삭제하지만, 프로세스를 강제 종료하면 비공개 임시 파일이 남을 수 있습니다. 덤프 명령은 먼저 비공개 임시 공간에 기록한 뒤 기존 파일을 덮어쓰지 않고 새 출력 파일로 복사·게시합니다.
+
+Linux 메모리 작업은 **커널 5.3 이상**과 정상 동작하는 `pidfd_open` / `pidfd_send_signal`이 필요하며, 도구 실행 전에 지원 여부를 검사합니다. 같은 OS 계정·상태 디렉터리에서는 한 `juart` 프로세스만 하드웨어를 소유할 수 있습니다. UART 연결은 워커 종료·회수가 확인될 때까지 공통 잠금을 유지하므로, 다른 프로세스에서 메모리에 접근하려면 먼저 연결을 해제하세요.
+
+메모리 명령에는 Quartus `quartus_stp`와 교사가 제공하는 `memset.tcl` / `memget.tcl`이 필요합니다. 이 외부 스크립트는 패키지에 포함되지 않으며 `--hdl-dir`에 배치해야 합니다. 기본 디렉터리는 `/usr/local/lib/hdl`입니다. Windows Python에서는 네이티브 Windows 경로를 전달합니다.
+
+```powershell
+juart --hdl-dir "C:/course/hdl"
+```
+
+Cygwin에서 Windows Python을 실행할 때는 디렉터리를 변환합니다(아래 구문은 POSIX 셸 전용).
+
+```bash
+juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+```
+
+와일드카드 없이 유일하게 식별되는 메모리 인스턴스의 정확한 이름과 소문자 `.mif` 또는 `.hex` 확장자를 사용합니다. 상대 메모리 파일 경로는 현재 작업 디렉터리를 기준으로 해석하며 공백이 있는 경로는 따옴표로 감쌉니다. Windows 프로세스에 절대 경로를 전달할 때는 `/cygdrive/...`가 아닌 네이티브 Windows 경로(예: `"C:/course/memory files/input.mif"`)를 사용합니다.
+
+```text
+:memeset ram_inst "memory files/input.mif"
+:memget ram_inst "memory files/readback.hex"
+```
+
+`:mset`과 `:mget`은 별칭입니다. `:memget` / `:mget`에는 새 출력 파일을 지정하세요. 기존 파일은 덮어쓰지 않습니다. 안전 검사는 선택한 UART 대상과 일치하는 단일 케이블·단일 FPGA 및 유일하게 일치하는 정확한 메모리 이름만 허용합니다. `juart` 자체는 FPGA 프로그래밍이나 플래시 쓰기를 요청하지 않습니다. 다만 **외부 Tcl은 샌드박스가 아닌 신뢰해야 할 코드**이며, 사용자 권한으로 하드웨어 프로그래밍·플래시 쓰기나 다른 도구 실행을 할 수 있습니다. 검토한 메모리 전용 교사 스크립트만 사용하세요. 대상 검사는 스크립트의 임의 동작까지 제한하지 않습니다.
+
+도구 실행 전에 UART 연결을 자동으로 해제합니다. 도구 실행이 실패해도 프로세스가 안전하게 종료·회수된 후에는 이전에 연결되어 있던 UART만 재연결하며, 그렇지 않으면 연결 해제 상태를 유지합니다. 미전송 버퍼는 보존하며 자동 재전송하지 않습니다. 도구 출력은 터미널에 실시간으로 표시되고 stdout/stderr 합산 한도는 1 MiB, 타임아웃은 120초입니다. 도구 실패와 재연결 실패도 표시합니다. 기존 `:!` 셸 전환은 계속 사용할 수 있으며 여전히 `:d`로 먼저 연결을 해제해야 합니다.
 
 ## 개발 및 테스트
 

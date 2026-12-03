@@ -106,6 +106,78 @@ async def running(*, auto_connect=False, transport=None):
                     await asyncio.gather(task, return_exceptions=True)
 
 
+class GatedMemoryTool:
+    def __init__(self):
+        self.busy = False
+        self.started = asyncio.Event()
+        self.finish = asyncio.Event()
+
+    def prepare(self, operation, instance, filename):
+        return operation, instance, filename
+
+    def discard(self, request):
+        assert len(request) == 3
+
+    async def run(self, request, target, notify):
+        self.busy = True
+        self.started.set()
+        try:
+            notify("memory output: \x1b[2J visible")
+            await self.finish.wait()
+        finally:
+            self.busy = False
+
+    async def close(self):
+        self.busy = False
+
+
+async def test_memory_discards_queued_input_and_ctrl_c_cancels_without_quitting():
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        tool = GatedMemoryTool()
+        ui.session.memory = tool
+        pipe.send_text(":buffer\rabc")
+        await eventually(lambda: ui.session.buffer == "abc")
+        pipe.send_text(":mget DMEM output.mif\rXYZ")
+        await asyncio.wait_for(tool.started.wait(), 2)
+        pipe.send_text("ignored\x1b[200~pasted\x1b[201~")
+        await eventually(lambda: "memory output:" in output.text)
+        assert ui.session.buffer == "abc"
+        assert transport.written == b""
+        assert "\\x1B[2J" in output.text
+        assert "memory busy" in ui.status()
+        pipe.send_text("\x03")
+        await eventually(lambda: not ui.session.memory_active)
+        assert ui.session.state == "CONNECTED"
+        assert not ui.tasks[0].done()
+        assert ui.session.buffer == "abc"
+        assert transport.written == b""
+        pipe.send_text("\r")
+        await eventually(lambda: transport.written == b"abc")
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+async def test_terminal_exit_during_memory_does_not_reconnect(monkeypatch, cleanup_failure):
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        tool = GatedMemoryTool()
+        if cleanup_failure:
+
+            def fail_discard(request):
+                raise OSError("snapshot cleanup denied")
+
+            monkeypatch.setattr(tool, "discard", fail_discard)
+        ui.session.memory = tool
+        pipe.send_text(":mget DMEM output.mif\r")
+        await asyncio.wait_for(tool.started.wait(), 2)
+        assert not transport.connected
+        ui.app.exit(result=0)
+        await eventually(lambda: ui.session.closed and all(task.done() for task in ui.tasks))
+        assert ui.tasks[0].cancelled()
+        if cleanup_failure:
+            assert "snapshot cleanup denied" in ui.session.last_error
+        assert not transport.connected
+        assert not tool.busy
+
+
 def test_render_rx_escapes_all_unsafe_bytes_and_hex_preserves_every_byte():
     data = bytes(range(256))
     text = render_rx(data, "text")

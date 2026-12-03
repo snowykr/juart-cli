@@ -5,6 +5,8 @@ from collections import deque
 
 import pytest
 
+from juart import memory as memory_module
+from juart.backends import quartus
 from juart.backends.base import Target, TransportError
 from juart.session import Session
 
@@ -86,6 +88,127 @@ class FakeTransport:
 
     def info(self):
         return {"driver": "test", "target": {"cable": "selected", "device": 2, "instance": 3}}
+
+
+class MemoryTransport(FakeTransport):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+        self.released = True
+        self.close_gate = None
+        self.close_entered = asyncio.Event()
+        self.close_reentered = asyncio.Event()
+        self.rx_cleanup_gate = None
+        self.rx_entered = asyncio.Event()
+        self.rx_cleanup_entered = asyncio.Event()
+
+    async def read(self, max_bytes, timeout):
+        if self.rx_cleanup_gate is None:
+            return await super().read(max_bytes, timeout)
+        self._enter()
+        self.rx_entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.rx_cleanup_entered.set()
+            await self.rx_cleanup_gate.wait()
+            raise
+        finally:
+            self._leave()
+
+    async def connect(self, target):
+        self.events.append("uart.connect")
+        await super().connect(target)
+
+    async def close(self):
+        self.events.append("uart.close")
+        self.close_entered.set()
+        if self.events.count("uart.close") > 1:
+            self.close_reentered.set()
+        if self.close_gate is not None:
+            await self.close_gate.wait()
+        await super().close()
+
+
+class FakeMemory:
+    def __init__(self, transport):
+        self.transport = transport
+        self.busy = False
+        self.started = False
+        self.start_on_run = True
+        self.close_notice = None
+        self.requests = []
+        self.discarded = []
+        self.targets = []
+        self.prepare_error = None
+        self.run_error = None
+        self.close_error = None
+        self.retain_child = False
+        self.run_gate = None
+        self.close_gate = None
+        self.run_entered = asyncio.Event()
+        self.close_entered = asyncio.Event()
+
+    def prepare(self, operation, instance, filename):
+        self.transport.events.append("memory.prepare")
+        if self.prepare_error:
+            raise self.prepare_error
+        request = (operation, instance, filename)
+        self.requests.append(request)
+        return request
+
+    def discard(self, request):
+        self.discarded.append(request)
+
+    async def run(self, request, target, notify):
+        self.started = self.start_on_run
+        assert self.transport.released
+        assert not self.transport.in_operation
+        self.transport.events.append("memory.run")
+        self.targets.append(target)
+        self.busy = True
+        self.run_entered.set()
+        notify("fake memory output")
+        try:
+            if self.run_gate is not None:
+                await self.run_gate.wait()
+            if self.run_error:
+                raise self.run_error
+        except asyncio.CancelledError:
+            self.transport.events.append("memory.cancelled")
+            raise
+
+    async def close(self):
+        self.transport.events.append("memory.close")
+        self.close_entered.set()
+        if self.close_gate is not None:
+            await self.close_gate.wait()
+        if self.close_error:
+            raise self.close_error
+        if not self.retain_child:
+            self.busy = False
+        return self.close_notice
+
+
+@pytest.fixture
+async def memory_env():
+    transport = MemoryTransport()
+    memory = FakeMemory(transport)
+    messages = []
+    session = Session(transport, memory=memory, notify=messages.append)
+    yield session, transport, memory, messages
+    memory.close_error = None
+    memory.retain_child = False
+    transport.close_error = None
+    if memory.run_gate is not None:
+        memory.run_gate.set()
+    if memory.close_gate is not None:
+        memory.close_gate.set()
+    if transport.close_gate is not None:
+        transport.close_gate.set()
+    if transport.rx_cleanup_gate is not None:
+        transport.rx_cleanup_gate.set()
+    await session.shutdown()
 
 
 class MemoryLogger:
@@ -732,3 +855,573 @@ async def test_invalid_normal_write_count_is_uncertain(env, count):
 def test_send_timeout_must_be_finite_positive(timeout):
     with pytest.raises(ValueError):
         Session(FakeTransport(), write_timeout=timeout)
+
+
+@pytest.mark.parametrize(
+    "command,operation",
+    [("memeset", "memeset"), ("mset", "memeset"), ("memget", "memget"), ("mget", "memget")],
+)
+async def test_memory_connected_order_pinned_target_and_exact_editor_retention(
+    memory_env, command, operation
+):
+    session, transport, memory, messages = memory_env
+    await session.connect()
+    target = session.target
+    await session.execute("buffer")
+    await session.paste("ab\t::cd")
+    await session.key("left")
+    await session.key("left")
+    session.command = "unfinished command"
+    session.command_cursor = 4
+    snapshot = (session.buffer, session.cursor, session.command, session.command_cursor)
+    transport.events.clear()
+    history = list(session.history)
+    result = await session.execute(f':{command} ram "image file.hex"')
+    assert result.ok
+    assert transport.events == [
+        "memory.prepare",
+        "uart.close",
+        "memory.run",
+        "memory.close",
+        "uart.connect",
+    ]
+    assert memory.requests == [(operation, "ram", "image file.hex")]
+    assert memory.targets == [target]
+    assert transport.targets[-1] == session.target == target
+    assert (session.buffer, session.cursor, session.command, session.command_cursor) == snapshot
+    assert session.buffer.encode("ascii") == b"ab\t:cd"
+    assert session.state == "CONNECTED" and not session.memory_active
+    assert not memory.busy and not transport.writes
+    assert session.history == history
+    assert "fake memory output" in messages
+    assert any("restoring the original UART target" in message for message in messages)
+
+
+async def test_memory_initially_disconnected_never_connects(memory_env):
+    session, transport, memory, messages = memory_env
+    target = Target("pinned", 4, 8)
+    session.target = target
+    assert (await session.execute("memget ram image.hex")).ok
+    assert transport.events == ["memory.prepare", "memory.run", "memory.close"]
+    assert memory.targets == [target]
+    assert session.target == target and session.state == "DISCONNECTED"
+    assert not transport.targets and not transport.writes
+    assert any("UART remains disconnected" in message for message in messages)
+
+
+@pytest.mark.parametrize("argument", ["", "ram", "ram a.hex extra", 'ram "unterminated'])
+async def test_memory_malformed_arguments_do_not_release_uart(memory_env, argument):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    transport.events.clear()
+    assert not (await session.execute("memeset " + argument)).ok
+    assert transport.events == []
+    assert session.state == "CONNECTED" and not memory.requests
+    assert "preflight" in session.last_error
+
+
+async def test_memory_unavailable_and_prepare_failure_do_not_disconnect(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    session.memory = None
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert "unavailable" in session.last_error
+    assert transport.close_calls == 0
+    session.memory = memory
+    memory.prepare_error = ValueError("input file does not exist")
+    assert not (await session.execute("memeset ram missing.hex")).ok
+    assert "input file does not exist" in session.last_error
+    assert session.state == "CONNECTED" and transport.close_calls == 0
+    assert not memory.targets
+
+
+@pytest.mark.parametrize(
+    "state,owns",
+    [
+        ("CONNECTING", True),
+        ("ERROR", True),
+        ("DISCONNECTED", True),
+        ("CONNECTED", False),
+        ("DISCONNECTING", True),
+    ],
+)
+async def test_memory_unconfirmed_transport_never_prepares_or_runs(memory_env, state, owns):
+    session, transport, memory, _ = memory_env
+    session.state = state
+    session._owns_transport = owns
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert not transport.events and not memory.requests
+
+
+async def test_memory_busy_and_active_send_fail_before_prepare(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    transport.events.clear()
+    memory.busy = True
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert not transport.events
+    memory.busy = False
+    transport.write_gate = asyncio.Event()
+    await session.key("x")
+    await transport.write_entered.wait()
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert not transport.events and not memory.requests
+    transport.write_gate.set()
+    await session.wait_idle()
+    assert transport.written == b"x"
+
+
+@pytest.mark.parametrize("error", [TimeoutError("memory timeout"), RuntimeError("exit status 9")])
+async def test_memory_failure_still_reaps_and_restores_without_replay(memory_env, error):
+    session, transport, memory, messages = memory_env
+    await session.connect()
+    await session.execute("buffer")
+    await session.paste("retained")
+    await session.key("left")
+    memory.run_error = error
+    transport.events.clear()
+    result = await session.execute("memeset ram image.hex")
+    assert not result.ok
+    assert transport.events == [
+        "memory.prepare",
+        "uart.close",
+        "memory.run",
+        "memory.close",
+        "uart.connect",
+    ]
+    assert session.state == "CONNECTED"
+    assert session.last_error.startswith(f"Memory command failed: {error}")
+    assert "Memory may be partially modified" in session.last_error
+    assert "No automatic retry" in session.last_error
+    assert (session.buffer, session.cursor) == ("retained", 7)
+    assert not transport.writes and not memory.busy
+    assert any("Memory command failed" in message for message in messages)
+
+
+@pytest.mark.parametrize("action", ["disconnect", "shutdown"])
+async def test_fresh_session_explicit_close_reconciles_dirty_memory(monkeypatch, action):
+    from juart import memory as memory_module
+
+    transport = MemoryTransport()
+    runner = memory_module.QuartusMemory()
+    messages = []
+    session = Session(transport, memory=runner, notify=messages.append)
+    cleared = False
+    recoverable = False
+    attempts = []
+
+    def reconcile():
+        nonlocal cleared
+        attempts.append("reconcile")
+        if not recoverable:
+            raise TransportError("prior native child is alive", code="release")
+        cleared = True
+        return "Recovered prior memory operation; memory may have been modified."
+
+    original_connect = transport.connect
+
+    async def guarded_connect(target):
+        if not cleared:
+            raise TransportError("dirty memory owner", code="release")
+        await original_connect(target)
+
+    monkeypatch.setattr(memory_module, "reconcile", reconcile)
+    monkeypatch.setattr(transport, "connect", guarded_connect)
+    if action == "disconnect":
+        await session.connect()
+        assert not transport.targets
+    await getattr(session, action)()
+    assert attempts == ["reconcile"]
+    assert session.state == "ERROR" and not transport.targets
+    assert "prior native child is alive" in session.last_error
+    recoverable = True
+    await getattr(session, action)()
+    assert attempts == ["reconcile", "reconcile"]
+    assert session.state == "DISCONNECTED" and cleared
+    assert any("Recovered prior memory operation" in message for message in messages)
+    if action == "disconnect":
+        await session.connect()
+        assert session.state == "CONNECTED" and len(transport.targets) == 1
+        await session.shutdown()
+    else:
+        assert session.closed and not transport.targets
+
+
+async def test_memory_runner_preflight_rejection_does_not_warn_partial_write(memory_env):
+    session, transport, memory, messages = memory_env
+    await session.connect()
+    memory.start_on_run = False
+    memory.run_error = TransportError("sole device required", code="target")
+    assert not (await session.execute("memeset ram image.hex")).ok
+    assert "sole device required" in session.last_error
+    assert not memory.started
+    assert not any("partially modified" in message for message in messages)
+    assert session.state == "CONNECTED" and not transport.writes
+
+
+@pytest.mark.parametrize("command_fails", [False, True])
+async def test_memory_command_and_reconnect_errors_are_distinct(memory_env, command_fails):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    if command_fails:
+        memory.run_error = RuntimeError("tool exit 8")
+    transport.connect_error = TransportError("cable disappeared")
+    result = await session.execute("memget ram image.hex")
+    assert not result.ok
+    assert "UART reconnect failed" in session.last_error
+    assert "cable disappeared" in session.last_error
+    assert ("Memory command failed: tool exit 8" in session.last_error) == command_fails
+    assert session.state == "DISCONNECTED" and not memory.busy
+    assert not transport.writes
+
+
+async def test_memory_uart_release_failure_prevents_tool_start(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    transport.close_error = TransportError("UART handle retained")
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert transport.events[-2:] == ["memory.prepare", "uart.close"]
+    assert not memory.targets and session.state == "ERROR"
+    assert "UART release is unconfirmed" in session.last_error
+
+
+async def test_memory_active_blocks_concurrent_edit_send_program_and_shell(memory_env):
+    session, transport, memory, messages = memory_env
+    await session.connect()
+    memory.run_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await memory.run_entered.wait()
+    assert session.memory_active and not session.sending
+    assert session.state == "DISCONNECTED"
+    assert "memory access active" in session.status()
+    for command in ("buffer", "hex 61", "memeset ram other.hex", "!", "connect", "reconnect"):
+        assert not (await session.execute(command)).ok
+    assert not (await session.key("x")).ok
+    assert not (await session.key(":")).ok
+    assert not (await session.paste("secret")).ok
+    assert not session._submit(b"direct", "direct").ok
+    await session.connect()
+    assert len(transport.targets) == 1
+    assert session.context == "TRANSMIT" and session.mode == "direct"
+    assert not session.buffer and not session.command and not transport.writes
+    assert (await session.execute("status")).ok
+    assert "memory access active" in messages[-1]
+    memory.run_gate.set()
+    assert (await task).ok
+    assert len(transport.targets) == 2 and len(memory.requests) == 1
+
+
+async def test_memory_cancel_is_child_only_waits_cleanup_then_restores(memory_env):
+    session, transport, memory, messages = memory_env
+    await session.connect()
+    memory.run_gate = asyncio.Event()
+    memory.close_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await memory.run_entered.wait()
+    session.cancel_memory()
+    await memory.close_entered.wait()
+    assert session.memory_active and not task.done()
+    assert len(transport.targets) == 1
+    assert session.state == "DISCONNECTED" and memory.busy
+    session.cancel_memory()  # Repeated Ctrl+C must not interrupt ownership cleanup.
+    memory.close_gate.set()
+    result = await task
+    assert not result.ok and not task.cancelled()
+    assert session.state == "CONNECTED" and not session.memory_active
+    assert transport.events.index("memory.cancelled") < transport.events.index("memory.close")
+    assert transport.events.index("memory.close") < len(transport.events) - 1
+    assert transport.events[-1] == "uart.connect"
+    assert "cancelled" in session.last_error
+    assert any("cancelled" in message for message in messages)
+    assert not transport.writes and not session.closed
+
+
+async def test_memory_disposal_failure_returns_command_error(memory_env, monkeypatch):
+    session, transport, memory, _ = memory_env
+
+    def fail_discard(request):
+        raise OSError("snapshot cleanup denied")
+
+    monkeypatch.setattr(memory, "discard", fail_discard)
+    result = await session.execute("memget ram image.hex")
+    assert not result.ok
+    assert "Memory input cleanup failed: snapshot cleanup denied" in session.last_error
+    assert not session.memory_active and not memory.busy
+    assert not transport.writes
+
+
+async def test_memory_cancellation_before_child_starts_preserves_uart(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    transport.events.clear()
+    session.on_change = lambda: session.cancel_memory() if session.memory_active else None
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert not session.memory_active and not session.closed
+    assert session.state == "CONNECTED" and transport.events == ["memory.prepare"]
+    assert not memory.targets and not transport.writes
+    assert "cancelled" in session.last_error
+    assert memory.discarded == memory.requests
+    session.on_change = None
+
+
+@pytest.mark.parametrize("abort", ["cancel", "closed", "invalid_state"])
+async def test_memory_unstarted_transaction_discards_real_snapshot(
+    memory_env, monkeypatch, tmp_path, abort
+):
+    session, transport, _, messages = memory_env
+    monkeypatch.setattr(quartus.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(quartus.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(memory_module, "reconcile", lambda: None)
+    directory = tmp_path / "quartus" / "linux64"
+    directory.mkdir(parents=True)
+    for name in ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig", "quartus_stp"):
+        (directory / name).write_bytes(b"")
+    scripts = tmp_path / "teacher"
+    scripts.mkdir()
+    (scripts / "memset.tcl").write_text("# External teacher stand-in\n")
+    source = tmp_path / "input.mif"
+    source.write_bytes(b"prepared source bytes")
+    runner = memory_module.QuartusMemory(str(directory.parent), str(scripts))
+    session.memory = runner
+    snapshots = []
+    prepare = runner.prepare
+    prepared = asyncio.Event()
+
+    def capture(*args):
+        request = prepare(*args)
+        snapshots.append(request.input_filename)
+        prepared.set()
+        return request
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Aborted transaction must not start a memory child")
+
+    monkeypatch.setattr(runner, "prepare", capture)
+    monkeypatch.setattr(memory_module.asyncio, "create_subprocess_exec", forbidden)
+    await session.connect()
+    transport.events.clear()
+    command = f'memeset ram "{source}"'
+    if abort == "cancel":
+        session.on_change = lambda: session.cancel_memory() if session.memory_active else None
+        result = await session.execute(command)
+        session.on_change = None
+    else:
+        await session._lifecycle_lock.acquire()
+        task = asyncio.create_task(session.execute(command))
+        try:
+            await prepared.wait()
+            assert snapshots[0].exists() and not runner.busy
+            if abort == "closed":
+                session.closed = True
+            else:
+                session.state = "ERROR"
+        finally:
+            session._lifecycle_lock.release()
+        result = await task
+    assert not result.ok and snapshots
+    assert not snapshots[0].exists() and not snapshots[0].parent.exists()
+    assert runner._prepared is None and runner._snapshot is None and not runner.busy
+    assert not transport.events and not transport.writes
+    assert source.read_bytes() == b"prepared source bytes"
+    assert not any("partially modified" in message for message in messages)
+
+
+@pytest.mark.parametrize("closing", [False, True])
+async def test_memory_cancel_during_rx_cleanup_never_starts_tool(memory_env, closing):
+    session, transport, memory, _ = memory_env
+    transport.rx_cleanup_gate = asyncio.Event()
+    await session.connect()
+    await transport.rx_entered.wait()
+    target = session.target
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await transport.rx_cleanup_entered.wait()
+    rx_task = session._rx_task
+    if closing:
+        shutdown = asyncio.create_task(session.shutdown())
+    else:
+        session.cancel_memory()
+    # Cancellation must escape worker shutdown, not be mistaken for RX's own cancel.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not task.done() and not memory.targets
+    assert not rx_task.done() and transport.in_operation == 1
+    assert transport.close_calls == 0 and len(transport.targets) == 1
+    transport.rx_cleanup_gate.set()
+    result = await asyncio.wait_for(task, 0.5)
+    if closing:
+        await asyncio.wait_for(shutdown, 0.5)
+    assert not result.ok and "cancelled" in session.last_error
+    assert rx_task.cancelled() and not session.memory_active
+    assert "memory.run" not in transport.events and not memory.targets
+    assert transport.close_calls == 1
+    assert session.target == target and not transport.writes
+    assert transport.max_operations == 1
+    if closing:
+        assert session.closed and session.state == "DISCONNECTED"
+        assert len(transport.targets) == 1
+    else:
+        assert not session.closed and session.state == "CONNECTED"
+        assert len(transport.targets) == 2
+        transport.rx_cleanup_gate = None
+        assert (await session.execute("memget ram retry.hex")).ok
+        assert memory.targets == [target]
+        assert session.state == "CONNECTED" and not memory.busy
+
+
+async def test_stop_workers_caller_cancellation_preserves_inflight_sender(memory_env):
+    session, _, _, _ = memory_env
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def sender():
+        entered.set()
+        await gate.wait()
+
+    sender_task = asyncio.create_task(sender())
+    session._send_task = sender_task
+    await entered.wait()
+    stopping = asyncio.create_task(session._stop_workers())
+    await asyncio.sleep(0)
+    stopping.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        assert not sender_task.done()
+        assert session._send_task is sender_task
+    finally:
+        gate.set()
+        await session._stop_workers()
+    assert sender_task.done() and not sender_task.cancelled()
+    assert session._send_task is None
+
+
+async def test_memory_cancel_during_uart_disconnect_retries_release_before_restore(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    target = session.target
+    transport.events.clear()
+    transport.close_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await transport.close_entered.wait()
+    session.cancel_memory()
+    await asyncio.wait_for(transport.close_reentered.wait(), 0.5)
+    assert len(transport.targets) == 1 and not memory.targets
+    transport.close_gate.set()
+    assert not (await task).ok
+    assert transport.events == [
+        "memory.prepare",
+        "uart.close",
+        "memory.close",
+        "uart.close",
+        "uart.connect",
+    ]
+    assert session.state == "CONNECTED" and session.target == target
+    assert not memory.busy and not transport.writes
+
+
+async def test_memory_cancel_during_finalization_cannot_interrupt_reaping(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    memory.close_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await memory.close_entered.wait()
+    session.cancel_memory()
+    await asyncio.sleep(0)
+    assert session.memory_active and not task.done() and memory.busy
+    assert len(transport.targets) == 1
+    memory.close_gate.set()
+    assert not (await task).ok
+    assert session.state == "CONNECTED" and not memory.busy
+    assert "cancelled" in session.last_error
+
+
+async def test_memory_dispatch_cancellation_waits_safe_release(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    memory.run_gate = asyncio.Event()
+    memory.close_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await memory.run_entered.wait()
+    task.cancel()
+    await memory.close_entered.wait()
+    assert not task.done() and len(transport.targets) == 1
+    memory.close_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not memory.busy and not session.memory_active
+    assert session.state == "CONNECTED" and not transport.writes
+
+
+@pytest.mark.parametrize("action", ["disconnect", "shutdown"])
+async def test_memory_lifecycle_cancels_before_lock_and_does_not_restore(memory_env, action):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    target = session.target
+    memory.run_gate = asyncio.Event()
+    memory.close_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute("memget ram image.hex"))
+    await memory.run_entered.wait()
+    closing = asyncio.create_task(getattr(session, action)())
+    await memory.close_entered.wait()
+    assert not closing.done() and len(transport.targets) == 1
+    assert session.closed == (action == "shutdown")
+    memory.close_gate.set()
+    await closing
+    assert not (await task).ok
+    assert session.state == "DISCONNECTED" and not memory.busy
+    assert session.target == target and len(transport.targets) == 1
+    assert not transport.writes
+
+
+@pytest.mark.parametrize("busy_retained", [False, True])
+async def test_memory_failed_release_blocks_connect_shell_and_retries_disconnect(
+    memory_env, busy_retained
+):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    target = session.target
+    if busy_retained:
+        memory.retain_child = True
+    else:
+        memory.close_error = RuntimeError("reap failed")
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert not session.memory_active and memory.busy
+    assert session.state == "ERROR" and "Memory release failed" in session.last_error
+    assert session.target == target and len(transport.targets) == 1
+    # Even a provider incorrectly reporting busy=False cannot erase a close failure.
+    if not busy_retained:
+        memory.busy = False
+    await session.connect()
+    assert not (await session.execute("!")).shell_requested
+    assert not (await session.execute("memget ram image.hex")).ok
+    assert len(transport.targets) == 1
+    memory.close_error = None
+    memory.retain_child = False
+    await session.disconnect()
+    assert not memory.busy and session.state == "DISCONNECTED"
+    await session.connect()
+    assert session.state == "CONNECTED" and session.target == target
+    assert transport.targets[-1] == target
+    assert transport.events.count("memory.close") == 2
+
+
+async def test_memory_shutdown_retries_retained_child_on_repeated_shutdown(memory_env):
+    session, transport, memory, _ = memory_env
+    await session.connect()
+    memory.close_error = RuntimeError("cannot reap")
+    assert not (await session.execute("memget ram image.hex")).ok
+    await session.shutdown()
+    assert session.closed and session.state == "ERROR" and memory.busy
+    attempts = transport.events.count("memory.close")
+    memory.close_error = None
+    await session.shutdown()
+    assert transport.events.count("memory.close") == attempts + 1
+    assert session.state == "DISCONNECTED" and not memory.busy
+    assert len(transport.targets) == 1
+
+
+async def test_memory_help_lists_canonical_commands_and_aliases(memory_env):
+    session, _, _, messages = memory_env
+    assert (await session.execute("help")).ok
+    for name in (":mset", ":memeset", ":mget", ":memget"):
+        assert name in messages[-1]

@@ -13,6 +13,8 @@ ALIASES = {
     "s": "status",
     "i": "info",
     "h": "help",
+    "mset": "memeset",
+    "mget": "memget",
 }
 COMMANDS = (
     "!",
@@ -24,12 +26,14 @@ COMMANDS = (
     "hex",
     "info",
     "log",
+    "memeset",
+    "memget",
     "quit",
     "reconnect",
     "status",
     "view",
 )
-NO_ARGUMENTS = frozenset(COMMANDS) - {"!", "hex", "log", "view"}
+NO_ARGUMENTS = frozenset(COMMANDS) - {"!", "hex", "log", "view", "memeset", "memget"}
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,23 @@ def parse_log(argument: str) -> tuple[str, str | None]:
     return "start", path
 
 
+def parse_memory(argument: str) -> tuple[str, str]:
+    """Parse two optionally quoted arguments without interpreting Windows backslashes."""
+    token = r"""(?:"([^"]*)"|'([^']*)'|([^\s"']+))"""
+    match = re.fullmatch(rf"\s*{token}\s+{token}\s*", argument)
+    if match is None:
+        raise ValueError("Memory commands require <instance_name> <file_name>; quote spaces.")
+    groups = match.groups()
+    instance, filename = (
+        next(value for value in values if value is not None) for values in (groups[:3], groups[3:])
+    )
+    if not instance or not filename or any(ord(c) < 32 for c in instance + filename):
+        raise ValueError("Memory arguments must be nonempty and contain no control characters.")
+    if any(character in instance for character in "*?[]\\"):
+        raise ValueError("Use an exact memory instance name, not a wildcard pattern.")
+    return instance, filename
+
+
 def completion_candidates(text: str) -> list[str]:
     """Return complete command prefixes, not filesystem or history contents."""
     if not text or not any(character.isspace() for character in text):
@@ -124,4 +145,4 @@ def complete_command(text: str) -> tuple[str, list[str]]:
 
 
 def history_allowed(command: ParsedCommand) -> bool:
-    return bool(command.name) and command.name not in {"!", "hex", "log"}
+    return bool(command.name) and command.name not in {"!", "hex", "log", "memeset", "memget"}

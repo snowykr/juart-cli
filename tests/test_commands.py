@@ -10,6 +10,7 @@ from juart.commands import (
     parse_command,
     parse_hex,
     parse_log,
+    parse_memory,
 )
 
 
@@ -23,6 +24,8 @@ from juart.commands import (
         ("s", "status"),
         ("i", "info"),
         ("h", "help"),
+        ("mset", "memeset"),
+        ("mget", "memget"),
     ],
 )
 def test_aliases(alias, canonical):
@@ -94,10 +97,60 @@ def test_completion_fixed_commands_and_subcommands_only():
     assert {"help", "hex"} <= set(completion_candidates("h"))
 
 
-@pytest.mark.parametrize("line", [":! secret command", ":hex 73 65 63", ":log start secret"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        ":! secret command",
+        ":hex 73 65 63",
+        ":log start secret",
+        ":mset ram secret.mif",
+        ":memget ram secret.hex",
+    ],
+)
 def test_sensitive_commands_excluded_from_history(line):
     assert not history_allowed(parse_command(line))
     assert history_allowed(parse_command(":view hex"))
+
+
+@pytest.mark.parametrize(
+    ("argument", "expected"),
+    [
+        ('ram "C:\\Memory Files\\input.mif"', ("ram", "C:\\Memory Files\\input.mif")),
+        ("'memory one' 'data file.hex'", ("memory one", "data file.hex")),
+        (r"ram C:\data\input.hex", ("ram", r"C:\data\input.hex")),
+        ("ram data.mif", ("ram", "data.mif")),
+    ],
+)
+def test_memory_arguments_preserve_paths(argument, expected):
+    assert parse_memory(argument) == expected
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "",
+        "ram",
+        "ram a b",
+        'ram "unterminated',
+        '"" a.mif',
+        'ram ""',
+        'ram "a"b',
+        "r* a.mif",
+        "r? a.mif",
+        "r[0] a.mif",
+        r"r\0 a.mif",
+        'ram "a\tb"',
+    ],
+)
+def test_memory_arguments_reject_ambiguity(argument):
+    with pytest.raises(ValueError):
+        parse_memory(argument)
+
+
+def test_memory_completion():
+    assert completion_candidates("mem") == ["memeset", "memget"]
+    assert complete_command("mse")[0] == "mset "
+    assert completion_candidates("mget ram ") == []
 
 
 def test_command_result_can_distinguish_interactive_shell_from_no_request():
