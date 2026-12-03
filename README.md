@@ -146,7 +146,7 @@ uv run ruff check .
 uv build
 ```
 
-Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) are skipped by default and require explicit opt-in (`JUART_RUN_HARDWARE=1`) against a board already loaded with the `juart_echo` design.
+Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) are skipped by default and require explicit opt-in (`JUART_RUN_HARDWARE=1`) against a board loaded with any JTAG UART byte-echo (loopback) design. `juart-cli` itself works with any FPGA design that exposes a standard Intel/Altera JTAG UART IP core.
 
 ## Documentation
 

@@ -146,7 +146,7 @@ uv run ruff check .
 uv build
 ```
 
-[`tests/test_hardware.py`](tests/test_hardware.py) の実機受け入れテストはデフォルトではスキップされます。`juart_echo` デザインが書き込み済みの実機に対して実行する場合のみ、`JUART_RUN_HARDWARE=1` を明示して実行してください。
+[`tests/test_hardware.py`](tests/test_hardware.py) の実機受け入れテストはデフォルトではスキップされます。バイトエコー（ループバック）動作を行う任意の JTAG UART デザインを書き込んだ実機に対して実行する場合のみ、`JUART_RUN_HARDWARE=1` を明示してください。`juart-cli` 本体は、標準の Intel/Altera JTAG UART IP を備えた任意の FPGA デザインで利用できます。
 
 ## ドキュメント
 

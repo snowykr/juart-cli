@@ -188,11 +188,11 @@ Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores 
 - **Disconnected editing**: Text edited in `buffer` mode while `DISCONNECTED` is preserved across `:connect` and requires an explicit `Enter` after connecting.
 - **Busy lock**: While a buffered or HEX transmission is in flight, buffer editing, new submissions, and mode switches are locked until delivery settles.
 
-### 4.4 Board Note (`juart_echo` Reference Design)
+### 4.4 Device Protocol Note (Byte-Echo & Control Bytes)
 
-When testing against the supplied `juart_echo` FPGA design:
-- Sending `Ctrl+D` (`0x04`) in `direct` mode puts the FPGA application into its **stopped** state. Press `KEY[1]` on the board to reset the application and UART/FIFOs.
-- Submitting `abc` in `buffer` mode transmits exactly `61 62 63`. Because the board's two 7-segment HEX digits display the **last received byte**, they show `63` (not the whole string). Sending an explicit CR afterwards (`:hex 0d` or `Enter` in `direct` mode) updates the display to `0D`.
+`juart-cli` works with any FPGA design exposing a standard Intel/Altera JTAG UART IP core; byte interpretation depends on the loaded design. For example, on a typical byte-echo FPGA design with a 2-digit 7-segment HEX display:
+- Sending `Ctrl+D` (`0x04`) in `direct` mode may trigger an application-level EOT/stop state (requiring a board reset button, such as `KEY[1]`, to reset the application and UART/FIFOs).
+- Submitting `abc` in `buffer` mode transmits exactly `61 62 63`. If the board's 7-segment digits display only the **last received byte**, they retain `63` (not the full string), and sending an explicit CR afterwards (`:hex 0d` or `Enter` in `direct` mode) updates the display to `0D`.
 
 ---
 
@@ -297,7 +297,7 @@ uv run ruff check .
 
 ### 7.2 Opt-In Physical FPGA Echo Acceptance
 
-> **Prerequisites**: The connected FPGA must **already** be loaded with the `juart_echo` design. This suite never programs, resets, or flashes the board and never transmits the stop byte `0x04`. Without `JUART_RUN_HARDWARE=1`, all hardware tests are skipped.
+> **Prerequisites**: The connected FPGA must **already** be loaded with a JTAG UART byte-echo (loopback) design that echoes received bytes back unchanged. This suite never programs, resets, or flashes the board and avoids transmitting `0x04` (EOT) so echo designs that treat `0x04` as a stop byte stay active. Without `JUART_RUN_HARDWARE=1`, all hardware tests are skipped.
 
 ```powershell
 # PowerShell — set exact Quartus root and cable from --list-cables

@@ -146,7 +146,7 @@ uv run ruff check .
 uv build
 ```
 
-[`tests/test_hardware.py`](tests/test_hardware.py)의 실장비 수락 테스트는 기본적으로 건너뛰며, `juart_echo` 디자인이 이미 로드된 보드에 대해 `JUART_RUN_HARDWARE=1`을 명시적으로 설정해야 실행됩니다.
+[`tests/test_hardware.py`](tests/test_hardware.py)의 실장비 수락 테스트는 기본적으로 건너뛰며, 바이트 에코(루프백) 동작을 하는 임의의 JTAG UART 디자인이 로드된 보드에 대해 `JUART_RUN_HARDWARE=1`을 명시적으로 설정해야 실행됩니다. `juart-cli` 본체는 표준 Intel/Altera JTAG UART IP를 포함한 어떤 FPGA 디자인에서도 동작합니다.
 
 ## 문서
 

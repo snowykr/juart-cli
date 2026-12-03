@@ -3,7 +3,7 @@
 JUART_RUN_HARDWARE=1
 JUART_HARDWARE_ROOT=<Quartus installation>
 JUART_HARDWARE_CABLE=<exact cable name>
-The connected FPGA must already contain the supplied juart_echo design.
+The connected FPGA must already contain a JTAG UART byte-echo (loopback) design.
 """
 
 import asyncio
@@ -100,7 +100,7 @@ async def test_physical_hex_raw_bytes_and_log(board, tmp_path):
     session, received, diagnostics = board
     path = tmp_path / "physical-uart.jsonl"
     assert (await session.execute(f'log start "{path}"')).ok
-    # Exclude 04: the teacher fixture treats it as an application stop command.
+    # Exclude 04 (EOT): some JTAG UART echo designs treat it as a stop command.
     payload = bytes.fromhex("00 01 08 09 0a 0d 1b 3a 7f 80 fe ff")
     assert (await session.execute("hex " + payload.hex(" "))).ok
     await expect_echo(session, received, payload, diagnostics)
