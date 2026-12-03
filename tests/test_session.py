@@ -132,6 +132,9 @@ class FakeMemory:
     def __init__(self, transport):
         self.transport = transport
         self.busy = False
+        self.started = False
+        self.start_on_run = True
+        self.close_notice = None
         self.requests = []
         self.targets = []
         self.prepare_error = None
@@ -152,6 +155,7 @@ class FakeMemory:
         return request
 
     async def run(self, request, target, notify):
+        self.started = self.start_on_run
         assert self.transport.released
         assert not self.transport.in_operation
         self.transport.events.append("memory.run")
@@ -177,6 +181,7 @@ class FakeMemory:
             raise self.close_error
         if not self.retain_child:
             self.busy = False
+        return self.close_notice
 
 
 @pytest.fixture
@@ -987,6 +992,67 @@ async def test_memory_failure_still_reaps_and_restores_without_replay(memory_env
     assert any("Memory command failed" in message for message in messages)
 
 
+@pytest.mark.parametrize("action", ["disconnect", "shutdown"])
+async def test_fresh_session_explicit_close_reconciles_dirty_memory(monkeypatch, action):
+    from juart import memory as memory_module
+
+    transport = MemoryTransport()
+    runner = memory_module.QuartusMemory()
+    messages = []
+    session = Session(transport, memory=runner, notify=messages.append)
+    cleared = False
+    recoverable = False
+    attempts = []
+
+    def reconcile():
+        nonlocal cleared
+        attempts.append("reconcile")
+        if not recoverable:
+            raise TransportError("prior native child is alive", code="release")
+        cleared = True
+        return "Recovered prior memory operation; memory may have been modified."
+
+    original_connect = transport.connect
+
+    async def guarded_connect(target):
+        if not cleared:
+            raise TransportError("dirty memory owner", code="release")
+        await original_connect(target)
+
+    monkeypatch.setattr(memory_module, "reconcile", reconcile)
+    monkeypatch.setattr(transport, "connect", guarded_connect)
+    if action == "disconnect":
+        await session.connect()
+        assert not transport.targets
+    await getattr(session, action)()
+    assert attempts == ["reconcile"]
+    assert session.state == "ERROR" and not transport.targets
+    assert "prior native child is alive" in session.last_error
+    recoverable = True
+    await getattr(session, action)()
+    assert attempts == ["reconcile", "reconcile"]
+    assert session.state == "DISCONNECTED" and cleared
+    assert any("Recovered prior memory operation" in message for message in messages)
+    if action == "disconnect":
+        await session.connect()
+        assert session.state == "CONNECTED" and len(transport.targets) == 1
+        await session.shutdown()
+    else:
+        assert session.closed and not transport.targets
+
+
+async def test_memory_runner_preflight_rejection_does_not_warn_partial_write(memory_env):
+    session, transport, memory, messages = memory_env
+    await session.connect()
+    memory.start_on_run = False
+    memory.run_error = TransportError("sole device required", code="target")
+    assert not (await session.execute("memeset ram image.hex")).ok
+    assert "sole device required" in session.last_error
+    assert not memory.started
+    assert not any("partially modified" in message for message in messages)
+    assert session.state == "CONNECTED" and not transport.writes
+
+
 @pytest.mark.parametrize("command_fails", [False, True])
 async def test_memory_command_and_reconnect_errors_are_distinct(memory_env, command_fails):
     session, transport, memory, _ = memory_env
@@ -1159,7 +1225,13 @@ async def test_memory_cancel_during_uart_disconnect_retries_release_before_resto
     assert len(transport.targets) == 1 and not memory.targets
     transport.close_gate.set()
     assert not (await task).ok
-    assert transport.events == ["memory.prepare", "uart.close", "uart.close", "uart.connect"]
+    assert transport.events == [
+        "memory.prepare",
+        "uart.close",
+        "memory.close",
+        "uart.close",
+        "uart.connect",
+    ]
     assert session.state == "CONNECTED" and session.target == target
     assert not memory.busy and not transport.writes
 

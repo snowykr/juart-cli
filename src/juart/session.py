@@ -268,10 +268,12 @@ class Session:
         await self._release()
 
     async def _close_memory_unlocked(self) -> bool:
-        if self.memory is None or not (self._memory_needs_close or self._memory_owned):
+        if self.memory is None:
             return True
         try:
-            await self.memory.close()
+            notice = await self.memory.close()
+            if notice:
+                self._notice(notice)
             if self.memory.busy:
                 raise RuntimeError("memory tool still owns a child process")
         except (Exception, asyncio.CancelledError) as error:
@@ -371,7 +373,6 @@ class Session:
             ):
                 return self._error("Memory preflight failed: transport ownership is unconfirmed.")
             command_error = ""
-            write_started = False
             self._notice(f"Memory {operation}: releasing UART access; pending bytes retained.")
             try:
                 await self._disconnect_unlocked()
@@ -379,7 +380,6 @@ class Session:
                     return self._error("Memory command not started: UART release is unconfirmed.")
                 self._memory_needs_close = True
                 self._notice(f"Memory {operation}: running external tool.")
-                write_started = operation == "memeset"
                 await self.memory.run(request, target, self._notice)
             except asyncio.CancelledError:
                 command_error = "Memory command cancelled; no UART bytes were replayed."
@@ -401,7 +401,7 @@ class Session:
                         break
             errors = [message for message in (command_error, restore_error) if message]
             if errors:
-                if command_error and write_started:
+                if command_error and operation == "memeset" and self.memory.started:
                     errors.append(
                         "Memory may be partially modified; read back before retrying. No automatic retry."
                     )

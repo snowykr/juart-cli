@@ -18,6 +18,7 @@ NODES = f"""1) {CABLE}
 
 @pytest.fixture
 def installation(monkeypatch, tmp_path):
+    monkeypatch.setattr(quartus, "assert_hardware_clear", lambda: None)
     monkeypatch.setattr(quartus.platform, "system", lambda: "Linux")
     monkeypatch.setattr(quartus.platform, "machine", lambda: "x86_64")
     directory = tmp_path / "linux64"

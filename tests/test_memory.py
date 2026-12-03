@@ -13,8 +13,44 @@ from juart.backends.base import Target, TransportError
 CABLE = "USB-Blaster [USB-0]"
 
 
+class FakeMemoryOwner:
+    def __init__(self):
+        self.events = []
+        self.started = False
+        self.process = None
+        self.finish_error = None
+
+    def acquire(self):
+        self.events.append("acquire")
+
+    def launch(self, argv, env):
+        self.events.append("launch")
+        return argv, {"env": env, "close_fds": True}
+
+    def spawned(self, process=None):
+        self.events.append("spawned")
+        self.process = process
+        self.started = process is not None
+
+    def terminate(self):
+        self.events.append("terminate")
+        if self.process is not None and self.process.returncode is None:
+            self.process.kill()
+
+    def finish(self):
+        self.events.append("finish")
+        if self.process is not None:
+            assert self.process.returncode is not None
+            assert self.process.stdout.at_eof()
+        if self.finish_error:
+            raise self.finish_error
+        self.started = False
+
+
 @pytest.fixture
 def configured(monkeypatch, tmp_path):
+    monkeypatch.setattr(memory, "MemoryOwner", FakeMemoryOwner)
+    monkeypatch.setattr(memory, "reconcile", lambda: None)
     monkeypatch.setattr(quartus.platform, "system", lambda: "Linux")
     monkeypatch.setattr(quartus.platform, "machine", lambda: "x86_64")
     directory = tmp_path / "quartus" / "linux64"
@@ -60,6 +96,17 @@ class Child:
         if not self.stdout.at_eof():
             self.stdout.feed_eof()
         self.exited.set()
+
+
+async def test_reap_does_not_signal_a_child_with_pending_exit_callback():
+    child = Child()
+
+    def forbidden_signal():
+        pytest.fail("Reaping must not issue a second PID-based signal")
+
+    child.kill = forbidden_signal
+    await memory._reap(child)
+    assert child.returncode == 0
 
 
 def spawn_child(monkeypatch, child, on_spawn=None):
@@ -209,7 +256,125 @@ async def test_run_argv_environment_streaming_and_reaped_success(configured, mon
     assert "shell" not in kwargs
     assert "".join(notices) == "\x1b[31mnotice\nutf8: ☃\n"
     assert child.returncode == 0
-    assert not runner.busy
+    assert runner.started and not runner.busy
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_owner_finishes_only_after_child_and_reader_release(configured, monkeypatch, cancel):
+    runner, source = configured
+    owner = FakeMemoryOwner()
+    monkeypatch.setattr(memory, "MemoryOwner", lambda: owner)
+    child = Child(blocked=cancel)
+    spawned = asyncio.Event()
+    spawn_child(monkeypatch, child, lambda args, kwargs: spawned.set())
+    original = memory._reap
+
+    async def reap(process):
+        assert owner.events[-1] == "terminate"
+        await original(process)
+        owner.events.append("reaped")
+
+    monkeypatch.setattr(memory, "_reap", reap)
+    task = asyncio.create_task(
+        runner.run(runner.prepare("memeset", "ram", str(source)), Target(), lambda text: None)
+    )
+    await spawned.wait()
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await task
+    expected = ["acquire", "launch", "spawned"]
+    if cancel:
+        expected += ["terminate", "reaped"]
+    assert owner.events == expected + ["finish"]
+    assert runner.started and not runner.busy
+
+
+async def test_finish_failure_retains_owner_until_close(configured, monkeypatch):
+    runner, source = configured
+    owner = FakeMemoryOwner()
+    owner.finish_error = TransportError("job processes still owned", code="release")
+    monkeypatch.setattr(memory, "MemoryOwner", lambda: owner)
+    spawn_child(monkeypatch, Child())
+    with pytest.raises(TransportError, match="still owned"):
+        await runner.run(runner.prepare("memeset", "ram", str(source)), Target(), lambda text: None)
+    assert runner.busy and runner._owner is owner and runner.started
+    assert owner.events.count("finish") == 1
+    owner.finish_error = None
+    await runner.close()
+    assert not runner.busy and runner.started
+
+
+async def test_acquire_precedes_temporary_creation_and_spawn(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    events = []
+
+    def acquire(owner):
+        events.append("acquire")
+        raise TransportError("dirty prior owner", code="release")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("No file or subprocess side effects before ownership")
+
+    monkeypatch.setattr(FakeMemoryOwner, "acquire", acquire)
+    monkeypatch.setattr(memory.tempfile, "mkstemp", forbidden)
+    monkeypatch.setattr(memory.asyncio, "create_subprocess_exec", forbidden)
+    with pytest.raises(TransportError, match="dirty prior owner"):
+        await runner.run(
+            runner.prepare("memget", "ram", str(tmp_path / "out.hex")), Target(), lambda text: None
+        )
+    assert events == ["acquire"] and not runner.busy and not runner.started
+
+
+@pytest.mark.parametrize("operation", ["discover", "list", "connect"])
+async def test_dirty_guard_blocks_direct_hardware_entry(configured, monkeypatch, operation):
+    runner, _ = configured
+    calls = []
+
+    def blocked():
+        calls.append("guard")
+        raise TransportError("dirty prior owner", code="release")
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Hardware subprocess started while memory ownership is dirty")
+
+    monkeypatch.setattr(quartus, "assert_hardware_clear", blocked)
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", forbidden)
+    transport = quartus.QuartusTransport(runner.root)
+    with pytest.raises(TransportError, match="dirty prior owner"):
+        if operation == "connect":
+            await transport.connect(Target(CABLE, 1, 0))
+        elif operation == "list":
+            await quartus.list_cables(runner.root)
+        else:
+            await quartus._discover(quartus._installation(runner.root), [], 1.0, owner=transport)
+    assert calls == ["guard"]
+    assert quartus.availability(runner.root)["available"]
+
+
+async def test_worker_launch_rechecks_dirty_guard_after_discovery(configured, monkeypatch):
+    runner, _ = configured
+    checks = []
+
+    def guard():
+        checks.append("guard")
+        if len(checks) > 1:
+            raise TransportError("new dirty owner", code="release")
+
+    async def discover(*args, **kwargs):
+        return f"1) {CABLE}\n"
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("UART worker started after ownership became dirty")
+
+    monkeypatch.setattr(quartus, "assert_hardware_clear", guard)
+    monkeypatch.setattr(quartus, "_discover", discover)
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", forbidden)
+    with pytest.raises(TransportError, match="new dirty owner"):
+        await quartus.QuartusTransport(runner.root).connect(Target(CABLE, 1, 0))
+    assert checks == ["guard", "guard"]
 
 
 async def test_success_waits_for_child_exit(configured, monkeypatch):
@@ -236,7 +401,7 @@ async def test_invalid_device_never_spawns(configured, monkeypatch, device):
         await runner.run(
             runner.prepare("memeset", "ram", str(source)), Target(device=device), lambda text: None
         )
-    assert not calls and not runner.busy
+    assert not calls and not runner.busy and not runner.started
 
 
 async def test_failed_exit_and_callback_failure_reap(configured, monkeypatch):
@@ -267,7 +432,7 @@ async def test_spawn_failure_releases_ownership(configured, monkeypatch):
     monkeypatch.setattr(memory.asyncio, "create_subprocess_exec", spawn)
     with pytest.raises(TransportError, match="cannot execute"):
         await runner.run(runner.prepare("memeset", "ram", str(source)), Target(), lambda text: None)
-    assert not runner.busy
+    assert not runner.busy and not runner.started
 
 
 @pytest.mark.parametrize("size", [1024 * 1024, 1024 * 1024 + 1])
@@ -538,6 +703,8 @@ async def test_close_cancellation_still_finishes_reaping(configured, monkeypatch
     runner, source = configured
     child = Child(blocked=True)
     runner._process = child
+    runner._owner = FakeMemoryOwner()
+    runner._owner.spawned(child)
     reaping, release = asyncio.Event(), asyncio.Event()
     original = memory._reap
 

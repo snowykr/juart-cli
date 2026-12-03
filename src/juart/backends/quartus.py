@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from juart._memory_owner import assert_hardware_clear
+
 from .base import Target, TransportError
 
 
@@ -201,6 +203,7 @@ async def _discover(
     *,
     owner: "QuartusTransport",
 ) -> str:
+    assert_hardware_clear()
     process = await asyncio.create_subprocess_exec(
         str(installation.jtagconfig),
         *arguments,
@@ -488,6 +491,7 @@ class QuartusTransport:
             self._connecting = asyncio.current_task()
             try:
                 await self._stop()
+                assert_hardware_clear()
                 async with asyncio.timeout(self.operation_timeout):
                     installation = _installation(self.root)
                     cables = _parse_cables(
@@ -514,6 +518,7 @@ class QuartusTransport:
                                 code="target",
                             ) from exc
                     selected = _resolve_target(target, cables, nodes)
+                    assert_hardware_clear()
                     self._process = await asyncio.create_subprocess_exec(
                         *self._worker_argv(),
                         stdin=asyncio.subprocess.PIPE,

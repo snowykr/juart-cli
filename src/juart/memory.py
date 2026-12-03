@@ -11,8 +11,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from juart._memory_owner import MemoryOwner, reconcile
 from juart.backends.base import Target, TransportError
-from juart.backends.quartus import Installation, _environment, _installation, _reap
+from juart.backends.quartus import Installation, _environment, _installation
 
 _OUTPUT_LIMIT = 1024 * 1024
 _SPAWN_RELEASE_TIMEOUT = 1.0
@@ -27,6 +28,17 @@ class MemoryRequest:
     script: Path
     executable: Path
     installation: Installation
+
+
+async def _reap(process: asyncio.subprocess.Process) -> None:
+    """Wait after identity-safe containment termination; never signal by PID again."""
+    try:
+        await asyncio.wait_for(process.wait(), 1.0)
+    except (TimeoutError, OSError) as exc:
+        raise TransportError(
+            f"Cannot confirm release of memory child PID {process.pid}; retry disconnect.",
+            code="release",
+        ) from exc
 
 
 async def _finish(task: asyncio.Task) -> bool:
@@ -51,6 +63,8 @@ class QuartusMemory:
         self.root = root
         self.hdl_dir = hdl_dir if hdl_dir is not None else "/usr/local/lib/hdl"
         self.timeout = timeout
+        self._owner: MemoryOwner | None = None
+        self._started = False
         self._running: asyncio.Task | None = None
         self._spawn: asyncio.Task | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -62,11 +76,22 @@ class QuartusMemory:
     @property
     def busy(self) -> bool:
         return (
-            self._running is not None
+            self._owner is not None
+            or self._running is not None
             or self._spawn is not None
             or self._process is not None
             or self._temporary is not None
         )
+
+    @property
+    def started(self) -> bool:
+        return self._started or (self._owner is not None and self._owner.started)
+
+    def _finish_owner(self) -> None:
+        if self._owner is not None:
+            self._started = self.started
+            self._owner.finish()
+            self._owner = None
 
     def prepare(self, operation: str, instance: str, filename: str) -> MemoryRequest:
         """Validate before UART disconnect. memget never overwrites an existing path."""
@@ -150,6 +175,11 @@ class QuartusMemory:
                     # Failed spawning owns no process; run reports the original error.
                     pass
                 self._spawn = None
+                if self._owner is not None:
+                    self._owner.spawned(self._process)
+            self._started = self.started
+            if self._owner is not None:
+                self._owner.terminate()
             if self._process is not None:
                 process = self._process
                 # Cleanup drains without invoking user callbacks, which may have failed.
@@ -167,9 +197,15 @@ class QuartusMemory:
                 await _reap(process)
                 self._process = None
             if self._reader is not None:
-                self._reader.cancel()
-                await asyncio.gather(self._reader, return_exceptions=True)
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._reader), 1.0)
+                except TimeoutError as exc:
+                    raise TransportError(
+                        "Cannot confirm Quartus output reader release; retry disconnect.",
+                        code="release",
+                    ) from exc
                 self._reader = None
+            self._finish_owner()
             try:
                 self._clean_temporary()
             except OSError as exc:
@@ -197,12 +233,16 @@ class QuartusMemory:
             raise TransportError(
                 "Memory child is still owned; retry disconnect first.", code="release"
             )
+        self._started = False
         if target.device is not None and (type(target.device) is not int or target.device != 1):
             raise TransportError(
                 "Memory operations require the sole device (device 1).", code="target"
             )
         self._running = asyncio.current_task()
         try:
+            owner = MemoryOwner()
+            owner.acquire()
+            self._owner = owner
             filename = request.filename
             if request.operation == "memget":
                 descriptor, name = tempfile.mkstemp(
@@ -216,8 +256,8 @@ class QuartusMemory:
                     os.close(descriptor)
                 filename = self._temporary
             async with asyncio.timeout(self.timeout):
-                self._spawn = asyncio.create_task(
-                    asyncio.create_subprocess_exec(
+                argv, launch_kwargs = owner.launch(
+                    [
                         str(request.executable),
                         "-t",
                         str(_GUARD),
@@ -226,14 +266,21 @@ class QuartusMemory:
                         str(filename),
                         target.cable or "",
                         "" if target.device is None else str(target.device),
+                    ],
+                    _environment(request.installation),
+                )
+                self._spawn = asyncio.create_task(
+                    asyncio.create_subprocess_exec(
+                        *argv,
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
-                        env=_environment(request.installation),
+                        **launch_kwargs,
                     )
                 )
                 self._process = await asyncio.shield(self._spawn)
                 self._spawn = None
+                owner.spawned(self._process)
                 self._reader = asyncio.create_task(self._capture(notify))
                 await asyncio.shield(self._reader)
                 if self._process.returncode != 0:
@@ -268,10 +315,13 @@ class QuartusMemory:
                     f"Quartus memory operation failed: {exc}", code="memory"
                 ) from exc
             raise
+        else:
+            self._finish_owner()
         finally:
+            self._started = self.started
             self._running = None
 
-    async def close(self) -> None:
+    async def close(self) -> str | None:
         running = self._running
         cancelled = False
         if running is not None and running is not asyncio.current_task():
@@ -285,3 +335,4 @@ class QuartusMemory:
         cancelled = await _finish(asyncio.create_task(self._release())) or cancelled
         if cancelled:
             raise asyncio.CancelledError()
+        return reconcile()
