@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from juart._memory_owner import MemoryOwner, reconcile
+from juart._private_temp import private_temporary_directory
 from juart.backends.base import Target, TransportError
 from juart.backends.quartus import Installation, _environment, _installation
 
@@ -75,6 +76,10 @@ class QuartusMemory:
         self._release_lock = asyncio.Lock()
         self._temporary: Path | None = None
         self._temporary_identity: tuple[int, int] | None = None
+        self._output_directory: tempfile.TemporaryDirectory | None = None
+        self._output_directory_identity: tuple[int, int] | None = None
+        self._publication: Path | None = None
+        self._publication_identity: tuple[int, int] | None = None
         self._prepared: MemoryRequest | None = None
         self._snapshot: tempfile.TemporaryDirectory | None = None
 
@@ -86,6 +91,8 @@ class QuartusMemory:
             or self._spawn is not None
             or self._process is not None
             or self._temporary is not None
+            or self._output_directory is not None
+            or self._publication is not None
         )
 
     @property
@@ -171,7 +178,7 @@ class QuartusMemory:
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("memory source must be an existing readable regular file")
             # GC/atexit cannot prove native release; only explicit cleanup may delete input.
-            self._snapshot = tempfile.TemporaryDirectory(prefix="juart-memory-input-", delete=False)
+            self._snapshot = private_temporary_directory(prefix="juart-memory-input-")
             descriptor, name = tempfile.mkstemp(dir=self._snapshot.name, suffix=path.suffix)
             with os.fdopen(descriptor, "wb") as destination:
                 copied = 0
@@ -291,18 +298,110 @@ class QuartusMemory:
                     f"Cannot remove owned memory temporary file: {exc}", code="release"
                 ) from exc
 
-    def _clean_temporary(self) -> None:
-        path = self._temporary
-        if path is None:
-            return
+    @staticmethod
+    def _matches_file(path: Path, identity: tuple[int, int] | None) -> bool:
         try:
-            stat = path.lstat()
-            if (stat.st_dev, stat.st_ino) == self._temporary_identity:
-                path.unlink()
+            current = path.lstat()
         except FileNotFoundError:
-            pass
-        self._temporary = None
-        self._temporary_identity = None
+            return False
+        return stat.S_ISREG(current.st_mode) and (current.st_dev, current.st_ino) == identity
+
+    def _clean_publication(self) -> None:
+        if self._publication is not None:
+            if self._matches_file(self._publication, self._publication_identity):
+                try:
+                    self._publication.unlink()
+                except FileNotFoundError:
+                    pass
+            self._publication = None
+            self._publication_identity = None
+
+    def _clean_temporary(self) -> None:
+        self._clean_publication()
+        path = self._temporary
+        if path is not None:
+            if self._matches_file(path, self._temporary_identity):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            elif os.path.lexists(path):
+                # A replacement is not ours. Leave it and its containing directory alone.
+                self._output_directory = None
+                self._output_directory_identity = None
+            self._temporary = None
+            self._temporary_identity = None
+        if self._output_directory is not None:
+            # Never recursively delete unexpected entries or remove a replaced directory.
+            directory = Path(self._output_directory.name)
+            try:
+                current = directory.lstat()
+                if (
+                    stat.S_ISDIR(current.st_mode)
+                    and (current.st_dev, current.st_ino) == self._output_directory_identity
+                ):
+                    directory.rmdir()
+            except FileNotFoundError:
+                pass
+            self._output_directory = None
+            self._output_directory_identity = None
+
+    def _publish_output(self, destination: Path) -> None:
+        assert self._temporary is not None
+        if not self._matches_file(self._temporary, self._temporary_identity):
+            raise TransportError("Memory output temporary file was replaced.", code="memory")
+        descriptor = os.open(
+            self._temporary,
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        with os.fdopen(descriptor, "rb", buffering=0) as source:
+            current = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(current.st_mode)
+                or (current.st_dev, current.st_ino) != self._temporary_identity
+                or not self._matches_file(self._temporary, self._temporary_identity)
+            ):
+                raise TransportError("Memory output temporary file was replaced.", code="memory")
+            descriptor, name = tempfile.mkstemp(
+                prefix=".juart-memory-", suffix=destination.suffix, dir=destination.parent
+            )
+            self._publication = Path(name)
+            try:
+                # Keep the original mkstemp FD open: a shared-directory replacement must
+                # never redirect writes, including on another filesystem or Windows drive.
+                with os.fdopen(descriptor, "wb") as output:
+                    current = os.fstat(output.fileno())
+                    self._publication_identity = (current.st_dev, current.st_ino)
+                    while chunk := source.read(_COPY_CHUNK_SIZE):
+                        output.write(chunk)
+                    output.flush()
+                    if not self._matches_file(self._temporary, self._temporary_identity):
+                        raise TransportError(
+                            "Memory output temporary file was replaced.", code="memory"
+                        )
+                    current = os.fstat(output.fileno())
+                    if (
+                        current.st_dev,
+                        current.st_ino,
+                    ) != self._publication_identity or not self._matches_file(
+                        self._publication, self._publication_identity
+                    ):
+                        raise TransportError(
+                            "Memory output publication temporary file was replaced.", code="memory"
+                        )
+                    # Same-destination-filesystem, atomic no-overwrite publication. Do not
+                    # follow a symlink substituted between validation and link creation.
+                    os.link(self._publication, destination, follow_symlinks=False)
+                    if not self._matches_file(destination, self._publication_identity):
+                        # The linked entry may belong to the attacker. Never unlink it.
+                        raise TransportError(
+                            "Memory output publication was replaced.", code="memory"
+                        )
+            finally:
+                self._clean_publication()
 
     async def run(
         self, request: MemoryRequest, target: Target, notify: Callable[[str], None]
@@ -325,8 +424,13 @@ class QuartusMemory:
             self._owner = owner
             filename = request.input_filename
             if request.operation == "memget":
+                # Only the private directory is exposed to the native pathname writer.
+                # GC/atexit cannot prove release of an unconfirmed spawn or retained child.
+                self._output_directory = private_temporary_directory(prefix="juart-memory-output-")
+                directory_stat = Path(self._output_directory.name).lstat()
+                self._output_directory_identity = (directory_stat.st_dev, directory_stat.st_ino)
                 descriptor, name = tempfile.mkstemp(
-                    prefix=".juart-memory-", suffix=filename.suffix, dir=filename.parent
+                    dir=self._output_directory.name, suffix=filename.suffix
                 )
                 self._temporary = Path(name)
                 try:
@@ -371,16 +475,7 @@ class QuartusMemory:
                 self._process = None
                 self._reader = None
             if request.operation == "memget":
-                assert self._temporary is not None
-                stat = self._temporary.lstat()
-                if (stat.st_dev, stat.st_ino) != self._temporary_identity:
-                    raise TransportError(
-                        "Memory output temporary file was replaced.", code="memory"
-                    )
-                # Atomic no-replace publication on native Windows and Linux. A destination
-                # created since prepare() is never clobbered, unlike os.replace/rename.
-                os.link(self._temporary, request.filename)
-                self._clean_temporary()
+                self._publish_output(request.filename)
         except BaseException as exc:
             cleanup = asyncio.create_task(self._release())
             cancelled = await _finish(cleanup)
@@ -397,6 +492,12 @@ class QuartusMemory:
             raise
         else:
             self._finish_owner()
+            try:
+                self._clean_temporary()
+            except OSError as exc:
+                raise TransportError(
+                    f"Cannot remove owned memory temporary file: {exc}", code="release"
+                ) from exc
         finally:
             self._started = self.started
             self._running = None

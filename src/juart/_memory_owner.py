@@ -18,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
+from juart._private_temp import validate_directory
 from juart.backends.base import TransportError
 
 _RECOVERY = (
@@ -44,14 +45,22 @@ def state_directory() -> Path:
         base = os.environ.get("LOCALAPPDATA")
         if not base:
             raise _error("LOCALAPPDATA is unavailable.")
+        if not Path(base).is_absolute():
+            raise _error("LOCALAPPDATA must be an absolute path.")
         return Path(base) / "juart"
-    return Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "juart"
+    base = os.environ.get("XDG_STATE_HOME")
+    if base and Path(base).is_absolute():
+        return Path(base) / "juart"
+    return Path.home() / ".local" / "state" / "juart"
 
 
 def _state_path(path: Path | None = None) -> Path:
-    return (
-        Path(path).absolute() if path is not None else state_directory().absolute() / "memory.json"
-    )
+    if path is not None:
+        return Path(path).absolute()
+    directory = state_directory()
+    if not directory.is_absolute():
+        raise _error("Default memory state directory must be an absolute path.")
+    return directory / "memory.json"
 
 
 def _safe_stat(info: os.stat_result, *, directory: bool = False) -> None:
@@ -62,9 +71,29 @@ def _safe_stat(info: os.stat_result, *, directory: bool = False) -> None:
         raise _error("Memory state must be private to the current user (0700/0600).")
 
 
-def _directory(path: Path) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _safe_stat(path.parent.lstat(), directory=True)
+def _directory(path: Path) -> Path:
+    ancestor = path.parent
+    missing = []
+    while True:
+        try:
+            ancestor.lstat()
+        except FileNotFoundError:
+            missing.append(ancestor.name)
+            ancestor = ancestor.parent
+        else:
+            break
+    if not missing:
+        # Resolving must not silently accept an existing symlink state leaf.
+        _safe_stat(ancestor.lstat(), directory=True)
+    try:
+        canonical = validate_directory(ancestor)
+        directory = canonical.joinpath(*reversed(missing))
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _safe_stat(directory.lstat(), directory=True)
+        directory = validate_directory(directory, private_windows=True)
+    except OSError as exc:
+        raise _error("Memory state directory ancestry cannot be trusted.") from exc
+    return directory / path.name
 
 
 def _read(path: Path) -> dict | None:
@@ -241,10 +270,10 @@ class _Lease:
             self.handle = None
 
 
-def _reserve(path: Path) -> _Lease:
-    _directory(path)
+def _reserve(path: Path) -> tuple[Path, _Lease]:
+    path = _directory(path)
     try:
-        return _Lease(path.with_suffix(path.suffix + ".lock"))
+        return path, _Lease(path.with_suffix(path.suffix + ".lock"))
     except OSError as exc:
         raise _error("Hardware is in use or its lease cannot be acquired.") from exc
 
@@ -317,7 +346,7 @@ class HardwareLease:
     def acquire(self) -> None:
         if self._lease is not None or self._closed:
             raise _error("Hardware lease cannot be reused.")
-        lease = _reserve(self.path)
+        self.path, lease = _reserve(self.path)
         try:
             if _read(self.path) is not None:
                 raise _error("An unreconciled memory journal blocks hardware access.")
@@ -404,7 +433,7 @@ class MemoryOwner:
             raise _error("Memory owner cannot be reused.")
         if sys.platform == "linux":
             _require_linux_pidfds()
-        lease = _reserve(self.path)
+        self.path, lease = _reserve(self.path)
         try:
             if _read(self.path) is not None:
                 raise _error("An unreconciled memory journal blocks hardware access.")
@@ -658,7 +687,7 @@ def _pidfd_exited(fd: int) -> bool:
 
 def assert_hardware_clear() -> None:
     path = _state_path()
-    lease = _reserve(path)
+    path, lease = _reserve(path)
     try:
         if _read(path) is not None:
             raise _error("An unreconciled memory journal blocks hardware access.")
@@ -675,7 +704,7 @@ def reconcile() -> str | None:
         if _read(path) is None:
             return None
         raise _error("Memory recovery requires the original native platform.")
-    lease = _reserve(path)
+    path, lease = _reserve(path)
     job = None
     try:
         record = _read(path)

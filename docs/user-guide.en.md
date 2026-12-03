@@ -304,7 +304,11 @@ Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclus
 
 ### SOP 4: Dump, Write, and Read Back In-System Memory
 
+Lease state uses an absolute `XDG_STATE_HOME/juart` on Linux, or `~/.local/state/juart` when `XDG_STATE_HOME` is unset, empty, or relative. Windows requires an absolute `LOCALAPPDATA` and uses its `juart` subdirectory. Invalid default roots fail closed rather than depending on the working directory.
+
 **Stop all older `juart` sessions and their workers before upgrading.** Older clients and unrelated JTAG applications do not participate in the shared lease and are not automatically detected or stopped. They must remain stopped during memory operations.
+
+Temporary staging requires protected ancestry: unsafe shared, non-sticky temporary roots are rejected before native launch. Root/current-user-owned sticky directories such as Linux `/tmp` are permitted; Windows requires a private temporary root. Configure the OS temporary directory accordingly.
 
 Write commands capture a private `.mif`/`.hex` snapshot during preflight, before asynchronous UART disconnection. Later source-file edits or replacement do not affect the captured input. The snapshot remains available while native release is uncertain and is deleted after confirmed cleanup. Abrupt process termination can leave private temporary files; they are never replayed automatically. This is not a sandbox against trusted scripts or malicious code running as the same user.
 
@@ -332,7 +336,7 @@ For each operation, `juart` automatically disconnects the UART if connected. It 
 
 If the CLI is forcibly terminated, OS containment terminates its memory tool (the Windows job tree, or the directly executed native tool on Linux). An interrupted-operation record blocks new `juart` hardware discovery and connection under the same OS account. Use `:d` to reconcile confirmed process release, then `:c` to reconnect. If release remains unconfirmed, recovery stays blocked; do not delete the ownership files to bypass it. Reconciliation does not prove memory contents are intact, and no operation is replayed. This protection does not coordinate unrelated vendor applications or other user accounts.
 
-Tool output is streamed live with terminal control characters safely rendered, with a **combined stdout/stderr limit of 1 MiB** and a **120-second timeout**. An output-limit breach or timeout fails the operation and triggers process cleanup. Press `Ctrl+C` to cancel the memory operation without quitting. Other typing/pastes during it are discarded, not replayed. A failed or cancelled write may have partially changed memory; read back before retrying. Writes are never automatically retried. Dump publication requires a filesystem supporting hard links (such as NTFS or ext4); unsupported filesystems fail without overwriting the destination. The general-purpose `:!` shell handoff remains available under its existing disconnected-only rules.
+Tool output is streamed live with terminal control characters safely rendered, with a **combined stdout/stderr limit of 1 MiB** and a **120-second timeout**. An output-limit breach or timeout fails the operation and triggers process cleanup. Press `Ctrl+C` to cancel the memory operation without quitting. Other typing/pastes during it are discarded, not replayed. A failed or cancelled write may have partially changed memory; read back before retrying. Writes are never automatically retried. The native dump writer uses private staging, never a temporary pathname in the requested shared output directory. After confirmed release, `juart` copies through an open temporary-file descriptor on the destination filesystem and publishes without replacing existing files. Other users with directory-write authority can still modify the published entry afterward. Dump publication requires a filesystem supporting hard links (such as NTFS or ext4); unsupported filesystems fail without overwriting the destination. The general-purpose `:!` shell handoff remains available under its existing disconnected-only rules.
 
 ---
 

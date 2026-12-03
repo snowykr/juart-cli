@@ -57,6 +57,231 @@ def journal(monkeypatch, tmp_path):
     return tmp_path / "memory.json", identity, locked
 
 
+@pytest.mark.parametrize("xdg", [None, "", ".", "relative/state", "absolute"])
+def test_xdg_state_path_is_independent_of_cwd(monkeypatch, tmp_path, xdg):
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    if xdg is None:
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg") if xdg == "absolute" else xdg)
+    base = tmp_path / "xdg" if xdg == "absolute" else home / ".local" / "state"
+    expected = base / "juart" / "memory.json"
+    for name in ("first", "second"):
+        cwd = tmp_path / name
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        assert ownership.state_directory() == expected.parent
+        assert ownership._state_path() == expected
+        assert ownership.HardwareLease().path == expected
+        assert ownership.MemoryOwner().path == expected
+
+
+def test_default_state_path_rejects_relative_home_across_cwd(monkeypatch, tmp_path):
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: Path("relative-home"))
+    for name in ("first", "second"):
+        cwd = tmp_path / name
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        for factory in (ownership._state_path, ownership.HardwareLease, ownership.MemoryOwner):
+            with pytest.raises(
+                TransportError, match="state directory must be an absolute path"
+            ) as error:
+                factory()
+            assert error.value.code == "release"
+        assert ownership._state_path(Path("explicit.json")) == cwd / "explicit.json"
+        assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize("xdg", [None, "", "relative/state"])
+@pytest.mark.parametrize("hardware_first", [True, False])
+def test_xdg_fallback_excludes_hardware_and_memory_across_cwd(
+    monkeypatch, tmp_path, xdg, hardware_first
+):
+    if os.name == "nt":
+        pytest.skip("XDG state and flock leases apply to POSIX platforms")
+    # Exercise real flock exclusion; only process identity/preflight are synthetic.
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    monkeypatch.setattr(ownership, "_require_linux_pidfds", lambda: None)
+    identity = {"pid": 123, "start": "456", "boot": BOOT}
+    monkeypatch.setattr(ownership, "_identity", lambda pid=None: identity.copy())
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    if xdg is None:
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_STATE_HOME", xdg)
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    holder = ownership.HardwareLease() if hardware_first else ownership.MemoryOwner()
+    release = holder.close if hardware_first else holder.finish
+    holder.acquire()
+    try:
+        monkeypatch.chdir(second)
+        contender = ownership.MemoryOwner() if hardware_first else ownership.HardwareLease()
+        assert contender.path == holder.path == home / ".local" / "state" / "juart" / "memory.json"
+        with pytest.raises(TransportError, match="lease"):
+            contender.acquire()
+    finally:
+        release()
+    contender.acquire()
+    if hardware_first:
+        contender.finish()
+    else:
+        contender.close()
+    assert not holder.path.exists()
+
+
+def test_windows_state_path_uses_localappdata_not_xdg(monkeypatch, tmp_path):
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert ownership._state_path() == tmp_path / "local" / "juart" / "memory.json"
+
+
+@pytest.mark.parametrize("localappdata", [None, "", ".", "relative/state"])
+def test_windows_state_path_rejects_unavailable_or_relative_localappdata(
+    monkeypatch, tmp_path, localappdata
+):
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    if localappdata is None:
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    else:
+        monkeypatch.setenv("LOCALAPPDATA", localappdata)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    detail = "absolute path" if localappdata else "unavailable"
+    for name in ("first", "second"):
+        cwd = tmp_path / name
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        with pytest.raises(TransportError, match=f"LOCALAPPDATA.*{detail}") as error:
+            ownership._state_path()
+        assert error.value.code == "release"
+        assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o777])
+@pytest.mark.parametrize("higher", [False, True])
+@pytest.mark.parametrize("existing_leaf", [False, True])
+def test_state_directory_rejects_replaceable_ancestors_before_creation(
+    journal, tmp_path, mode, higher, existing_leaf
+):
+    if os.name == "nt":
+        pytest.skip("POSIX mode-based ancestry policy")
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir(mode=0o700)
+    parent = unsafe / "higher" if higher else unsafe
+    parent.mkdir(mode=0o700, exist_ok=True)
+    directory = parent / "state"
+    if existing_leaf:
+        directory.mkdir(mode=0o700)
+    unsafe.chmod(mode)
+    path = directory / "memory.json"
+    try:
+        with pytest.raises(TransportError, match="directory ancestry") as error:
+            ownership.HardwareLease(path).acquire()
+        assert error.value.code == "release"
+        assert not path.with_suffix(".json.lock").exists()
+        assert not path.exists()
+        assert directory.exists() is existing_leaf
+    finally:
+        unsafe.chmod(0o700)
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o1777])
+def test_state_directory_allows_private_and_sticky_ancestors(journal, tmp_path, mode):
+    if os.name == "nt":
+        pytest.skip("POSIX mode-based ancestry policy")
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o700)
+    parent.chmod(mode)
+    path = parent / "state" / "memory.json"
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    try:
+        assert lease.path == path.resolve()
+        assert path.with_suffix(".json.lock").is_file()
+    finally:
+        lease.close()
+
+
+def test_state_directory_rejects_unsafe_alias_route_to_safe_target(journal, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX symlink routing and mode-based ancestry policy")
+    safe = tmp_path / "safe"
+    safe.mkdir(mode=0o700)
+    (safe / "state").mkdir(mode=0o700)
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir(mode=0o700)
+    (unsafe / "alias").symlink_to(safe, target_is_directory=True)
+    unsafe.chmod(0o777)
+    try:
+        with pytest.raises(TransportError, match="directory ancestry"):
+            ownership.HardwareLease(unsafe / "alias" / "state" / "memory.json").acquire()
+        assert not (safe / "state" / "memory.json.lock").exists()
+    finally:
+        unsafe.chmod(0o700)
+
+
+def test_state_directory_still_rejects_symlink_leaf(journal, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX symlink creation")
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    alias = tmp_path / "state"
+    alias.symlink_to(target, target_is_directory=True)
+    with pytest.raises(TransportError, match="link or non-regular"):
+        ownership.HardwareLease(alias / "memory.json").acquire()
+    assert not (target / "memory.json.lock").exists()
+
+
+@pytest.mark.parametrize("consumer", ["hardware", "memory", "gate", "reconcile"])
+def test_state_consumers_use_canonical_path_after_reservation(
+    journal, monkeypatch, tmp_path, consumer
+):
+    if os.name == "nt":
+        pytest.skip("POSIX symlink creation")
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    original = alias / "state" / "memory.json"
+    canonical = target.resolve() / "state" / "memory.json"
+    monkeypatch.setattr(ownership, "state_directory", lambda: original.parent)
+    read = Mock(wraps=ownership._read)
+    write = Mock(wraps=ownership._write)
+    monkeypatch.setattr(ownership, "_read", read)
+    monkeypatch.setattr(ownership, "_write", write)
+    if consumer in {"hardware", "memory"}:
+        holder = (
+            ownership.HardwareLease(original)
+            if consumer == "hardware"
+            else ownership.MemoryOwner(original)
+        )
+        holder.acquire()
+        try:
+            assert holder.path == canonical
+        finally:
+            if consumer == "hardware":
+                holder.close()
+            else:
+                holder.finish()
+    elif consumer == "gate":
+        ownership.assert_hardware_clear()
+    else:
+        assert ownership.reconcile() is None
+    assert read.call_count
+    assert all(call.args[0] == canonical for call in read.call_args_list)
+    assert all(call.args[0] == canonical for call in write.call_args_list)
+    assert canonical.with_suffix(".json.lock").is_file()
+    assert not canonical.exists()
+
+
 def test_idle_reconcile_on_unsupported_platform_is_a_noop(monkeypatch, tmp_path):
     monkeypatch.setattr(ownership.sys, "platform", "darwin")
     monkeypatch.setattr(ownership, "state_directory", lambda: tmp_path)

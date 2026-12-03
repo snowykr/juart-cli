@@ -544,23 +544,26 @@ async def test_owner_finishes_only_after_child_and_reader_release(configured, mo
     assert runner.started and not runner.busy
 
 
-async def test_finish_failure_retains_owner_until_close(configured, monkeypatch):
+@pytest.mark.parametrize("operation", ["memeset", "memget"])
+async def test_finish_failure_retains_owner_until_close(configured, monkeypatch, operation):
     runner, source = configured
     owner = FakeMemoryOwner()
     owner.finish_error = TransportError("job processes still owned", code="release")
     monkeypatch.setattr(memory, "MemoryOwner", lambda: owner)
     spawn_child(monkeypatch, Child())
-    request = runner.prepare("memeset", "ram", str(source))
+    filename = source if operation == "memeset" else source.with_name("output.hex")
+    request = runner.prepare(operation, "ram", str(filename))
     with pytest.raises(TransportError, match="still owned"):
         await runner.run(request, Target(), lambda text: None)
     assert runner.busy and runner._owner is owner and runner.started
     assert owner.events.count("finish") == 1
+    retained = request.input_filename if operation == "memeset" else runner._temporary
     runner.discard(request)
-    assert request.input_filename.exists()
+    assert retained.exists()
     owner.finish_error = None
     await runner.close()
     assert not runner.busy and runner.started
-    assert not request.input_filename.parent.exists()
+    assert not retained.parent.exists()
 
 
 async def test_acquire_precedes_temporary_creation_and_spawn(configured, monkeypatch, tmp_path):
@@ -575,6 +578,7 @@ async def test_acquire_precedes_temporary_creation_and_spawn(configured, monkeyp
         pytest.fail("No file or subprocess side effects before ownership")
 
     monkeypatch.setattr(FakeMemoryOwner, "acquire", acquire)
+    monkeypatch.setattr(memory, "private_temporary_directory", forbidden)
     monkeypatch.setattr(memory.tempfile, "mkstemp", forbidden)
     monkeypatch.setattr(memory.asyncio, "create_subprocess_exec", forbidden)
     with pytest.raises(TransportError, match="dirty prior owner"):
@@ -582,6 +586,31 @@ async def test_acquire_precedes_temporary_creation_and_spawn(configured, monkeyp
             runner.prepare("memget", "ram", str(tmp_path / "out.hex")), Target(), lambda text: None
         )
     assert events == ["acquire"] and not runner.busy and not runner.started
+
+
+@pytest.mark.parametrize("operation", ["memeset", "memget"])
+async def test_untrusted_private_temp_root_blocks_native_operation(
+    configured, monkeypatch, operation
+):
+    runner, source = configured
+
+    def reject_root(**kwargs):
+        raise OSError("Temporary directory can be replaced by another account")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("No file or native child may be created under an untrusted root")
+
+    monkeypatch.setattr(memory, "private_temporary_directory", reject_root)
+    monkeypatch.setattr(memory.tempfile, "mkstemp", forbidden)
+    monkeypatch.setattr(memory.asyncio, "create_subprocess_exec", forbidden)
+    filename = source if operation == "memeset" else source.with_name("output.hex")
+    with pytest.raises(TransportError, match="replaced by another account"):
+        request = runner.prepare(operation, "ram", str(filename))
+        await runner.run(request, Target(), lambda text: None)
+    assert not runner.busy and runner._prepared is None and not runner.started
+    assert source.read_bytes() == b"memory input"
+    if operation == "memget":
+        assert not filename.exists()
 
 
 @pytest.mark.parametrize("operation", ["discover", "list", "connect"])
@@ -843,10 +872,11 @@ async def test_reap_failure_retains_child_until_close_retry(configured, monkeypa
     assert source.read_text() == "memory input"
 
 
+@pytest.mark.parametrize("suffix", [".mif", ".hex"])
 @pytest.mark.parametrize("outcome", ["success", "exit", "collision", "cancel", "spawn"])
-async def test_get_temp_publication_and_cleanup(configured, monkeypatch, tmp_path, outcome):
+async def test_get_temp_publication_and_cleanup(configured, monkeypatch, tmp_path, outcome, suffix):
     runner, source = configured
-    destination = tmp_path / "output.hex"
+    destination = tmp_path / ("output" + suffix)
     request = runner.prepare("memget", "ram", str(destination))
     child = Child(code=3 if outcome == "exit" else 0, blocked=outcome == "cancel")
     started = asyncio.Event()
@@ -855,8 +885,12 @@ async def test_get_temp_publication_and_cleanup(configured, monkeypatch, tmp_pat
     async def spawn(*args, **kwargs):
         nonlocal temporary
         temporary = Path(args[5])
-        assert temporary.parent == destination.parent and temporary.suffix == ".hex"
+        assert temporary.parent != destination.parent and temporary.suffix == suffix
+        assert not temporary.is_relative_to(destination.parent)
         assert temporary != destination and temporary.exists()
+        if os.name != "nt":
+            assert stat.S_IMODE(temporary.parent.stat().st_mode) == 0o700
+            assert stat.S_IMODE(temporary.stat().st_mode) == 0o600
         temporary.write_bytes(b"saved memory")
         if outcome == "collision":
             destination.write_bytes(b"user content")
@@ -882,8 +916,270 @@ async def test_get_temp_publication_and_cleanup(configured, monkeypatch, tmp_pat
         assert destination.read_bytes() == b"user content"
     elif outcome != "success":
         assert not destination.exists()
-    assert temporary is not None and not temporary.exists()
+    assert temporary is not None and not temporary.exists() and not temporary.parent.exists()
     assert not runner.busy
+
+
+async def test_get_copies_binary_chunks_to_same_directory_open_fd(
+    configured, monkeypatch, tmp_path
+):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    payload = bytes(range(256)) * 1024 + b"\x00\r\n\xff\x1a"
+    private = None
+    reads, publication_fds = [], []
+    original_fdopen, original_open, original_link = os.fdopen, os.open, os.link
+
+    def write_dump(args, kwargs):
+        nonlocal private
+        private = Path(args[5])
+        private.write_bytes(payload)
+
+    class Reader:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self, size):
+            assert 0 < size <= memory._COPY_CHUNK_SIZE
+            reads.append(size)
+            return self.stream.read(size)
+
+    def fdopen(descriptor, mode, *args, **kwargs):
+        stream = original_fdopen(descriptor, mode, *args, **kwargs)
+        if mode == "rb":
+            return Reader(stream)
+        if mode == "wb":
+            publication_fds.append(descriptor)
+        return stream
+
+    def open_file(path, flags, *args, **kwargs):
+        if Path(path).parent == destination.parent and flags & (os.O_WRONLY | os.O_RDWR):
+            assert flags & os.O_EXCL  # Only mkstemp may open a shared pathname for writing.
+        return original_open(path, flags, *args, **kwargs)
+
+    def link(source, target, **kwargs):
+        assert Path(source).parent == destination.parent
+        assert Path(source).parent != private.parent
+        assert kwargs == {"follow_symlinks": False}
+        pinned = os.fstat(publication_fds[0])  # FD stays open through publication.
+        current = Path(source).stat()
+        assert (pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino)
+        if os.name != "nt":
+            assert stat.S_IMODE(pinned.st_mode) == 0o600
+        original_link(source, target, **kwargs)
+
+    spawn_child(monkeypatch, Child(), write_dump)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    monkeypatch.setattr(os, "open", open_file)
+    monkeypatch.setattr(os, "link", link)
+    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    assert destination.read_bytes() == payload and len(reads) > 1
+    assert len(publication_fds) == 1 and not private.parent.exists() and not runner.busy
+
+
+@pytest.fixture
+def replaceable_open_temp(tmp_path):
+    descriptor, name = memory.tempfile.mkstemp(dir=tmp_path)
+    try:
+        try:
+            Path(name).unlink()
+        except PermissionError:
+            pytest.skip("OS prevents replacing an open publication temporary file")
+    finally:
+        os.close(descriptor)
+        Path(name).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("timing", ["before-copy", "during-copy"])
+async def test_get_shared_temp_symlink_cannot_redirect_copy(
+    configured, monkeypatch, tmp_path, timing, replaceable_open_temp
+):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    victim = tmp_path / "victim.hex"
+    victim.write_bytes(b"unrelated victim bytes")
+    probe = tmp_path / "probe"
+    try:
+        probe.symlink_to(victim)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    probe.unlink()
+    publication = None
+    original_mkstemp, original_fdopen = memory.tempfile.mkstemp, os.fdopen
+
+    def replace_publication():
+        publication.unlink()
+        publication.symlink_to(victim)
+
+    def mkstemp(*args, **kwargs):
+        nonlocal publication
+        descriptor, name = original_mkstemp(*args, **kwargs)
+        if Path(kwargs["dir"]) == destination.parent:
+            publication = Path(name)
+            if timing == "before-copy":
+                replace_publication()
+        return descriptor, name
+
+    class Writer:
+        def __init__(self, stream):
+            self.stream = stream
+            self.replaced = False
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def flush(self):
+            self.stream.flush()
+
+        def write(self, chunk):
+            if not self.replaced:
+                replace_publication()
+                self.replaced = True
+            return self.stream.write(chunk)
+
+    def fdopen(descriptor, mode, *args, **kwargs):
+        stream = original_fdopen(descriptor, mode, *args, **kwargs)
+        return Writer(stream) if mode == "wb" and timing == "during-copy" else stream
+
+    spawn_child(
+        monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump" * 50000)
+    )
+    monkeypatch.setattr(memory.tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    with pytest.raises(TransportError, match="publication temporary file was replaced"):
+        await runner.run(
+            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
+        )
+    assert victim.read_bytes() == b"unrelated victim bytes"
+    assert not os.path.lexists(destination) and publication.is_symlink()
+    assert publication.resolve() == victim and not runner.busy
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["link-error", "collision", "source-replaced", "source-symlink", "destination-replaced"],
+)
+async def test_get_publication_failure_preserves_unowned_entries(
+    configured, monkeypatch, tmp_path, fault
+):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    publication = None
+    private = None
+    original_link = os.link
+
+    def write_dump(args, kwargs):
+        nonlocal private
+        private = Path(args[5])
+        private.write_bytes(b"memory dump")
+
+    def link(source, target, **kwargs):
+        nonlocal publication
+        publication = Path(source)
+        if fault == "link-error":
+            raise OSError("publication unavailable")
+        if fault == "collision":
+            destination.write_bytes(b"unrelated destination")
+        elif fault in {"source-replaced", "source-symlink"}:
+            replacement = tmp_path / "replacement"
+            if fault == "source-symlink":
+                victim = tmp_path / "victim"
+                victim.write_bytes(b"unrelated source")
+                try:
+                    replacement.symlink_to(victim)
+                except OSError:
+                    pytest.skip("symlinks unavailable")
+            else:
+                replacement.write_bytes(b"unrelated source")
+            try:
+                replacement.replace(publication)
+            except PermissionError:
+                pytest.skip("OS prevents replacing an open publication temporary file")
+        original_link(source, target, **kwargs)
+        if fault == "destination-replaced":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"unrelated destination")
+            replacement.replace(destination)
+
+    spawn_child(monkeypatch, Child(), write_dump)
+    monkeypatch.setattr(os, "link", link)
+    with pytest.raises(TransportError):
+        await runner.run(
+            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
+        )
+    if fault == "link-error":
+        assert not destination.exists()
+    elif fault == "source-replaced":
+        assert destination.read_bytes() == publication.read_bytes() == b"unrelated source"
+    elif fault == "source-symlink":
+        assert publication.is_symlink() and publication.read_bytes() == b"unrelated source"
+        assert not os.path.lexists(destination) or destination.is_symlink()
+        assert (tmp_path / "victim").read_bytes() == b"unrelated source"
+    else:
+        assert destination.read_bytes() == b"unrelated destination"
+    if fault not in {"source-replaced", "source-symlink"}:
+        assert not publication.exists()
+    assert not private.parent.exists() and not runner.busy
+
+
+@pytest.mark.parametrize("stage", ["private-file", "publication-file", "private-directory"])
+async def test_get_cleanup_failure_can_retry_close(configured, monkeypatch, tmp_path, stage):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    private = None
+    original_unlink, original_rmdir = Path.unlink, Path.rmdir
+
+    def write_dump(args, kwargs):
+        nonlocal private
+        private = Path(args[5])
+        private.write_bytes(b"memory dump")
+
+    def unlink(path, *args, **kwargs):
+        if (stage == "private-file" and path == private) or (
+            stage == "publication-file" and path == runner._publication
+        ):
+            raise OSError("owned dump still open")
+        return original_unlink(path, *args, **kwargs)
+
+    def rmdir(path, *args, **kwargs):
+        if stage == "private-directory" and private is not None and path == private.parent:
+            raise OSError("owned dump still open")
+        return original_rmdir(path, *args, **kwargs)
+
+    spawn_child(monkeypatch, Child(), write_dump)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(Path, "rmdir", rmdir)
+    with pytest.raises(TransportError, match="owned dump still open"):
+        await runner.run(
+            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
+        )
+    assert runner.busy and private.parent.exists()
+    assert private.exists() == (stage != "private-directory")
+    assert destination.read_bytes() == b"memory dump"
+    with pytest.raises(TransportError, match="owned dump still open"):
+        await runner.close()
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    monkeypatch.setattr(Path, "rmdir", original_rmdir)
+    await runner.close()
+    assert not runner.busy and not private.parent.exists()
+    assert destination.read_bytes() == b"memory dump"
 
 
 async def test_get_reap_failure_keeps_temporary_until_close(configured, monkeypatch, tmp_path):
@@ -904,12 +1200,19 @@ async def test_get_reap_failure_keeps_temporary_until_close(configured, monkeypa
         )
     temporary = runner._temporary
     assert temporary is not None and temporary.exists() and not destination.exists()
+    assert temporary.parent != destination.parent
+    runner._output_directory._finalizer()
+    assert temporary.exists() and temporary.parent.exists()
     monkeypatch.setattr(memory, "_reap", original)
     await runner.close()
-    assert not temporary.exists() and not destination.exists() and not runner.busy
+    assert not temporary.exists() and not temporary.parent.exists()
+    assert not destination.exists() and not runner.busy
 
 
-async def test_pending_spawn_timeout_retains_ownership_for_close(configured, monkeypatch):
+@pytest.mark.parametrize("operation", ["memeset", "memget"])
+async def test_pending_spawn_timeout_retains_ownership_for_close(
+    configured, monkeypatch, operation
+):
     runner, source = configured
     runner.timeout = 0.01
     monkeypatch.setattr(memory, "_SPAWN_RELEASE_TIMEOUT", 0.01)
@@ -921,18 +1224,23 @@ async def test_pending_spawn_timeout_retains_ownership_for_close(configured, mon
         return child
 
     monkeypatch.setattr(memory.asyncio, "create_subprocess_exec", spawn)
-    request = runner.prepare("memeset", "ram", str(source))
+    filename = source if operation == "memeset" else source.with_name("output.hex")
+    request = runner.prepare(operation, "ram", str(filename))
     with pytest.raises(TransportError, match="creation/release"):
         await runner.run(request, Target(), lambda text: None)
     assert runner.busy and runner._spawn is not None and not runner._spawn.cancelled()
+    retained = request.input_filename if operation == "memeset" else runner._temporary
     runner.discard(request)
-    assert request.input_filename.exists()
+    assert retained.exists()
+    if operation == "memget":
+        runner._output_directory._finalizer()
+        assert retained.exists()
     with pytest.raises(TransportError, match="still owned"):
         await runner.run(request, Target(), lambda text: None)
     release.set()
     await runner.close()
     assert child.returncode == -9 and not runner.busy
-    assert not request.input_filename.exists()
+    assert not retained.exists() and not retained.parent.exists()
 
 
 async def test_cancellation_reports_reap_failure_and_close_retries(configured, monkeypatch):
@@ -959,19 +1267,28 @@ async def test_cancellation_reports_reap_failure_and_close_retries(configured, m
     assert child.returncode == -9 and not runner.busy
 
 
-async def test_get_never_removes_replacement_temp(configured, monkeypatch, tmp_path):
+@pytest.mark.parametrize("timing", ["spawn", "open"])
+async def test_get_never_removes_replacement_temp(configured, monkeypatch, tmp_path, timing):
     runner, source = configured
     destination = tmp_path / "output.hex"
     replacement = tmp_path / "replacement.hex"
     replacement.write_bytes(b"unrelated user file")
     temporary = None
+    original_open = os.open
 
     def replace_temp(args, kwargs):
         nonlocal temporary
         temporary = Path(args[5])
-        # os.replace is used only by this adversarial test, not output publication.
-        replacement.replace(temporary)
+        if timing == "spawn":
+            # os.replace is used only by this adversarial test, not output publication.
+            replacement.replace(temporary)
 
+    def open_file(path, *args, **kwargs):
+        if temporary is not None and Path(path) == temporary and timing == "open":
+            replacement.replace(temporary)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
     spawn_child(monkeypatch, Child(), replace_temp)
     with pytest.raises(TransportError, match="replaced"):
         await runner.run(
@@ -979,6 +1296,8 @@ async def test_get_never_removes_replacement_temp(configured, monkeypatch, tmp_p
         )
     assert temporary is not None and temporary.read_bytes() == b"unrelated user file"
     assert not destination.exists() and not runner.busy
+    temporary.unlink()
+    temporary.parent.rmdir()
 
 
 async def test_close_cancellation_still_finishes_reaping(configured, monkeypatch):
