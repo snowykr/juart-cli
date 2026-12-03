@@ -1,0 +1,561 @@
+"""Quartus discovery and bounded, subprocess-isolated JTAG Atlantic transport."""
+
+import asyncio
+import json
+import math
+import os
+import platform
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from .base import Target, TransportError
+
+
+@dataclass(frozen=True)
+class Installation:
+    root: Path
+    directory: Path
+    client: Path
+    atlantic: Path
+    jtagconfig: Path
+    system: str
+
+
+def _installation(root: str | None = None) -> Installation:
+    system = platform.system()
+    if (
+        system not in {"Windows", "Linux"}
+        or platform.machine().lower()
+        not in {
+            "amd64",
+            "x86_64",
+        }
+        or sys.maxsize <= 2**32
+    ):
+        raise TransportError(
+            "Quartus requires native Windows x64 or Linux x64 Python and matching libraries.",
+            code="architecture",
+        )
+    value = root if root is not None else os.environ.get("QUARTUS_ROOTDIR")
+    if not value:
+        raise TransportError(
+            "Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory.",
+            code="installation",
+        )
+    try:
+        base = Path(value).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise TransportError(
+            f"Invalid Quartus installation root: {exc}. Set --quartus-root to a readable installation directory.",
+            code="installation",
+        ) from exc
+    directory = base / ("bin64" if system == "Windows" else "linux64")
+    names = (
+        ("jtag_client.dll", "jtag_atlantic.dll", "jtagconfig.exe")
+        if system == "Windows"
+        else (
+            "libjtag_client.so",
+            "libjtag_atlantic.so",
+            "jtagconfig",
+        )
+    )
+    files = [directory / name for name in names]
+    missing = [str(path) for path in files if not path.is_file()]
+    if missing:
+        raise TransportError(
+            "Missing Quartus x64 libraries/tools: "
+            + ", ".join(missing)
+            + ". Set --quartus-root to the installation containing bin64/linux64.",
+            code="library",
+        )
+    return Installation(base, directory, *files, system)
+
+
+def availability(root: str | None = None) -> dict[str, Any]:
+    """Inspect installation files only; never load vendor code in the UI process."""
+    try:
+        installation = _installation(root)
+    except TransportError as exc:
+        return {
+            "available": False,
+            "detail": str(exc),
+            "root": root or os.environ.get("QUARTUS_ROOTDIR"),
+        }
+    return {
+        "available": True,
+        "detail": "Quartus x64 files found; server, cable driver and native dependencies are checked on connection.",
+        "root": str(installation.root),
+    }
+
+
+def _environment(installation: Installation) -> dict[str, str]:
+    env = os.environ.copy()
+    env["QUARTUS_ROOTDIR"] = str(installation.root)
+    if installation.system == "Linux":
+        env["LD_LIBRARY_PATH"] = str(installation.directory)
+    else:
+        windows = Path(env.get("SystemRoot", r"C:\Windows"))
+        env["PATH"] = os.pathsep.join(
+            map(str, (installation.directory, windows / "System32", windows))
+        )
+    return env
+
+
+_CABLE = re.compile(r"^\s*\d+\)\s+(.+?)\s*$")
+_DEVICE = re.compile(r"^ {2}([0-9a-fA-F]{8})\s+[ !]\s*(.*)$")
+_NODE = re.compile(r"^(?P<indent>[ \t]*)\+ Node (?P<node>[0-9a-fA-F]{8})(?:\s|$)")
+_FAILURE = re.compile(
+    r"\berror\b|\bunable\b|\bfailed\b|\bcannot\b|\bcan't\b|no JTAG hardware|"
+    r"no devices on chain|not connected|not accessible|cannot be accessed|"
+    r"please use latest version|incompatible|permission denied",
+    re.I,
+)
+
+
+def _parse_cables(output: str) -> list[str]:
+    return [
+        match.group(1)
+        for line in output.splitlines()
+        if (match := _CABLE.match(line)) and not match.group(1).startswith("Remote server ")
+    ]
+
+
+def _parse_nodes(
+    output: str, *, cable: str | None = None, device: int | None = None
+) -> dict[str, dict[int, list[int] | None]]:
+    """Validate only selected sections, preserving devices with an incomplete scan."""
+    result: dict[str, dict[int, list[int] | None]] = {}
+    devices: dict[int, list[int] | None] | None = None
+    number = 0
+    for line in output.splitlines():
+        if match := _CABLE.match(line):
+            name = match.group(1)
+            devices = (
+                None
+                if name.startswith("Remote server ") or (cable is not None and name != cable)
+                else result.setdefault(name, {})
+            )
+            number = 0
+        elif devices is not None and _DEVICE.match(line):
+            number += 1
+            if device is None or number == device:
+                devices[number] = None
+        elif devices is not None and number in devices and (match := _NODE.match(line)):
+            if devices[number] is None:
+                devices[number] = []
+            node = int(match.group("node"), 16)
+            if (node >> 8) & 0x7FF == 110 and (node >> 19) & 0xFF == 128:
+                if len(match.group("indent").expandtabs()) > 4:
+                    raise TransportError(
+                        "Hierarchical JTAG UART nodes cannot be selected safely by device/instance.",
+                        code="target",
+                    )
+                instance = node & 0xFF
+                if instance in devices[number]:
+                    raise TransportError(
+                        "Duplicate JTAG UART instance IDs are ambiguous; hierarchical UART selection is unsupported.",
+                        code="target",
+                    )
+                devices[number].append(instance)
+    return result
+
+
+async def _reap(process: asyncio.subprocess.Process, timeout: float = 1.0) -> None:
+    try:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.wait_for(process.wait(), timeout)
+    except (TimeoutError, OSError) as exc:
+        raise TransportError(
+            f"Cannot confirm release of Quartus child PID {process.pid}; kill/reap failed. Retry disconnect before using an external programmer.",
+            code="release",
+        ) from exc
+
+
+def _local_discovery_output(output: str) -> str:
+    lines = []
+    remote = False
+    for line in output.splitlines():
+        if match := _CABLE.match(line):
+            remote = match.group(1).startswith("Remote server ")
+        elif line and not line[0].isspace():
+            # Unsectioned diagnostics are global, not part of an ignored remote server.
+            remote = False
+        if not remote:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+async def _discover(
+    installation: Installation,
+    arguments: list[str],
+    timeout: float,
+    *,
+    owner: "QuartusTransport",
+) -> str:
+    process = await asyncio.create_subprocess_exec(
+        str(installation.jtagconfig),
+        *arguments,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=_environment(installation),
+    )
+    owner._discovery_process = process
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+    except BaseException:
+        await _reap(process)
+        owner._discovery_process = None
+        raise
+    owner._discovery_process = None
+    output = stdout.decode("utf-8", "replace")
+    diagnostic = stderr.decode("utf-8", "replace")
+    local_output = _local_discovery_output(output)
+    local_diagnostic = _local_discovery_output(diagnostic)
+    if process.returncode or _FAILURE.search(local_output + "\n" + local_diagnostic):
+        raise TransportError(
+            "jtagconfig discovery failed: "
+            + (
+                local_diagnostic.strip()
+                or local_output.strip()
+                or diagnostic.strip()
+                or output.strip()
+                or f"exit {process.returncode}"
+            )
+            + ". Check the JTAG server, cable OS driver, permissions and board power.",
+            code="discovery",
+        )
+    return output
+
+
+async def list_cables(root: str | None = None) -> list[str]:
+    installation = _installation(root)
+    owner = QuartusTransport(root)
+    try:
+        return _parse_cables(await _discover(installation, ["--listhardware"], 3.0, owner=owner))
+    except TimeoutError as exc:
+        raise TransportError(
+            "JTAG cable discovery timed out; check the JTAG server and cable driver.",
+            code="timeout",
+        ) from exc
+    except OSError as exc:
+        raise TransportError(
+            f"Cannot run jtagconfig: {exc}. Check Quartus native dependencies.", code="library"
+        ) from exc
+    finally:
+        await owner.close()
+
+
+def _resolve_cable(cable: str | None, cables: list[str]) -> str:
+    if cable is not None:
+        if cable not in cables:
+            raise TransportError(
+                f"Requested cable {cable!r} is unavailable; use --list-cables and check its driver.",
+                code="target",
+            )
+        return cable
+    if len(cables) == 1:
+        return cables[0]
+    raise TransportError(
+        "No unique cable; select an exact --cable from --list-cables.", code="target"
+    )
+
+
+def _resolve_target(
+    target: Target, cables: list[str], nodes: dict[str, dict[int, list[int] | None]] | None
+) -> Target:
+    if target.device is not None and (type(target.device) is not int or target.device < 1):
+        raise TransportError(
+            "--device must be a positive device index starting at 1.", code="target"
+        )
+    if target.instance is not None and (
+        type(target.instance) is not int or not 0 <= target.instance <= 255
+    ):
+        raise TransportError("--instance must be an index from 0 to 255.", code="target")
+    cable = _resolve_cable(target.cable, cables)
+    if target.device is not None and target.instance is not None:
+        return Target(cable, target.device, target.instance)
+    devices = (nodes or {}).get(cable, {})
+    if not devices:
+        raise TransportError(
+            "UART discovery unavailable; specify both --device and --instance.", code="target"
+        )
+    if target.device is None:
+        # A device with no nodes may have failed aji_get_nodes, even at exit status 0.
+        if any(instances is None for instances in devices.values()):
+            raise TransportError(
+                "Incomplete UART node scan; specify --device and --instance explicitly.",
+                code="target",
+            )
+        candidates = [
+            number
+            for number, instances in devices.items()
+            if instances and (target.instance is None or target.instance in instances)
+        ]
+        if len(candidates) != 1:
+            raise TransportError(
+                "No unique UART device; specify --device and --instance.", code="target"
+            )
+        device = candidates[0]
+    else:
+        device = target.device
+    instances = devices.get(device) or []
+    if target.instance is None and len(instances) != 1:
+        raise TransportError(
+            "No unique UART instance; specify --instance (and --device if needed).", code="target"
+        )
+    return Target(cable, device, target.instance if target.instance is not None else instances[0])
+
+
+class QuartusTransport:
+    def __init__(self, root: str | None = None, *, operation_timeout: float = 3.0):
+        if not math.isfinite(operation_timeout) or operation_timeout <= 0:
+            raise ValueError("operation_timeout must be finite and positive")
+        self.root = root
+        self.operation_timeout = operation_timeout
+        self._lock = asyncio.Lock()
+        self._process: asyncio.subprocess.Process | None = None
+        self._discovery_process: asyncio.subprocess.Process | None = None
+        self._selected: Target | None = None
+        self._connected = False
+        self._sequence = 0
+        self._connecting: asyncio.Task | None = None
+        self._epoch = 0
+
+    def info(self) -> dict[str, Any]:
+        return {
+            "driver": "quartus",
+            "connected": self._connected,
+            **asdict(self._selected or Target()),
+            "root": self.root,
+            "worker_pid": self._process.pid if self._process is not None else None,
+            "discovery_pid": (
+                self._discovery_process.pid if self._discovery_process is not None else None
+            ),
+        }
+
+    def _worker_argv(self) -> list[str]:
+        return [sys.executable, "-m", "juart.backends._quartus_worker"]
+
+    async def _stop(self) -> None:
+        self._connected = False
+        discovery = self._discovery_process
+        if discovery is not None:
+            await _reap(discovery)
+            if self._discovery_process is discovery:
+                self._discovery_process = None
+        process = self._process
+        if process is not None:
+            await _reap(process)
+            if self._process is process:
+                self._process = None
+
+    async def _rpc(self, operation: str, *, timeout: float | None = None, **fields: Any) -> Any:
+        process = self._process
+        if process is None or process.stdin is None or process.stdout is None:
+            raise TransportError("Quartus transport is closed.", code="closed")
+        self._sequence += 1
+        sequence = self._sequence
+        accepted = 0
+        try:
+            async with asyncio.timeout(
+                min(timeout, self.operation_timeout)
+                if timeout is not None
+                else self.operation_timeout
+            ):
+                process.stdin.write(
+                    (json.dumps({"id": sequence, "op": operation, **fields}) + "\n").encode()
+                )
+                await process.stdin.drain()
+                while True:
+                    line = await process.stdout.readline()
+                    if not line:
+                        raise TransportError(
+                            "Quartus worker exited; check native library architecture/dependencies and JTAG server.",
+                            code="worker",
+                        )
+                    response = json.loads(line)
+                    if response.get("id") != sequence:
+                        raise ValueError("unexpected RPC response")
+                    if response.get("event") == "accepted":
+                        count = response.get("accepted")
+                        if type(count) is not int or not 0 <= count <= fields.get("length", 0):
+                            raise ValueError("invalid write acknowledgement")
+                        accepted = count
+                        continue
+                    if not response.get("ok"):
+                        error = response.get("error", {})
+                        raise TransportError(
+                            error.get("message", "Quartus worker failed"),
+                            code=error.get("code", "native"),
+                            uncertain=operation == "write",
+                            accepted=accepted,
+                        )
+                    return response.get("result")
+        except asyncio.CancelledError as exc:
+            try:
+                await self._stop()
+            except TransportError as release:
+                release.accepted = accepted
+                release.uncertain = operation == "write"
+                raise
+            if operation == "write":
+                raise TransportError(
+                    "Quartus write interrupted; worker killed and reaped.",
+                    code="cancelled",
+                    uncertain=True,
+                    accepted=accepted,
+                ) from exc
+            raise
+        except Exception as exc:
+            try:
+                await self._stop()
+            except TransportError as release:
+                release.accepted = accepted
+                release.uncertain = operation == "write"
+                raise
+            if isinstance(exc, TransportError):
+                exc.uncertain = exc.uncertain or operation == "write"
+                exc.accepted = accepted
+                raise
+            raise TransportError(
+                "Quartus operation timed out; worker killed and reaped."
+                if isinstance(exc, TimeoutError)
+                else f"Quartus worker communication failed: {exc}",
+                code="timeout" if isinstance(exc, TimeoutError) else "worker",
+                uncertain=operation == "write",
+                accepted=accepted,
+            ) from exc
+
+    async def connect(self, target: Target) -> None:
+        epoch = self._epoch
+        async with self._lock:
+            if epoch != self._epoch:
+                raise TransportError("Connection interrupted by disconnect.", code="closed")
+            self._connecting = asyncio.current_task()
+            try:
+                await self._stop()
+                async with asyncio.timeout(self.operation_timeout):
+                    installation = _installation(self.root)
+                    cables = _parse_cables(
+                        await _discover(
+                            installation, ["--listhardware"], self.operation_timeout, owner=self
+                        )
+                    )
+                    cable = _resolve_cable(target.cable, cables)
+                    nodes = None
+                    if target.device is None or target.instance is None:
+                        try:
+                            nodes = _parse_nodes(
+                                await _discover(
+                                    installation, ["--nodes"], self.operation_timeout, owner=self
+                                ),
+                                cable=cable,
+                                device=target.device,
+                            )
+                        except TransportError as exc:
+                            if exc.code == "release":
+                                raise
+                            raise TransportError(
+                                f"{exc} Specify explicit --device and --instance when node discovery is unavailable.",
+                                code="target",
+                            ) from exc
+                    selected = _resolve_target(target, cables, nodes)
+                    self._process = await asyncio.create_subprocess_exec(
+                        *self._worker_argv(),
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        limit=2 * 1024 * 1024 + 4096,
+                        env=_environment(installation),
+                    )
+                    result = await self._rpc(
+                        "connect", root=str(installation.root), target=asdict(selected)
+                    )
+                    actual = Target(**result)
+                    if actual != selected:
+                        raise TransportError(
+                            f"Quartus opened {actual!r}, not requested {selected!r}.",
+                            code="target_mismatch",
+                        )
+                    self._selected = actual
+                    self.root = str(installation.root)
+                    self._connected = True
+            except BaseException as exc:
+                await self._stop()
+                if isinstance(exc, TimeoutError):
+                    raise TransportError(
+                        "Quartus connection timed out; worker and discovery process reaped.",
+                        code="timeout",
+                    ) from exc
+                if isinstance(exc, OSError):
+                    raise TransportError(
+                        f"Cannot start Quartus tools: {exc}. Check installation and native dependencies.",
+                        code="library",
+                    ) from exc
+                raise
+            finally:
+                self._connecting = None
+
+    async def read(self, max_bytes: int, timeout: float) -> bytes:
+        if type(max_bytes) is not int or not 0 < max_bytes <= 1024 * 1024:
+            raise ValueError("max_bytes must be between 1 and 1048576")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+        async with self._lock:
+            result = await self._rpc("read", timeout=timeout, length=max_bytes)
+            try:
+                data = bytes.fromhex(result)
+                if len(data) > max_bytes:
+                    raise ValueError("oversized read")
+                return data
+            except (TypeError, ValueError) as exc:
+                await self._stop()
+                raise TransportError(
+                    "Invalid read result from Quartus worker.", code="worker"
+                ) from exc
+
+    async def write(self, data: bytes, timeout: float) -> int:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+        async with self._lock:
+            count = await self._rpc("write", timeout=timeout, data=data.hex(), length=len(data))
+            if type(count) is not int or not 0 <= count <= len(data):
+                await self._stop()
+                raise TransportError(
+                    "Invalid accepted count from Quartus worker.", code="worker", uncertain=True
+                )
+            return count
+
+    async def close(self) -> None:
+        self._epoch += 1
+        connecting = self._connecting
+        if connecting is not None and connecting is not asyncio.current_task():
+            connecting.cancel()
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(connecting, return_exceptions=True), 2.0
+                )
+            except TimeoutError as exc:
+                raise TransportError(
+                    "Cannot confirm connection/discovery worker release; retry disconnect.",
+                    code="release",
+                ) from exc
+            if isinstance(results[0], TransportError) and results[0].code == "release":
+                raise results[0]
+        # Do not wait behind a potentially blocked native operation to interrupt it.
+        if self._lock.locked():
+            await self._stop()
+            return
+        async with self._lock:
+            try:
+                if self._process is not None:
+                    await self._rpc("close")
+            finally:
+                await self._stop()

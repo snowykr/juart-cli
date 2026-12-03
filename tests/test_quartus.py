@@ -1,0 +1,705 @@
+import asyncio
+import sys
+
+import pytest
+
+from juart.backends import quartus
+from juart.backends.base import Target, TransportError
+
+CABLE = "USB-Blaster [USB-0]"
+NODES = f"""1) {CABLE}
+  01234567   FPGA
+   + Node 1C006E07  JTAG UART #7
+   + Node 0C006E02  JTAG UART #2
+  89ABCDEF   OTHER
+   + Node 00006E00  Signal Tap #0
+"""
+
+
+@pytest.fixture
+def installation(monkeypatch, tmp_path):
+    monkeypatch.setattr(quartus.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(quartus.platform, "machine", lambda: "x86_64")
+    directory = tmp_path / "linux64"
+    directory.mkdir()
+    for name in ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig"):
+        (directory / name).write_bytes(b"")
+    return quartus._installation(str(tmp_path))
+
+
+def test_parser_preserves_cable_names_and_ignores_remote_server():
+    output = f"1) {CABLE}\n2) Remote server unused: not connected\n3) USB-BlasterII [2-3]\n"
+    assert quartus._parse_cables(output) == [CABLE, "USB-BlasterII [2-3]"]
+
+
+def test_parser_device_ordinals_and_instance_from_nodeid():
+    assert quartus._parse_nodes(NODES) == {CABLE: {1: [7, 2], 2: []}}
+    output = NODES + "  Captured IR: 12345678\n    12345678 noisy debug value\n  12345678   THIRD\n"
+    assert quartus._parse_nodes(output)[CABLE] == {1: [7, 2], 2: [], 3: None}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "    + Node 0C006E07  JTAG UART #7\n",
+        "    + Node 1C006E07  JTAG UART #7\n",
+        "       + Node 0C006E09  JTAG UART #9\n",
+    ],
+)
+def test_duplicate_or_hierarchical_uart_nodes_fail_closed(extra):
+    output = f"1) {CABLE}\n  01234567   FPGA\n    + Node 0C006E07  JTAG UART #7\n" + extra
+    with pytest.raises(TransportError) as error:
+        quartus._parse_nodes(output)
+    assert error.value.code == "target"
+
+
+def test_auto_device_excludes_only_known_non_uart_devices():
+    nodes = quartus._parse_nodes(NODES)
+    assert quartus._resolve_target(Target(instance=7), [CABLE], nodes) == Target(CABLE, 1, 7)
+    with pytest.raises(TransportError, match="instance"):
+        quartus._resolve_target(Target(), [CABLE], nodes)
+    assert quartus._resolve_target(Target(), [CABLE], {CABLE: {1: [7], 2: []}}) == Target(
+        CABLE, 1, 7
+    )
+
+
+@pytest.mark.parametrize("nodes", [{CABLE: {1: [0], 2: None}}, {CABLE: {1: None}}, {}, None])
+def test_incomplete_scan_requires_explicit_target(nodes):
+    with pytest.raises(TransportError, match="specify"):
+        quartus._resolve_target(Target(), [CABLE], nodes)
+    assert quartus._resolve_target(Target(device=4, instance=9), [CABLE], nodes) == Target(
+        CABLE, 4, 9
+    )
+
+
+@pytest.mark.parametrize(
+    "target,cables,nodes",
+    [
+        (Target(), [], None),
+        (Target(), [CABLE, "Other"], None),
+        (Target("Wrong", 1, 0), [CABLE], None),
+        (Target(device=0, instance=0), [CABLE], None),
+        (Target(device=1, instance=-1), [CABLE], None),
+        (Target(device=1, instance=256), [CABLE], None),
+        (Target(), [CABLE], {CABLE: {1: [0], 2: [0]}}),
+    ],
+)
+def test_target_ambiguity_and_invalid_identifiers(target, cables, nodes):
+    with pytest.raises(TransportError):
+        quartus._resolve_target(target, cables, nodes)
+
+
+@pytest.mark.parametrize(
+    "system,machine", [("Darwin", "arm64"), ("Linux", "aarch64"), ("Windows", "x86")]
+)
+def test_unsupported_host_has_actionable_diagnostic(monkeypatch, system, machine):
+    monkeypatch.setattr(quartus.platform, "system", lambda: system)
+    monkeypatch.setattr(quartus.platform, "machine", lambda: machine)
+    result = quartus.availability("/unused")
+    assert not result["available"]
+    assert "x64" in result["detail"]
+
+
+def test_availability_checks_only_trusted_root_files(installation, monkeypatch, tmp_path):
+    monkeypatch.setenv("QUARTUS_ROOTDIR", str(installation.root))
+    assert quartus.availability()["available"]
+    assert quartus.availability()["root"] == str(installation.root)
+    other = tmp_path / "other"
+    assert not quartus.availability(str(other))["available"]
+    installation.atlantic.unlink()
+    assert "libjtag_atlantic.so" in quartus.availability()["detail"]
+
+
+def test_missing_root_guidance(installation, monkeypatch):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    assert "--quartus-root" in quartus.availability()["detail"]
+
+
+def test_invalid_root_returns_diagnostic(installation):
+    result = quartus.availability("invalid\x00root")
+    assert not result["available"]
+    assert "installation root" in result["detail"]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+async def test_timeouts_must_be_finite_positive(timeout):
+    with pytest.raises(ValueError):
+        quartus.QuartusTransport(operation_timeout=timeout)
+    transport = quartus.QuartusTransport()
+    with pytest.raises(ValueError):
+        await transport.read(1, timeout)
+    with pytest.raises(ValueError):
+        await transport.write(b"a", timeout)
+
+
+def test_dependency_environment_excludes_cwd(installation, monkeypatch):
+    monkeypatch.setenv("LD_LIBRARY_PATH", ".:/unsafe")
+    assert quartus._environment(installation)["LD_LIBRARY_PATH"] == str(installation.directory)
+
+
+async def test_list_cables_invokes_hardware_discovery(installation, monkeypatch):
+    async def discover(actual, args, timeout, *, owner):
+        assert actual == installation
+        assert args == ["--listhardware"]
+        return f"1) {CABLE}\n"
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+    assert await quartus.list_cables(str(installation.root)) == [CABLE]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Error when scanning hardware - fail",
+        "Unable to lock chain",
+        "No JTAG hardware available",
+        "SLD nodes in hierarchy lower than 8th-level cannot be accessed",
+    ],
+)
+async def test_exit_zero_discovery_errors_are_rejected(installation, monkeypatch, text):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1])",
+        text,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(TransportError) as error:
+        await quartus._discover(installation, ["--nodes"], 1, owner=quartus.QuartusTransport())
+    assert error.value.code == "discovery"
+    assert process.returncode == 0
+
+
+async def test_discovery_ignores_failed_remote_sections_with_valid_local_cables(
+    installation, monkeypatch
+):
+    output = (
+        "1) Remote server unavailable: not connected\n"
+        "  Error: remote connection failed\n"
+        f"2) {CABLE}\n"
+        "  01234567   FPGA\n"
+        "   + Node 0C006E07 JTAG UART #7\n"
+        "3) Remote server unused: not connected\n"
+        "  Unable to access remote hardware\n"
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1])",
+        output,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    owner = quartus.QuartusTransport()
+    discovered = await quartus._discover(installation, ["--nodes"], 1, owner=owner)
+    assert quartus._parse_cables(discovered) == [CABLE]
+    assert quartus._parse_nodes(discovered) == {CABLE: {1: [7]}}
+    assert owner._discovery_process is None
+    assert owner.info()["discovery_pid"] is None
+    assert process.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "output,diagnostic,returncode",
+    [
+        (
+            f"1) {CABLE}\n  Error: local chain failed\n2) Remote server unused: not connected",
+            "",
+            0,
+        ),
+        (f"1) Remote server unused: not connected\n2) {CABLE}\n  Unable to lock chain", "", 0),
+        (f"1) {CABLE}\n2) Remote server unused: not connected", "Error: local driver failed", 0),
+        (
+            f"1) {CABLE}\n2) Remote server unused: not connected\nError: local driver failed",
+            "",
+            0,
+        ),
+        (
+            f"1) {CABLE}",
+            "1) Remote server unused: not connected\nError: local driver failed",
+            0,
+        ),
+        (f"1) {CABLE}\n2) Remote server unused: not connected", "", 1),
+    ],
+)
+async def test_discovery_remote_sections_do_not_hide_local_failures(
+    installation, monkeypatch, output, diagnostic, returncode
+):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1]); print(sys.argv[2], file=sys.stderr); "
+        "sys.exit(int(sys.argv[3]))",
+        output,
+        diagnostic,
+        str(returncode),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    owner = quartus.QuartusTransport()
+    with pytest.raises(TransportError) as error:
+        await quartus._discover(installation, ["--nodes"], 1, owner=owner)
+    assert error.value.code == "discovery"
+    assert owner._discovery_process is None
+    assert process.returncode == returncode
+
+
+# A real child process with controllable RPC behavior; no vendor library fallback.
+WORKER = r"""
+import json, sys, time
+mode = sys.argv[1]
+for line in sys.stdin:
+    request = json.loads(line)
+    op = request['op']
+    if op == 'connect':
+        result = request['target']
+        if mode == 'mismatch': result['instance'] += 1
+    elif op == 'write':
+        if mode == 'hang_write': time.sleep(60)
+        count = min(2, request['length']) if mode != 'zero' else 0
+        print(json.dumps({'id': request['id'], 'event': 'accepted', 'accepted': count}), flush=True)
+        if mode == 'hang_flush': time.sleep(60)
+        if mode == 'flush_error':
+            print(json.dumps({'id': request['id'], 'ok': False, 'error': {'message': 'flush failed', 'code': 'native'}}), flush=True)
+            continue
+        result = count
+    elif op == 'read':
+        if mode == 'hang_read': time.sleep(60)
+        result = '41005a'[:request['length']*2]
+    elif op == 'close':
+        if mode == 'hang_close': time.sleep(60)
+        result = None
+    if mode == 'malformed':
+        print('not json', flush=True)
+    else:
+        print(json.dumps({'id': request['id'], 'ok': True, 'result': result}), flush=True)
+    if op == 'close': break
+"""
+
+
+async def transport_with_worker(mode="normal", operation_timeout=0.5):
+    transport = quartus.QuartusTransport(operation_timeout=operation_timeout)
+    transport._process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-u",
+        "-c",
+        WORKER,
+        mode,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    transport._connected = True
+    return transport
+
+
+@pytest.mark.parametrize("mode,count", [("normal", 2), ("zero", 0)])
+async def test_rpc_preserves_short_and_zero_writes_and_read_nul(mode, count):
+    transport = await transport_with_worker(mode)
+    process = transport._process
+    try:
+        assert await transport.write(b"abc", 1) == count
+        assert await transport.read(3, 1) == b"A\x00Z"
+        assert await transport.read(1, 1) == b"A"
+    finally:
+        await transport.close()
+    assert process.returncode is not None
+    await transport.close()
+
+
+@pytest.mark.parametrize(
+    "mode,accepted", [("hang_write", 0), ("hang_flush", 2), ("flush_error", 2)]
+)
+async def test_write_timeout_and_flush_errors_kill_reap_preserve_prefix(mode, accepted):
+    transport = await transport_with_worker(mode)
+    process = transport._process
+    with pytest.raises(TransportError) as error:
+        await transport.write(b"abc", 0.15)
+    assert error.value.accepted == accepted
+    assert error.value.uncertain
+    assert process.returncode is not None
+    assert transport._process is None
+    assert not transport.info()["connected"]
+
+
+async def test_write_cancellation_preserves_acknowledged_count_and_reaps():
+    transport = await transport_with_worker("hang_flush", 5)
+    process = transport._process
+    # Observe a real acknowledgement without racing a wall-clock sleep.
+    received = asyncio.Event()
+    original = process.stdout.readline
+
+    async def readline():
+        line = await original()
+        if b'"accepted"' in line:
+            received.set()
+        return line
+
+    process.stdout.readline = readline
+    task = asyncio.create_task(transport.write(b"abc", 5))
+    await asyncio.wait_for(received.wait(), 2)
+    task.cancel()
+    with pytest.raises(TransportError) as error:
+        await task
+    assert error.value.accepted == 2
+    assert error.value.uncertain
+    assert process.returncode is not None
+
+
+async def test_read_cancellation_and_close_interrupt_reap():
+    transport = await transport_with_worker("hang_read", 5)
+    process = transport._process
+    entered = asyncio.Event()
+    original = process.stdin.drain
+
+    async def drain():
+        await original()
+        entered.set()
+
+    process.stdin.drain = drain
+    task = asyncio.create_task(transport.read(10, 5))
+    await entered.wait()
+    await transport.close()
+    with pytest.raises(TransportError):
+        await task
+    assert process.returncode is not None
+    await transport.close()
+
+
+async def test_cancel_read_kills_worker():
+    transport = await transport_with_worker("hang_read", 5)
+    process = transport._process
+    entered = asyncio.Event()
+    original = process.stdin.drain
+
+    async def drain():
+        await original()
+        entered.set()
+
+    process.stdin.drain = drain
+    task = asyncio.create_task(transport.read(10, 5))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert process.returncode is not None
+
+
+async def test_closed_io_never_spawns_worker():
+    transport = quartus.QuartusTransport()
+    with pytest.raises(TransportError) as read_error:
+        await transport.read(1, 1)
+    with pytest.raises(TransportError) as write_error:
+        await transport.write(b"a", 1)
+    assert read_error.value.code == write_error.value.code == "closed"
+    assert not write_error.value.uncertain
+    await transport.close()
+
+
+async def test_serialized_operations_do_not_mix_responses():
+    transport = await transport_with_worker()
+    try:
+        results = await asyncio.gather(
+            transport.write(b"abc", 1), transport.read(3, 1), transport.write(b"a", 1)
+        )
+        assert results == [2, b"A\x00Z", 1]
+    finally:
+        await transport.close()
+
+
+@pytest.mark.parametrize("mode", ["hang_close", "malformed"])
+async def test_close_failure_is_bounded_and_reaped(mode):
+    transport = await transport_with_worker(mode, 0.15)
+    process = transport._process
+    with pytest.raises(TransportError):
+        await transport.close()
+    assert process.returncode is not None
+    await transport.close()
+
+
+@pytest.mark.parametrize("mode", ["normal", "mismatch"])
+async def test_connect_resolves_actual_target_and_reconnect_identity(
+    installation, monkeypatch, mode
+):
+    async def discover(actual, args, timeout, *, owner):
+        if args == ["--listhardware"]:
+            return f"1) {CABLE}\n"
+        return f"1) {CABLE}\n  12345678   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+    monkeypatch.setattr(
+        quartus.QuartusTransport,
+        "_worker_argv",
+        lambda self: [sys.executable, "-u", "-c", WORKER, mode],
+    )
+    transport = quartus.QuartusTransport(str(installation.root), operation_timeout=2)
+    if mode == "mismatch":
+        with pytest.raises(TransportError) as error:
+            await transport.connect(Target())
+        assert error.value.code == "target_mismatch"
+        assert transport._process is None
+    else:
+        await transport.connect(Target())
+        assert transport.info()["device"] == 1
+        assert transport.info()["instance"] == 7
+        await transport.close()
+        assert transport.info()["instance"] == 7
+
+
+@pytest.mark.parametrize("device", [None, 1])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "    + Node 0C006E07 JTAG UART #7\n    + Node 1C006E07 JTAG UART #7\n",
+        "       + Node 0C006E09 JTAG UART #9\n",
+    ],
+)
+async def test_connect_selected_target_ignores_unrelated_uart_ambiguity(
+    installation, monkeypatch, device, invalid
+):
+    unrelated_device = "  89ABCDEF   OTHER\n" + invalid if device is not None else ""
+    output = (
+        "1) Other cable\n  89ABCDEF   OTHER\n" + invalid + f"2) {CABLE}\n  01234567   FPGA\n"
+        "    + Node 0C006E07 JTAG UART #7\n" + unrelated_device
+    )
+
+    async def discover(actual, args, timeout, *, owner):
+        return output
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+    monkeypatch.setattr(
+        quartus.QuartusTransport,
+        "_worker_argv",
+        lambda self: [sys.executable, "-u", "-c", WORKER, "normal"],
+    )
+    transport = quartus.QuartusTransport(str(installation.root), operation_timeout=2)
+    try:
+        await transport.connect(Target(cable=CABLE, device=device))
+        assert transport.info()["cable"] == CABLE
+        assert transport.info()["device"] == 1
+        assert transport.info()["instance"] == 7
+    finally:
+        await transport.close()
+
+
+@pytest.mark.parametrize("device", [None, 1])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "    + Node 0C006E07 JTAG UART #7\n    + Node 1C006E07 JTAG UART #7\n",
+        "       + Node 0C006E09 JTAG UART #9\n",
+    ],
+)
+async def test_connect_selected_target_rejects_relevant_uart_ambiguity(
+    installation, monkeypatch, device, invalid
+):
+    async def discover(actual, args, timeout, *, owner):
+        return f"1) {CABLE}\n  01234567   FPGA\n" + invalid
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+    transport = quartus.QuartusTransport(str(installation.root))
+    with pytest.raises(TransportError) as error:
+        await transport.connect(Target(cable=CABLE, device=device))
+    assert error.value.code == "target"
+    assert transport._process is None
+
+
+async def test_automatic_device_selection_rejects_unrelated_device_hierarchy(
+    installation, monkeypatch
+):
+    output = (
+        f"1) {CABLE}\n  01234567   FPGA\n"
+        "    + Node 0C006E07 JTAG UART #7\n"
+        "  89ABCDEF   OTHER\n"
+        "       + Node 0C006E09 JTAG UART #9\n"
+    )
+
+    async def discover(actual, args, timeout, *, owner):
+        return output
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+    transport = quartus.QuartusTransport(str(installation.root))
+    with pytest.raises(TransportError) as error:
+        await transport.connect(Target(cable=CABLE, instance=7))
+    assert error.value.code == "target"
+    assert transport._process is None
+
+
+async def test_discovery_timeout_and_cancel_reap(installation, monkeypatch):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(TimeoutError):
+        await quartus._discover(installation, ["--nodes"], 0.05, owner=quartus.QuartusTransport())
+    assert process.returncode is not None
+
+
+async def test_reap_failure_is_bounded_keeps_ownership_for_retry(monkeypatch):
+    class Process:
+        pid = 9876
+        returncode = None
+        released = False
+        kills = 0
+
+        def kill(self):
+            self.kills += 1
+
+        async def wait(self):
+            if not self.released:
+                await asyncio.Event().wait()
+            self.returncode = -9
+            return -9
+
+    process = Process()
+    transport = quartus.QuartusTransport()
+    transport._process = process
+    original = quartus._reap
+
+    async def bounded_reap(child):
+        await original(child, 0.01)
+
+    monkeypatch.setattr(quartus, "_reap", bounded_reap)
+    with pytest.raises(TransportError) as error:
+        await transport._stop()
+    assert error.value.code == "release"
+    assert "9876" in str(error.value)
+    assert transport._process is process
+    assert transport.info()["worker_pid"] == 9876
+    process.released = True
+    await transport._stop()
+    assert transport._process is None
+    assert process.kills == 2
+
+
+@pytest.mark.parametrize("arguments", [["--listhardware"], ["--nodes"]])
+@pytest.mark.parametrize("connecting", [False, True])
+async def test_discovery_reap_failure_keeps_ownership_until_close_retry(
+    installation, monkeypatch, arguments, connecting
+):
+    class Process:
+        pid = 8765
+        returncode = None
+        released = False
+        kills = 0
+
+        async def communicate(self):
+            await asyncio.Event().wait()
+
+        def kill(self):
+            self.kills += 1
+
+        async def wait(self):
+            if not self.released:
+                await asyncio.Event().wait()
+            self.returncode = -9
+            return -9
+
+    process = Process()
+    original_reap = quartus._reap
+    original_discover = quartus._discover
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    async def bounded_reap(child):
+        await original_reap(child, 0.01)
+
+    async def discover(actual, args, timeout, *, owner):
+        if args == arguments:
+            return await original_discover(actual, args, timeout, owner=owner)
+        return f"1) {CABLE}\n"
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(quartus, "_reap", bounded_reap)
+    monkeypatch.setattr(quartus, "_discover", discover)
+    transport = quartus.QuartusTransport(str(installation.root), operation_timeout=0.02)
+    with pytest.raises(TransportError) as error:
+        if connecting:
+            await transport.connect(Target())
+        else:
+            await quartus._discover(installation, arguments, 0.01, owner=transport)
+    assert error.value.code == "release"
+    assert transport._discovery_process is process
+    assert transport.info()["discovery_pid"] == process.pid
+    assert process.returncode is None
+    with pytest.raises(TransportError) as error:
+        await transport.close()
+    assert error.value.code == "release"
+    assert transport._discovery_process is process
+    assert process.returncode is None
+    process.released = True
+    await transport.close()
+    assert transport._discovery_process is None
+    assert transport.info()["discovery_pid"] is None
+    assert process.returncode == -9
+    assert process.kills == (4 if connecting else 3)
+    await transport.close()
+
+
+async def test_disconnect_cancels_connect_during_discovery(installation, monkeypatch):
+    started, released = asyncio.Event(), asyncio.Event()
+
+    async def discover(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.set()
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+    transport = quartus.QuartusTransport(str(installation.root))
+    connecting = asyncio.create_task(transport.connect(Target()))
+    await started.wait()
+    await transport.close()
+    assert released.is_set()
+    assert connecting.cancelled()
+    assert transport._process is None
+    assert not transport.info()["connected"]
+
+
+async def test_discovery_cancellation_reaps_child(installation, monkeypatch):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    started = asyncio.Event()
+
+    async def spawn(*args, **kwargs):
+        started.set()
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    owner = quartus.QuartusTransport()
+    discovery = asyncio.create_task(quartus._discover(installation, ["--nodes"], 10, owner=owner))
+    await started.wait()
+    discovery.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await discovery
+    assert process.returncode is not None
