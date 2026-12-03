@@ -13,7 +13,7 @@
 하드웨어 연결 전 다음 항목을 확인하세요.
 
 - [ ] **Python 3.12 이상(64-bit)** 이 설치되어 있으며 Quartus 네이티브 라이브러리 아키텍처(Windows x64 또는 Linux x64)와 일치함.
-- [ ] **[`uv`](https://docs.astral.sh/uv/)** 가 `PATH`에서 실행 가능함.
+- [ ] **[`uv`](https://docs.astral.sh/uv/)**(권장) 또는 기본 **`pip` + `venv`** 가 `PATH`에서 실행 가능함.
 - [ ] **Quartus**(또는 **Quartus Programmer**), JTAG 서버 및 케이블에 맞는 OS 드라이버가 설치되어 있음.
 - [ ] **FPGA에 JTAG UART 디자인이 이미 로드되어 있음**.
 
@@ -21,7 +21,11 @@
 
 ### 1.2 프로젝트 설치 및 로컬 스모크 점검
 
-저장소 루트에서 실행합니다(`uv.lock`이 모든 Python 의존성을 고정합니다).
+저장소 루트에서 실행합니다.
+
+#### 방법 A: `uv` 사용 (권장)
+
+`uv.lock`이 모든 Python 의존성을 고정합니다.
 
 ```bash
 uv sync --dev
@@ -31,8 +35,30 @@ uv run pytest
 uv run ruff check .
 ```
 
-- `juart`와 `python -m juart`는 동일한 진입점을 실행합니다.
 - 배포용 wheel 및 소스 아카이브를 빌드하려면 `uv build`를 실행하세요.
+
+#### 방법 B: `pip` 사용 (`uv` 없이 구성)
+
+```powershell
+# PowerShell (Windows)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\juart.exe --help
+.venv\Scripts\juart.exe --list-drivers
+```
+
+```bash
+# Bash (Linux)
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/juart --help
+.venv/bin/juart --list-drivers
+```
+
+- `pip` 환경에서 개발·테스트 도구를 설치하려면 `pip install --group dev -e .`(pip 25.1 이상) 또는 `pip install pytest pytest-asyncio ruff`를 실행하세요.
+- `uv` 없이 wheel / sdist 패키지를 빌드하려면 `pip install build && python -m build`를 실행하세요.
+
+> **명령 실행 참고**: `juart`와 `python -m juart`는 동일한 진입점을 실행합니다. 아래 섹션의 예제는 `uv run juart ...`로 표기하지만, `pip`로 설치한 경우 `.venv`를 활성화(PowerShell: `.venv\Scripts\Activate.ps1`, Linux: `source .venv/bin/activate`)한 뒤 `juart ...` / `python -m juart ...`를 직접 실행하거나 `.venv\Scripts\juart.exe` / `.venv/bin/juart` 경로로 호출하세요.
 
 ---
 
@@ -291,8 +317,13 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 명령 파싱, 테스트 전용 페이크를 이용한 세션 수명 주기, 네이티브 ABI 픽스처, 워커 타임아웃·회수, 로깅, 터미널 입력, CLI 패키징, 셸 연동을 보드 없이 검증합니다(테스트 페이크는 `tests/`에 국한).
 
 ```bash
+# uv 사용 시
 uv run pytest
 uv run ruff check .
+
+# pip 사용 시 (개발 도구가 설치된 .venv 활성화 후)
+pytest
+ruff check .
 ```
 
 ### 7.2 선택적 실장비 FPGA 에코 수락 테스트
@@ -309,6 +340,8 @@ $env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
 # $env:JUART_HARDWARE_INSTANCE = "0"
 
 uv run pytest -q tests/test_hardware.py
+# pip 환경(uv 없이) 실행 시:
+# .venv\Scripts\python.exe -m pytest -q tests/test_hardware.py
 
 # 테스트 후 opt-in 환경 변수 제거
 Remove-Item Env:JUART_RUN_HARDWARE

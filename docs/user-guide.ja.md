@@ -13,7 +13,7 @@
 実機接続前に以下を確認してください。
 
 - [ ] **Python 3.12 以上（64-bit）** が導入されており、使用する Quartus ネイティブライブラリのアーキテクチャ（Windows x64 または Linux x64）と一致している。
-- [ ] **[`uv`](https://docs.astral.sh/uv/)** が `PATH` 上で利用できる。
+- [ ] **[`uv`](https://docs.astral.sh/uv/)**（推奨）または標準の **`pip` + `venv`** が `PATH` 上で利用できる。
 - [ ] **Quartus**（または **Quartus Programmer**）、JTAG サーバー、およびケーブルに対応する OS ドライバがインストール済みである。
 - [ ] **FPGA に JTAG UART デザインがすでに書き込まれている**。
 
@@ -21,7 +21,11 @@
 
 ### 1.2 インストールとローカル疎通確認
 
-リポジトリルートで以下を実行します（Python 依存関係は `uv.lock` に固定されています）。
+リポジトリルートで実行します。
+
+#### 方法 A: `uv` を使用する場合（推奨）
+
+Python 依存関係は `uv.lock` に固定されています。
 
 ```bash
 uv sync --dev
@@ -31,8 +35,30 @@ uv run pytest
 uv run ruff check .
 ```
 
-- `juart` コマンドと `python -m juart` は同一のエントリポイントです。
 - 配布可能な wheel / sdist を作成する場合は `uv build` を実行します。
+
+#### 方法 B: `pip` を使用する場合（`uv` を使わない環境）
+
+```powershell
+# PowerShell (Windows)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\juart.exe --help
+.venv\Scripts\juart.exe --list-drivers
+```
+
+```bash
+# Bash (Linux)
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/juart --help
+.venv/bin/juart --list-drivers
+```
+
+- 開発・テスト用ツールを `pip` で入れる場合: `pip install --group dev -e .`（pip 25.1 以上）または `pip install pytest pytest-asyncio ruff` を実行します。
+- `uv` なしで wheel / sdist をビルドする場合: `pip install build && python -m build` を実行します。
+
+> **コマンド呼び出しの読み替え**: `juart` コマンドと `python -m juart` は同一のエントリポイントです。以降のセクションでは `uv run juart ...` で表記していますが、`pip` で構築した場合は `.venv` を有効化（PowerShell: `.venv\Scripts\Activate.ps1` / Linux: `source .venv/bin/activate`）して `juart ...` や `python -m juart ...` を直接実行するか、`.venv\Scripts\juart.exe` / `.venv/bin/juart` を指定してください。
 
 ---
 
@@ -291,8 +317,13 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 コマンド解析、フェイク通信を用いたセッション制御、ネイティブ ABI フィクスチャ、ワーカーのタイムアウト回収、ログ、端末入力、CLI パッケージング、シェル連携を実機なしで検証します（テスト用フェイクは `tests/` 内に限定）。
 
 ```bash
+# uv を使用する場合
 uv run pytest
 uv run ruff check .
+
+# pip を使用する場合（開発ツール導入済みの .venv 有効化後）
+pytest
+ruff check .
 ```
 
 ### 7.2 オプトイン実機 FPGA エコー受け入れテスト
@@ -309,6 +340,8 @@ $env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
 # $env:JUART_HARDWARE_INSTANCE = "0"
 
 uv run pytest -q tests/test_hardware.py
+# pip 環境（uv なし）の場合:
+# .venv\Scripts\python.exe -m pytest -q tests/test_hardware.py
 
 # 完了後はオプトイン変数を解除
 Remove-Item Env:JUART_RUN_HARDWARE

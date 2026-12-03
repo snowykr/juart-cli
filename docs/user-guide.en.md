@@ -13,7 +13,7 @@ Operational procedures for installing, connecting, operating, troubleshooting, a
 Confirm the following before connecting to hardware:
 
 - [ ] **Python 3.12+ (64-bit)** installed and matching your Quartus native library architecture (Windows x64 or Linux x64).
-- [ ] **[`uv`](https://docs.astral.sh/uv/)** available in `PATH`.
+- [ ] **[`uv`](https://docs.astral.sh/uv/)** (recommended) or standard **`pip` + `venv`** available in `PATH`.
 - [ ] **Quartus** (or **Quartus Programmer**) installed with its JTAG server and the OS driver matching your JTAG cable.
 - [ ] **FPGA already configured** with a JTAG UART design.
 
@@ -21,7 +21,11 @@ Confirm the following before connecting to hardware:
 
 ### 1.2 Project Installation & Local Smoke Check
 
-Run from the repository root (`uv.lock` pins all Python dependencies):
+Run from the repository root.
+
+#### Option A: Using `uv` (recommended)
+
+`uv.lock` pins all Python dependencies:
 
 ```bash
 uv sync --dev
@@ -31,8 +35,30 @@ uv run pytest
 uv run ruff check .
 ```
 
-- Both `juart` and `python -m juart` invoke the same entry point.
 - To build a distributable wheel and source archive, run `uv build`.
+
+#### Option B: Using `pip` (without `uv`)
+
+```powershell
+# PowerShell (Windows)
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e .
+.venv\Scripts\juart.exe --help
+.venv\Scripts\juart.exe --list-drivers
+```
+
+```bash
+# Bash (Linux)
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/juart --help
+.venv/bin/juart --list-drivers
+```
+
+- To install dev/test tools with `pip`: run `pip install --group dev -e .` (pip 25.1+) or `pip install pytest pytest-asyncio ruff`.
+- To build wheel and sdist packages without `uv`: `pip install build && python -m build`.
+
+> **Invocation note**: Both `juart` and `python -m juart` use the same entry point. In the sections below, examples use `uv run juart ...`; if you installed with `pip`, activate `.venv` (`.venv\Scripts\Activate.ps1` on PowerShell or `source .venv/bin/activate` on Linux) and run `juart ...` / `python -m juart ...` directly (or invoke `.venv\Scripts\juart.exe` / `.venv/bin/juart`).
 
 ---
 
@@ -291,8 +317,13 @@ Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclus
 Hardware-independent tests isolate command parsing, session lifecycle (with test-only fakes), native ABI fixtures, worker timeout/reaping, logging, terminal input, CLI packaging, and shell handoff:
 
 ```bash
+# With uv
 uv run pytest
 uv run ruff check .
+
+# With pip (inside an activated .venv with dev tools installed)
+pytest
+ruff check .
 ```
 
 ### 7.2 Opt-In Physical FPGA Echo Acceptance
@@ -309,6 +340,8 @@ $env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
 # $env:JUART_HARDWARE_INSTANCE = "0"
 
 uv run pytest -q tests/test_hardware.py
+# Or with pip (without uv):
+# .venv\Scripts\python.exe -m pytest -q tests/test_hardware.py
 
 # Clear opt-in flag when done
 Remove-Item Env:JUART_RUN_HARDWARE
