@@ -60,6 +60,28 @@ python3 -m venv .venv
 
 > **Invocation note**: Both `juart` and `python -m juart` use the same entry point. In the sections below, examples use `uv run juart ...`; if you installed with `pip`, activate `.venv` (`.venv\Scripts\Activate.ps1` on PowerShell or `source .venv/bin/activate` on Linux) and run `juart ...` / `python -m juart ...` directly (or invoke `.venv\Scripts\juart.exe` / `.venv/bin/juart`).
 
+### 1.3 Optional In-System Memory Setup
+
+The memory commands require Quartus **`quartus_stp`** and the external teacher-provided **`memset.tcl` / `memget.tcl`** scripts. These scripts are **not bundled** with `juart-cli`; obtain them separately. `--hdl-dir` selects their directory and defaults to `/usr/local/lib/hdl`:
+
+```bash
+juart --hdl-dir /usr/local/lib/hdl
+```
+
+On native Windows, explicitly supply a **Windows-native path**, rather than relying on the Unix default:
+
+```powershell
+juart --hdl-dir "C:\course tools\hdl"
+```
+
+From Cygwin, launch the **native Windows Python** installation's `juart` executable (not Cygwin Python), converting the scripts directory:
+
+```bash
+juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+```
+
+Memory file arguments must use paths native to the **OS running Python**, or paths relative to its current working directory. A Windows Python process cannot use `/cygdrive/...` file paths directly; convert them before entering the command. Quote filenames or paths containing spaces. `--shell` does not change these path rules.
+
 ---
 
 ## 2. Target Discovery & Connection Procedure
@@ -189,6 +211,8 @@ Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores 
 | `:h` / `:help` | Print in-terminal command and keybinding help. |
 | `:q` / `:quit`, `Ctrl+C` | Release UART resources, discard pending buffer (with byte count notice), flush/stop logging, and exit. |
 | `:hex <pairs>` | Send 1–4096 space-separated two-digit hex bytes without appending CR/LF (requires empty buffer and idle connection). |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write memory from an existing input file with a lowercase `.mif` or `.hex` extension. Instance name must match exactly; no wildcards. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Dump/read back memory to a fresh output filename with a lowercase `.mif` or `.hex` extension; refuses an existing output file. Instance name must match exactly; no wildcards. |
 | `:view text`, `:view hex` | Switch RX display format (`text` escapes non-printable/control bytes as `\xNN`; `hex` prints uppercase byte pairs). |
 | `:log start <path>` | Create a new JSONL log file exclusively (`:log start "path with spaces.jsonl"`). |
 | `:log stop` | Flush, close, and report final written/unwritten log counts. |
@@ -196,7 +220,7 @@ Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores 
 | `::` | Send (`direct`) or insert (`buffer`) a literal colon (`:`). |
 | `Esc` | In `COMMAND`: cancel command. In `buffer`: clear the pending line. |
 | `Backspace`, `Delete`, `Left`/`Right`, `Home`/`End` | Edit/navigate in `buffer` or `COMMAND`. In `direct`, `Backspace` sends `0x08`. |
-| `Tab`, `Up`/`Down` *(in `COMMAND`)* | Complete command/subcommand names; browse session-local history (last 100 entries; excludes `:!`, `:hex`, `:log`). |
+| `Tab`, `Up`/`Down` *(in `COMMAND`)* | Complete command/subcommand names; browse session-local history (last 100 entries; excludes `:!`, `:hex`, `:log`, and memory commands including their aliases). |
 
 ### 4.3 Exact Byte Semantics (`direct` vs. `buffer`)
 
@@ -267,7 +291,7 @@ Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclus
 > **Privacy & Retention**:
 > - Device traffic in `tx`/`rx` may contain sensitive data—manage log file retention and permissions yourself.
 > - Logs deliberately **exclude** editor drafts, command history, and shell command text.
-> - `:!`, `:hex`, and `:log` commands are also excluded from in-session command history.
+> - `:!`, `:hex`, `:log`, `:memeset` / `:mset`, and `:memget` / `:mget` commands are also excluded from in-session command history; memory file paths are not retained there.
 
 ### SOP 3: Send Exact Binary Frames via `:hex`
 
@@ -277,6 +301,30 @@ Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclus
    :hex 61 62 63 0d
    ```
 3. *(Optional)* Switch to `:view hex` to inspect exact returned byte values without ASCII interpretation.
+
+### SOP 4: Dump, Write, and Read Back In-System Memory
+
+These commands access memory in the **already loaded FPGA design**; they do not program the FPGA or write flash. They require a safely identified **single cable and single device matching the current UART target**, plus a **unique exact memory instance name**. Ambiguous/multiple targets or duplicate/missing instance names are rejected; specifying `--cable` / `--device` does not make an unsafe multi-target setup acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.
+
+1. Complete the setup in §1.3. Identify the actual instance name (the example `RAM_A` is illustrative), prepare an existing input file, and create the destination directory. Extensions must be lowercase `.mif` or `.hex` (not `.MIF` / `.HEX`).
+2. Wait until UART transmission is idle: an active sender causes the memory command to be rejected, not queued.
+3. Dump the current memory to a **new** filename:
+   ```text
+   :memget RAM_A "memory dumps/before.mif"
+   ```
+4. Write the contents of an **existing** input file:
+   ```text
+   :memeset RAM_A "memory images/update.mif"
+   ```
+5. Read back to another **fresh** filename and inspect/compare the files with a suitable external tool:
+   ```text
+   :mget RAM_A "memory dumps/after.mif"
+   ```
+   `:mset` is the alias of `:memeset`; `:mget` is the alias of `:memget`. Reusing an existing output filename is refused—choose a new one.
+
+For each operation, `juart` automatically disconnects the UART if connected. It restores the connection **only if it was connected beforehand and only after child-process termination and reap are confirmed**, including when the memory operation fails. An initially disconnected session remains disconnected. If process cleanup cannot be confirmed, automatic reconnection is withheld. Reconnection failure is reported **separately** from the memory operation result; inspect `:s` and recover with `:c` after resolving the cause. The transmission mode, pending buffer, and cursor are preserved, and **no UART data is automatically sent**.
+
+Tool output is streamed live with terminal control characters safely rendered, with a **combined stdout/stderr limit of 1 MiB** and a **120-second timeout**. An output-limit breach or timeout fails the operation and triggers process cleanup. Press `Ctrl+C` to cancel the memory operation without quitting. Other typing/pastes during it are discarded, not replayed. A failed or cancelled write may have partially changed memory; read back before retrying. Writes are never automatically retried. Dump publication requires a filesystem supporting hard links (such as NTFS or ext4); unsupported filesystems fail without overwriting the destination. The general-purpose `:!` shell handoff remains available under its existing disconnected-only rules.
 
 ---
 

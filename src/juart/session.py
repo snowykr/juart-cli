@@ -3,7 +3,6 @@
 import asyncio
 from collections import deque
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from math import isfinite
 
@@ -16,6 +15,7 @@ from .commands import (
     parse_command,
     parse_hex,
     parse_log,
+    parse_memory,
 )
 
 
@@ -32,6 +32,7 @@ class Session:
         target: Target = Target(),
         *,
         logger=None,
+        memory=None,
         notify: Callable[[str], None] | None = None,
         on_rx: Callable[[bytes], None] | None = None,
         on_change: Callable[[], None] | None = None,
@@ -42,6 +43,7 @@ class Session:
         self.transport = transport
         self.target = target
         self.logger = logger
+        self.memory = memory
         self.notify = notify
         self.on_rx = on_rx
         self.on_change = on_change
@@ -66,6 +68,11 @@ class Session:
         self._rx_task: asyncio.Task | None = None
         self._cleanup_task: asyncio.Task | None = None
         self._shutdown_task: asyncio.Task | None = None
+        self._memory_task: asyncio.Task | None = None
+        self._memory_needs_close = False
+        self._memory_release_failed = False
+        self._memory_cancel_requested = False
+        self._memory_reconnect = False
         self._queue: deque[_Submission] = deque()
         self._queued_bytes = 0
         self._send_kind: str | None = None
@@ -79,6 +86,19 @@ class Session:
     @property
     def sending(self) -> bool:
         return self._send_task is not None and not self._send_task.done()
+
+    @property
+    def memory_active(self) -> bool:
+        return self._memory_task is not None and not self._memory_task.done()
+
+    @property
+    def _memory_owned(self) -> bool:
+        return self._memory_release_failed or (self.memory is not None and self.memory.busy)
+
+    def cancel_memory(self) -> None:
+        if self.memory_active and not self._memory_cancel_requested:
+            self._memory_cancel_requested = True
+            self._memory_task.cancel()
 
     def _changed(self) -> None:
         if self.on_change is not None:
@@ -121,47 +141,62 @@ class Session:
         self._changed()
 
     async def connect(self) -> None:
+        if self.memory_active:
+            self._error("Memory access is active; UART connect is locked.")
+            return
         async with self._lifecycle_lock:
+            if self.memory_active:
+                self._error("Memory access is active; UART connect is locked.")
+                return
+            await self._connect_unlocked()
+
+    async def _connect_unlocked(self) -> None:
+        if self.closed:
+            self._error("Session is closed.")
+            return
+        if self._memory_owned:
+            self._error("Memory release is not confirmed. Use :disconnect before connecting.")
+            return
+        if self.state == "CONNECTED":
+            self._notice("Already connected.")
+            return
+        if self.state != "DISCONNECTED" or self._owns_transport:
+            self._error("Release is not confirmed. Use :disconnect before connecting.")
+            return
+        self._state("CONNECTING", "connect_started")
+        self._owns_transport = True
+        try:
+            async with self._io_lock:
+                await asyncio.wait_for(
+                    self.transport.connect(self.target), max(3.0, self.write_timeout)
+                )
             if self.closed:
-                self._error("Session is closed.")
-                return
-            if self.state == "CONNECTED":
-                self._notice("Already connected.")
-                return
-            if self.state != "DISCONNECTED":
-                self._error("Release is not confirmed. Use :disconnect before connecting.")
-                return
-            self._state("CONNECTING", "connect_started")
-            self._owns_transport = True
-            try:
-                async with self._io_lock:
-                    await asyncio.wait_for(
-                        self.transport.connect(self.target), max(3.0, self.write_timeout)
-                    )
-                info = self._info()
-                selected = info.get("target", info)
-                if isinstance(selected, Target):
-                    self.target = selected
-                elif isinstance(selected, dict):
-                    self.target = Target(
-                        cable=selected.get("cable", self.target.cable),
-                        device=selected.get("device", self.target.device),
-                        instance=selected.get("instance", self.target.instance),
-                    )
-            except asyncio.CancelledError:
-                await self._release()
-                raise
-            except Exception as error:
-                self._error(f"Connection failed: {error}")
-                code = error.code if isinstance(error, TransportError) else "connect_failed"
-                self._state("ERROR", code)
                 await self._release()
                 return
-            self._generation += 1
-            self._stop_io = False
-            self.last_error = ""
-            self._state("CONNECTED", "connected")
-            self._rx_task = asyncio.create_task(self._receive(self._generation))
+            info = self._info()
+            selected = info.get("target", info)
+            if isinstance(selected, Target):
+                self.target = selected
+            elif isinstance(selected, dict):
+                self.target = Target(
+                    cable=selected.get("cable", self.target.cable),
+                    device=selected.get("device", self.target.device),
+                    instance=selected.get("instance", self.target.instance),
+                )
+        except asyncio.CancelledError:
+            await self._release()
+            raise
+        except Exception as error:
+            self._error(f"Connection failed: {error}")
+            code = error.code if isinstance(error, TransportError) else "connect_failed"
+            self._state("ERROR", code)
+            await self._release()
+            return
+        self._generation += 1
+        self._stop_io = False
+        self.last_error = ""
+        self._state("CONNECTED", "connected")
+        self._rx_task = asyncio.create_task(self._receive(self._generation))
 
     async def _release(self) -> bool:
         try:
@@ -197,17 +232,21 @@ class Session:
         self._stop_io = True
         self._cancel_queue()
         if self._rx_task is not None:
-            self._rx_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._rx_task
+            if not self._rx_task.cancelling():
+                self._rx_task.cancel()
+            # Child cancellation is expected; caller cancellation must propagate.
+            # Shield keeps RX cleanup alive for the protected release retry.
+            await asyncio.shield(asyncio.gather(self._rx_task, return_exceptions=True))
             self._rx_task = None
         if self._send_task is not None:
             # Do not cancel an in-flight write: its bounded result determines delivery.
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(self._send_task)
+            await asyncio.shield(asyncio.gather(self._send_task, return_exceptions=True))
             self._send_task = None
 
     async def disconnect(self) -> None:
+        if self.memory_active:
+            self._memory_reconnect = False
+            self.cancel_memory()
         operation = asyncio.create_task(self._disconnect())
         try:
             await asyncio.shield(operation)
@@ -217,16 +256,42 @@ class Session:
 
     async def _disconnect(self) -> None:
         async with self._lifecycle_lock:
-            if self.state == "DISCONNECTED" and not self._owns_transport:
-                self._notice("Already disconnected.")
-                return
-            self._state("DISCONNECTING", "disconnect_started")
-            await self._stop_workers()
-            await self._release()
+            await self._disconnect_unlocked()
+            await self._close_memory_unlocked()
+
+    async def _disconnect_unlocked(self) -> None:
+        if self.state == "DISCONNECTED" and not self._owns_transport:
+            self._notice("Already disconnected.")
+            return
+        self._state("DISCONNECTING", "disconnect_started")
+        await self._stop_workers()
+        await self._release()
+
+    async def _close_memory_unlocked(self) -> bool:
+        if self.memory is None or not (self._memory_needs_close or self._memory_owned):
+            return True
+        try:
+            await self.memory.close()
+            if self.memory.busy:
+                raise RuntimeError("memory tool still owns a child process")
+        except (Exception, asyncio.CancelledError) as error:
+            self._memory_release_failed = True
+            detail = str(error) or "cleanup cancelled"
+            self._error(f"Memory release failed; ownership is unconfirmed: {detail}")
+            self._state("ERROR", "memory_release_failed")
+            return False
+        self._memory_release_failed = False
+        self._memory_needs_close = False
+        return True
 
     async def shutdown(self) -> None:
+        # Mark closed before waiting for the transaction's lifecycle lock.
+        self.closed = True
+        self.cancel_memory()
         # A cancelled UI handler must not strand a vendor operation or handle.
-        if self._shutdown_task is None:
+        if self._shutdown_task is None or (
+            self._shutdown_task.done() and (self._owns_transport or self._memory_owned)
+        ):
             self._shutdown_task = asyncio.create_task(self._shutdown())
         try:
             await asyncio.shield(self._shutdown_task)
@@ -255,6 +320,114 @@ class Session:
             except Exception as error:
                 self._error(f"Log shutdown failed: {error}")
         self._changed()
+
+    async def _execute_memory(self, operation: str, argument: str) -> CommandResult:
+        try:
+            instance, filename = parse_memory(argument)
+            if self.memory is None:
+                raise ValueError("Memory commands are unavailable; configure the external tools.")
+            if self.memory_active or self._memory_owned:
+                raise ValueError("Memory tool is busy or release is unconfirmed; use :disconnect.")
+            if self.sending:
+                raise ValueError("Busy sending; memory access is locked.")
+            if self.context == "SHELL" or self.state not in {"DISCONNECTED", "CONNECTED"}:
+                raise ValueError("Memory access requires DISCONNECTED or CONNECTED.")
+            if self._owns_transport != (self.state == "CONNECTED"):
+                raise ValueError("Transport ownership is unconfirmed; use :disconnect.")
+            request = self.memory.prepare(operation, instance, filename)
+        except Exception as error:
+            return self._error(f"Memory preflight failed: {error}")
+        self._memory_cancel_requested = False
+        self._memory_reconnect = self.state == "CONNECTED"
+        task = asyncio.create_task(self._memory_transaction(operation, request, self.target))
+        self._memory_task = task
+        self._changed()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            caller_cancelled = asyncio.current_task().cancelling()
+            if self._memory_task is task:
+                self.cancel_memory()
+            # The dispatcher may be cancelled, but it must not abandon cleanup.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+            if caller_cancelled:
+                raise
+            return self._error("Memory command cancelled; no UART bytes were replayed.")
+        finally:
+            self._changed()
+
+    async def _memory_transaction(self, operation: str, request, target: Target) -> CommandResult:
+        async with self._lifecycle_lock:
+            if self.closed:
+                return self._error("Session is closed.")
+            if self.sending or self._memory_owned:
+                return self._error("Memory preflight failed: transport or memory tool is busy.")
+            if self.state not in {"CONNECTED", "DISCONNECTED"} or (
+                self._owns_transport != (self.state == "CONNECTED")
+            ):
+                return self._error("Memory preflight failed: transport ownership is unconfirmed.")
+            command_error = ""
+            write_started = False
+            self._notice(f"Memory {operation}: releasing UART access; pending bytes retained.")
+            try:
+                await self._disconnect_unlocked()
+                if self.state != "DISCONNECTED" or self._owns_transport:
+                    return self._error("Memory command not started: UART release is unconfirmed.")
+                self._memory_needs_close = True
+                self._notice(f"Memory {operation}: running external tool.")
+                write_started = operation == "memeset"
+                await self.memory.run(request, target, self._notice)
+            except asyncio.CancelledError:
+                command_error = "Memory command cancelled; no UART bytes were replayed."
+            except Exception as error:
+                command_error = f"Memory command failed: {error}"
+            # Shield finalization from further cancellation. The lock stays held until
+            # the child is reaped and any permitted UART restoration has settled.
+            cleanup = asyncio.create_task(self._finish_memory(target))
+            while True:
+                try:
+                    restore_error = await asyncio.shield(cleanup)
+                    break
+                except asyncio.CancelledError:
+                    command_error = "Memory command cancelled; no UART bytes were replayed."
+                    if cleanup.cancelled():
+                        self._memory_release_failed = True
+                        self._state("ERROR", "memory_release_failed")
+                        restore_error = "Memory cleanup cancelled; ownership is unconfirmed."
+                        break
+            errors = [message for message in (command_error, restore_error) if message]
+            if errors:
+                if command_error and write_started:
+                    errors.append(
+                        "Memory may be partially modified; read back before retrying. No automatic retry."
+                    )
+                return self._error(" ".join(errors))
+            self.last_error = ""
+            self._notice(f"Memory {operation}: completed; no UART bytes were replayed.")
+            return CommandResult()
+
+    async def _finish_memory(self, target: Target) -> str:
+        self.target = target
+        if not await self._close_memory_unlocked():
+            return self.last_error
+        # Cancellation can arrive while the original UART disconnect is settling.
+        if self._owns_transport:
+            await self._disconnect_unlocked()
+        if self.state != "DISCONNECTED":
+            return f"UART release failed: {self.last_error or 'ownership is unconfirmed'}"
+        if self._memory_reconnect and not self.closed:
+            self._notice("Memory access released; restoring the original UART target.")
+            await self._connect_unlocked()
+            self.target = target
+            if self.state != "CONNECTED":
+                return f"UART reconnect failed: {self.last_error or 'connection not restored'}"
+        else:
+            self._notice("Memory access released; UART remains disconnected.")
+        return ""
 
     def _transport_failure(self, error: Exception, generation: int) -> None:
         if generation != self._generation or self._stop_io:
@@ -295,6 +468,8 @@ class Session:
     def _submit(self, data: bytes, kind: str) -> CommandResult:
         if self.closed:
             return self._error("Session is closed.")
+        if self.memory_active or self._memory_owned:
+            return self._error("Memory access owns the device; UART submissions are locked.")
         if self.state != "CONNECTED" or self._stop_io:
             return self._error("Not connected. Use :connect; input was not transmitted.")
         if self.sending and (kind != "direct" or self._send_kind != "direct"):
@@ -481,6 +656,10 @@ class Session:
     def status(self) -> str:
         logging = "on" if self.logger is not None and self.logger.active else "off"
         progress = f"sending {self.send_accepted}/{self.send_requested}" if self.sending else "idle"
+        if self.memory_active:
+            progress = "memory access active"
+        elif self._memory_owned:
+            progress = "memory release unconfirmed"
         return (
             f"[{self.state.lower()}] [{self.mode}] [{self.context.lower()}] "
             f"pending={len(self.buffer)}/{MAX_PAYLOAD} [{progress}] "
@@ -499,7 +678,11 @@ class Session:
         if not name:
             return CommandResult()
         result = CommandResult()
-        if name in {"direct", "buffer"}:
+        if self.memory_active and name not in {"status", "info", "help", "disconnect", "quit"}:
+            return self._error("Memory access is active; commands are locked.")
+        if name in {"memeset", "memget"}:
+            result = await self._execute_memory(name, parsed.argument)
+        elif name in {"direct", "buffer"}:
             if self.sending:
                 return self._error("Busy sending; mode changes are locked.")
             if name == "direct" and self.buffer:
@@ -556,6 +739,8 @@ class Session:
                 "  :q / :quit           Release resources and exit.\n"
                 "  :hex <pairs>         Send exact bytes, e.g. :hex 61 62 63.\n"
                 "  :view text|hex       Select receive display format.\n"
+                "  :mset / :memeset <instance> <file>  Write memory with external tools.\n"
+                "  :mget / :memget <instance> <file>   Read memory with external tools.\n"
                 "  :log start <path>    Create a new JSONL log; quote paths with spaces.\n"
                 "  :log stop            Flush and close the log.\n"
                 "  :! [shell command]   Run a command, or open an interactive shell.\n"
@@ -570,14 +755,19 @@ class Session:
                 "  Command: Enter executes; Tab completes; Up/Down browse history.\n"
                 "  Command Esc cancels and restores pending transmission input.\n"
                 "  Ctrl+D sends 04 in direct; ignored in buffer/command.\n"
-                "  Ctrl+C quits outside the child shell.\n"
+                "  Ctrl+C cancels memory access; otherwise quits outside the child shell.\n"
                 "\n"
                 "Status and shell\n"
                 "  Indicators: connection, mode, pending bytes, sending progress, view/log.\n"
                 "  Shell requires :d first; return from the shell to resume editing.\n"
+                "  Memory access retains pending bytes and restores only an originally connected UART.\n"
                 f"  Selected shell: {self.shell or 'not selected'}."
             )
         elif name == "!":
+            if self._memory_owned:
+                return self._error(
+                    "Shell requires confirmed memory release; use :disconnect first."
+                )
             if self.state != "DISCONNECTED" or self._owns_transport:
                 return self._error(f"Shell requires DISCONNECTED (now {self.state}); use :d first.")
             result = CommandResult(shell_requested=True, shell_command=parsed.argument or None)
@@ -654,6 +844,10 @@ class Session:
             return self._error("Session is closed.")
         if self.context == "SHELL":
             return CommandResult()
+        if self.memory_active:
+            if name == "ctrl-c":
+                self.cancel_memory()
+            return self._error("Memory access is active; input was not applied.")
         if name == "ctrl-c":
             await self.shutdown()
             return CommandResult(exit_requested=True, ok=self.state == "DISCONNECTED")
@@ -807,6 +1001,8 @@ class Session:
     async def paste(self, text: str) -> CommandResult:
         if self.closed:
             return self._error("Session is closed.")
+        if self.memory_active:
+            return self._error("Memory access is active; paste was not applied.")
         if self.context == "SHELL":
             return CommandResult()
         error = self._validate_paste(text)

@@ -116,6 +116,7 @@ You can invoke the CLI either as `juart` or via `python -m juart`. See the [User
 | `--instance N` | JTAG UART instance index (`0`–`255`). |
 | `--quartus-root PATH` | Quartus installation directory (overrides `QUARTUS_ROOTDIR`). |
 | `--shell PATH` | Shell executable for `:!` (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
+| `--hdl-dir PATH` | Directory containing external memory Tcl scripts (default: `/usr/local/lib/hdl`; use a native Windows path with Windows Python). |
 
 > `--list-drivers` and `--list-cables` are mutually exclusive and run non-interactively. Starting an interactive session requires a TTY.
 
@@ -137,10 +138,37 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `:view text\|hex` | Toggle RX display between sanitized ASCII text and uppercase hex bytes. |
 | `:log start <path>` | Create a new JSONL log file exclusively (quote paths containing spaces). |
 | `:log stop` | Flush and close the active JSONL log file. |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
 | `:! [command]` | Run a shell command or open an interactive shell (requires `DISCONNECTED` state via `:d`). |
 | `::` | Send (`direct`) or insert (`buffer`) a literal `:`. |
 | `Esc` | Cancel command input, or clear the pending buffer in `buffer` mode. |
 | `Tab`, `Up` / `Down` | Command completion and session-local command history (in command mode). |
+
+## Memory Read/Write
+
+Memory commands require Quartus `quartus_stp` and teacher-supplied `memset.tcl` / `memget.tcl` in `--hdl-dir`; these external scripts are not bundled. The default directory is `/usr/local/lib/hdl`. For Windows Python, pass native Windows paths:
+
+```powershell
+juart --hdl-dir "C:/course/hdl"
+```
+
+From Cygwin, convert the directory before launching Windows Python (this syntax is for POSIX shells only):
+
+```bash
+juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+```
+
+Use an exact, uniquely named memory instance, never wildcards, and a lowercase `.mif` or `.hex` extension. Relative memory file paths resolve from the current working directory; quote paths containing spaces. For absolute paths in a Windows process, use native Windows paths (for example, `"C:/course/memory files/input.mif"`), not `/cygdrive/...` paths.
+
+```text
+:memeset ram_inst "memory files/input.mif"
+:memget ram_inst "memory files/readback.hex"
+```
+
+`:mset` and `:mget` are aliases. Choose a new output file for `:memget` / `:mget`; existing files are never overwritten. The safety guard permits only a single cable and a single FPGA matching the selected UART target, with a unique exact memory name. These commands do not program or flash the FPGA.
+
+The UART disconnects automatically before the tool runs. Only a previously connected UART is reconnected, after the tool has been safely terminated and reaped, even when the tool fails; otherwise it stays disconnected. Pending buffer input is preserved and never resent automatically. Tool output appears live in the terminal, with a combined stdout/stderr limit of 1 MiB and a 120-second timeout. Tool and reconnection failures are shown. The existing `:!` shell handoff remains available and still requires manual disconnection with `:d`.
 
 ## Development & Testing
 

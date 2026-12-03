@@ -36,6 +36,10 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--device", type=nonnegative_index, help="driver-reported device index")
     result.add_argument("--instance", type=nonnegative_index, help="driver-reported UART index")
     result.add_argument("--quartus-root", help="Quartus directory (or QUARTUS_ROOTDIR)")
+    result.add_argument(
+        "--hdl-dir",
+        help="directory containing memset.tcl/memget.tcl (default: /usr/local/lib/hdl; use a native Windows path on Windows)",
+    )
     result.add_argument("--shell", help="shell executable for :! (cmd, PowerShell, or POSIX shell)")
     return result
 
@@ -70,6 +74,7 @@ async def run(args: argparse.Namespace) -> int:
         return 2
 
     from juart.logging import JsonLogger
+    from juart.memory import QuartusMemory
     from juart.session import Session
     from juart.terminal import run_terminal
 
@@ -87,6 +92,7 @@ async def run(args: argparse.Namespace) -> int:
         transport,
         Target(args.cable, args.device, args.instance),
         logger=JsonLogger(on_error=log_error),
+        memory=QuartusMemory(args.quartus_root, args.hdl_dir),
     )
     return await run_terminal(session, shell=args.shell)
 

@@ -99,7 +99,9 @@ class _Terminal:
         logging = "on" if logger is not None and logger.active else "off"
         pending = len(session.buffer)
         sending = ""
-        if session.sending:
+        if session.memory_active:
+            sending = " [memory busy; Ctrl+C cancels; input discarded]"
+        elif session.sending:
             sending = f" [sending {session.send_accepted}/{session.send_requested}]"
         return (
             f"[{session.state.lower()}] [{session.mode}] [{session.context}] "
@@ -136,6 +138,22 @@ class _Terminal:
             self.output_queue.put_nowait(("RX", render_rx(data, self.session.view)))
         self.app.invalidate()
 
+    def changed(self) -> None:
+        if self.session.memory_active:
+            # Input already queued with the command must not become UART data later.
+            while not self.input_queue.empty():
+                operation, value = self.input_queue.get_nowait()
+                if operation == "key" and value == "ctrl-c":
+                    self.session.cancel_memory()
+        self.app.invalidate()
+
+    def enqueue(self, operation: str, value: str) -> None:
+        if self.session.memory_active:
+            if operation == "key" and value == "ctrl-c":
+                self.session.cancel_memory()
+            return
+        self.input_queue.put_nowait((operation, value))
+
     def bindings(self) -> KeyBindings:
         bindings = KeyBindings()
         names = {
@@ -158,7 +176,7 @@ class _Terminal:
         for key, name in names.items():
 
             def handler(event, name=name):
-                self.input_queue.put_nowait(("key", name))
+                self.enqueue("key", name)
 
             bindings.add(key)(handler)
 
@@ -167,18 +185,18 @@ class _Terminal:
             # POSIX foreground SIGINT reaches both CLI and child shell. During
             # shell handoff the child handles it; otherwise use normal cleanup.
             if self.session.context != "SHELL":
-                self.input_queue.put_nowait(("key", "ctrl-c"))
+                self.enqueue("key", "ctrl-c")
 
         @bindings.add(Keys.BracketedPaste)
         def paste(event):
-            self.input_queue.put_nowait(("paste", event.data))
+            self.enqueue("paste", event.data)
 
         @bindings.add(Keys.Any)
         def literal(event):
             # Unknown terminal/function/control sequences must not become TX bytes.
             key = event.key_sequence[-1].key
             if isinstance(key, str) and not isinstance(key, Keys) and len(key) == 1:
-                self.input_queue.put_nowait(("key", key))
+                self.enqueue("key", key)
 
         return bindings
 
@@ -309,7 +327,7 @@ class _Terminal:
         session.notify, session.on_rx, session.on_change = (
             self.notify,
             self.on_rx,
-            self.app.invalidate,
+            self.changed,
         )
         failures: list[BaseException] = []
         try:
@@ -321,6 +339,7 @@ class _Terminal:
             except BaseException as exc:
                 failures.append(exc)
             try:
+                session.closed = True
                 for task in self.tasks:
                     task.cancel()
                 for task in self.tasks:

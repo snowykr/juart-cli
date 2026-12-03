@@ -116,6 +116,7 @@ CLI は `juart` コマンドまたは `python -m juart` のどちらからでも
 | `--instance N` | JTAG UART インスタンス番号（`0`〜`255`）。 |
 | `--quartus-root PATH` | Quartus インストールディレクトリ（`QUARTUS_ROOTDIR` より優先）。 |
 | `--shell PATH` | `:!` で使用するシェル実行ファイル（`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`）。 |
+| `--hdl-dir PATH` | 外部メモリ Tcl スクリプトのディレクトリ（デフォルト: `/usr/local/lib/hdl`。Windows Python ではネイティブ Windows パスを使用）。 |
 
 > `--list-drivers` と `--list-cables` は排他指定であり、非対話モードで実行されます。対話セッションの起動には TTY が必要です。
 
@@ -137,10 +138,37 @@ CLI は `juart` コマンドまたは `python -m juart` のどちらからでも
 | `:view text\|hex` | 受信表示をエスケープ済みテキストと大文字 HEX 表示の間で切り替えます。 |
 | `:log start <path>` | 新規 JSONL ログファイルを排他作成して記録開始（空白を含むパスは引用符で囲みます）。 |
 | `:log stop` | 記録中の JSONL ログをフラッシュして閉じます。 |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` または `.hex` ファイルからメモリインスタンスへ書き込みます。 |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | メモリインスタンスを新規 `.mif` または `.hex` ファイルへ読み出します。既存の出力先は拒否します。 |
 | `:! [command]` | 外部コマンドを実行、または対話シェルを起動（事前に `:d` で `DISCONNECTED` 状態にする必要があります）。 |
 | `::` | リテラルの `:` を送信（`direct`）または挿入（`buffer`）します。 |
 | `Esc` | コマンド入力のキャンセル、または `buffer` モード中の未送信入力をクリアします。 |
 | `Tab`, `Up` / `Down` | コマンド補完とセッション内コマンド履歴の参照（コマンド入力時）。 |
+
+## メモリの読み書き
+
+メモリコマンドには Quartus `quartus_stp` と、教員から提供される `memset.tcl` / `memget.tcl` が必要です。これらの外部スクリプトは同梱されていないため、`--hdl-dir` に配置してください。デフォルトは `/usr/local/lib/hdl` です。Windows Python にはネイティブ Windows パスを渡します。
+
+```powershell
+juart --hdl-dir "C:/course/hdl"
+```
+
+Cygwin から Windows Python を起動する場合はディレクトリを変換します（以下は POSIX シェル専用の構文です）。
+
+```bash
+juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+```
+
+ワイルドカードを使わず、一意に識別できるメモリインスタンスの正確な名前と小文字の `.mif` または `.hex` 拡張子を指定します。相対メモリファイルパスは現在の作業ディレクトリ基準で解決され、空白を含むパスは引用符で囲みます。Windows プロセスに絶対パスを渡す場合は `/cygdrive/...` ではなく、ネイティブ Windows パス（例: `"C:/course/memory files/input.mif"`）を使用します。
+
+```text
+:memeset ram_inst "memory files/input.mif"
+:memget ram_inst "memory files/readback.hex"
+```
+
+`:mset` と `:mget` は別名です。`:memget` / `:mget` には新規出力ファイルを指定してください。既存ファイルは上書きしません。安全チェックでは、選択した UART 対象と一致する単一ケーブル・単一 FPGA、および一意に完全一致するメモリ名のみを許可します。これらのコマンドは FPGA のプログラミングやフラッシュ書き込みを行いません。
+
+ツール実行前に UART を自動切断します。ツールが失敗した場合も、プロセスが安全に終了・回収された後で、実行前に接続していた UART のみ再接続します。それ以外は切断状態を維持します。未送信バッファは保持され、自動再送されません。ツール出力は端末へリアルタイム表示され、stdout/stderr 合計の上限は 1 MiB、タイムアウトは 120 秒です。ツールや再接続の失敗も表示されます。既存の `:!` シェル連携は引き続き利用でき、事前に `:d` による手動切断が必要です。
 
 ## 開発とテスト
 
