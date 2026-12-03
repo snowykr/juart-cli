@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>juart — Installation and usage</title><style>body{max-width:960px;margin:40px auto;padding:0 24px;font:16px/1.7 system-ui,sans-serif;color:#192938}h1,h2{line-height:1.3}h2{margin-top:36px;border-bottom:1px solid #ddd}pre{padding:16px;background:#f2f5f8;overflow:auto}code{font-family:ui-monospace,monospace}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:10px;text-align:left}a{color:#145c80}@media print{body{margin:0;max-width:none}pre{white-space:pre-wrap}}</style></head>
+<body><h1>juart — Installation and usage</h1>
+<p>A JTAG UART terminal with direct and buffered input, HEX transmission, shell escape, and optional JSONL communication logs.</p>
+<h2>Development environment</h2>
+<p>Install uv and use Python 3.12 or newer. From the project directory:</p>
+<pre>uv sync --dev
+uv run juart --help
+uv run juart --list-drivers
+uv run pytest
+uv run ruff check .</pre>
+<p><code>uv.lock</code> records dependencies. The package exposes both <code>juart</code> and <code>python -m juart</code>. To build an installable wheel, run <code>uv build</code>.</p>
+<h2>Quartus and hardware setup</h2>
+<p>Install Quartus, its JTAG server, and the OS driver appropriate to the cable. Match the native runtime architecture to the vendor libraries. The FPGA must already contain a JTAG UART design. The application does not distribute vendor DLLs, drivers, or teacher-provided bitstreams.</p>
+<pre># PowerShell — replace this example with your Quartus installation
+$env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
+uv run juart --list-drivers
+uv run juart --list-cables
+uv run juart --quartus-root $env:QUARTUS_ROOTDIR</pre>
+<p>Use the exact cable identifier shown by enumeration. Device numbering follows the JTAG chain (first device is 1); UART instance numbers follow vendor discovery. For example, after checking your actual configuration:</p>
+<pre>uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0</pre>
+<p>If discovery is ambiguous or incomplete, specify the device and instance explicitly. <code>jtagconfig --debug</code> from the same installation can inspect the chain. Diagnostics distinguish missing libraries, unsupported runtime, server/scan failures, contention, and disconnected hardware. A missing device leaves the interactive application available for commands and a later <code>:connect</code>.</p>
+<p>Vendor calls execute in a separate process. Read/write timeouts terminate that process, release its OS resources, and report delivery uncertainty. A write accepted by the vendor library is recorded separately from the subsequent flush, so a stalled flush does not erase the known accepted-byte count.</p>
+<h2>Terminal and shell environments</h2>
+<p>Run the native Windows environment from PowerShell, CMD, Git Bash, or Cygwin. Shell choice and Python runtime are separate. WSL can either invoke Windows executables through interoperability or use Linux Python with Linux Quartus libraries and working USB forwarding/JTAG server access. Each runtime needs its matching vendor installation. Physical communication must be verified for the selected device-access route.</p>
+<pre># Explicit shell selection examples
+uv run juart --shell powershell.exe
+uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
+# POSIX runtime with a Linux vendor installation
+uv run juart --quartus-root /opt/intelFPGA/quartus --shell /bin/bash</pre>
+<p>In Cygwin Bash or Mintty, use the native Windows virtual environment and select the Cygwin shell explicitly:</p>
+<pre>/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"</pre>
+<p>Cygwin normally prepares its own PATH through its shell profile. For a profile-free validation shell, prepend <code>/usr/bin:/bin</code> to that process's PATH so commands resolve to Cygwin tools. Keep the Windows user/system PATH unchanged. Cygwin Bash, its own PTY, and a hidden Mintty window have been tested with native Windows Python; the Mintty check used programmatic keyboard input.</p>
+<p>Hardware-independent tests run separately from board validation. The hardware adapter uses runtime-matched Windows or Linux vendor libraries.</p>
+<h2>Physical echo acceptance</h2>
+<p>The opt-in tests require the teacher's <code>juart_echo</code> design to be loaded already. They never program, reset, or flash the board and do not send its stop byte <code>04</code>. Without the opt-in environment variable, hardware tests are skipped.</p>
+<pre># PowerShell: select the exact installed runtime and cable
+$env:JUART_RUN_HARDWARE = "1"
+$env:JUART_HARDWARE_ROOT = "C:/altera/25.1std/qprogrammer"
+$env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
+uv run pytest -q tests/test_hardware.py
+Remove-Item Env:JUART_RUN_HARDWARE
+
+uv run juart --quartus-root C:/altera/25.1std/qprogrammer</pre>
+<p>Verified on a <code>5CEBA4F23C7</code> with USB-Blaster and Quartus Programmer 25.1: direct echo; exact buffer payloads of 3, 63, 64, 65, 256, and 4096 bytes, with no TX for an empty buffer; binary HEX echo and JSONL records; resource release, independent UART acquisition, and reconnect with retained input. Separate integration checks confirmed retained input across volatile SRAM reprogramming, with no automatic replay, and physical echo through native Windows Python in Mintty.</p>
+<h2>Input and commands</h2>
+<p>The initial mode is <code>[direct]</code>: characters transmit immediately. <code>:buffer</code> switches to an editable line; Enter submits only the edited bytes, without adding CR or LF. The status area displays connection, mode, pending input, view, and logging state. Receive output remains separate from editing.</p>
+<table><thead><tr><th>Command/key</th><th>Action</th></tr></thead><tbody>
+<tr><td><code>:direct</code>, <code>:buffer</code></td><td>Select transmission mode. Clear or submit a pending line before returning to direct.</td></tr>
+<tr><td><code>:c</code>, <code>:d</code>, <code>:r</code></td><td>Connect, release UART resources while retaining the CLI, or reconnect.</td></tr>
+<tr><td><code>:q</code>, Ctrl+C</td><td>Release resources and exit. Pending editor input is discarded with a count.</td></tr>
+<tr><td><code>:s</code>, <code>:i</code>, <code>:h</code></td><td>Status, connection information, help. Long aliases are also accepted.</td></tr>
+<tr><td><code>::</code></td><td>Insert/send a literal colon.</td></tr>
+<tr><td>Esc</td><td>Cancel a command, or clear the pending buffer while editing transmission input.</td></tr>
+<tr><td>Backspace/Delete, arrows, Home/End</td><td>Edit or navigate buffered input. Direct Backspace sends byte 08.</td></tr>
+<tr><td>Tab, Up/Down in COMMAND</td><td>Command completion and session-local command history.</td></tr>
+<tr><td><code>:hex 61 62 63</code></td><td>Send exact binary bytes without appending CR, with an empty editor and idle connection.</td></tr>
+<tr><td><code>:view text</code>, <code>:view hex</code></td><td>Select receive representation.</td></tr>
+<tr><td><code>:! command</code>, <code>:!</code></td><td>Run a command or interactive shell while disconnected; return to the preserved editor.</td></tr>
+<tr><td><code>:log start "path with spaces.jsonl"</code>, <code>:log stop</code></td><td>Record to a new file exclusively, or flush and stop recording.</td></tr>
+</tbody></table>
+<p>Buffer capacity and maximum submitted length are 4096 ASCII/Tab bytes. Empty idle Enter sends nothing, even while disconnected. Enter is a submit action in buffer mode, not a transmitted character. Use <code>:hex 0d</code> or <code>:hex 0a</code> explicitly when the device protocol needs a terminator. Direct-mode Enter still sends CR. Disconnected buffer editing is retained and requires a new Enter after connecting. Single-line ASCII/Tab paste follows colon command rules; multiline/control-containing paste is rejected as a whole. Local TX echo is off in direct mode.</p>
+<p>In direct mode, Ctrl+D sends byte 04. In the supplied teacher echo design this enters the stopped state; KEY[1] resets the application and UART/FIFOs. In buffer mode Ctrl+D leaves the editor unchanged. Sending <code>abc</code> in buffer mode transmits exactly <code>61 62 63</code>. The teacher FPGA's two HEX digits show the final received byte, so they retain <code>63</code>, not the complete string. Explicitly sending CR afterwards changes that display to <code>0D</code>. Batch transmission does not make the board a string display.</p>
+<h2>Delivery errors and logging</h2>
+<p>Confirmed zero-byte failures preserve the text buffer for explicit retry. Partial or uncertain delivery clears the active editor, reports accepted bytes, and displays a recoverable snapshot. Re-enter a payload deliberately after inspecting the device state; automatic replay could duplicate device commands.</p>
+<p>Logs contain accepted TX and raw RX bytes as HEX, UTC timestamps, sequence numbers, target identifiers, and structured lifecycle/result events. Device traffic may contain sensitive data. Logs exclude editor drafts, command history, and shell command text; shell/HEX/log-path commands are also excluded from history. File failures or queue overflow stop logging with a visible error while leaving the UART session available. Choose a fresh filename and manage retention yourself.</p>
+<h2>Validation boundaries</h2>
+<p>The test suite separates command/editor behavior, session lifecycle with fake transports, native-library ABI fixtures, worker timeout and process cleanup, logging, terminal input, CLI packaging, and shell execution. Test fakes are confined to tests. Hardware acceptance additionally requires a connected board, installed vendor runtime, verified bitstream/pins, and measurement of FIFO saturation. Programming is performed only through an explicit external programmer command after disconnect.</p>
+</body></html>
