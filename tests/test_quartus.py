@@ -279,6 +279,11 @@ for line in sys.stdin:
             print(json.dumps({'id': request['id'], 'ok': False, 'error': {'message': 'flush failed', 'code': 'native'}}), flush=True)
             continue
         result = count
+        if mode == 'invalid_count': result = 'invalid'
+        if mode == 'mismatched_count': result = count - 1
+        if mode == 'regressed_ack':
+            result = count - 1
+            print(json.dumps({'id': request['id'], 'event': 'accepted', 'accepted': result}), flush=True)
     elif op == 'read':
         if mode == 'hang_read': time.sleep(60)
         result = '41005a'[:request['length']*2]
@@ -335,6 +340,33 @@ async def test_write_timeout_and_flush_errors_kill_reap_preserve_prefix(mode, ac
     assert process.returncode is not None
     assert transport._process is None
     assert not transport.info()["connected"]
+
+
+@pytest.mark.parametrize("mode", ["invalid_count", "mismatched_count", "regressed_ack"])
+@pytest.mark.parametrize("release_fails", [False, True])
+async def test_invalid_final_write_reply_preserves_accepted_prefix(
+    monkeypatch, mode, release_fails
+):
+    transport = await transport_with_worker(mode)
+    process = transport._process
+    stop = transport._stop
+
+    async def failed_release():
+        await stop()
+        raise TransportError("release failed", code="release")
+
+    if release_fails:
+        monkeypatch.setattr(transport, "_stop", failed_release)
+    try:
+        with pytest.raises(TransportError) as error:
+            await transport.write(b"abc", 1)
+        assert error.value.accepted == 2
+        assert error.value.uncertain
+        assert error.value.code == ("release" if release_fails else "worker")
+        assert process.returncode is not None
+        assert transport._process is None
+    finally:
+        await stop()
 
 
 async def test_write_cancellation_preserves_acknowledged_count_and_reaps():
@@ -540,6 +572,66 @@ async def test_automatic_device_selection_rejects_unrelated_device_hierarchy(
     assert transport._process is None
 
 
+@pytest.mark.parametrize("streams", ["stdout", "stderr", "stdout,stderr"])
+async def test_discovery_output_overflow_reaps_child(installation, monkeypatch, streams):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-u",
+        "-c",
+        "import sys\nwhile True:\n"
+        f" for name in {streams.split(',')!r}:\n"
+        "  stream = getattr(sys, name); stream.write('x' * 64); stream.flush()\n",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(quartus, "_DISCOVERY_OUTPUT_LIMIT", 256)
+    owner = quartus.QuartusTransport()
+    try:
+        with pytest.raises(TransportError, match="256-byte output limit") as error:
+            await quartus._discover(installation, ["--nodes"], 2, owner=owner)
+        assert error.value.code == "discovery"
+        assert len(str(error.value)) < 100
+        assert process.returncode is not None
+        assert owner.info()["discovery_pid"] is None
+    finally:
+        await quartus._reap(process)
+
+
+@pytest.mark.parametrize("stdout_size", [128, 129])
+async def test_discovery_output_budget_is_shared_and_inclusive(
+    installation, monkeypatch, stdout_size
+):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        f"import sys; sys.stdout.write('x' * {stdout_size}); sys.stderr.write('y' * 128)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(quartus, "_DISCOVERY_OUTPUT_LIMIT", 256)
+    owner = quartus.QuartusTransport()
+    try:
+        if stdout_size == 128:
+            assert await quartus._discover(installation, ["--nodes"], 2, owner=owner) == "x" * 128
+        else:
+            with pytest.raises(TransportError, match="256-byte output limit"):
+                await quartus._discover(installation, ["--nodes"], 2, owner=owner)
+        assert process.returncode is not None
+        assert owner.info()["discovery_pid"] is None
+    finally:
+        await quartus._reap(process)
+
+
 async def test_discovery_timeout_and_cancel_reap(installation, monkeypatch):
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -606,7 +698,15 @@ async def test_discovery_reap_failure_keeps_ownership_until_close_retry(
         released = False
         kills = 0
 
-        async def communicate(self):
+        @property
+        def stdout(self):
+            return self
+
+        @property
+        def stderr(self):
+            return self
+
+        async def read(self, size):
             await asyncio.Event().wait()
 
         def kill(self):

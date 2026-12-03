@@ -21,7 +21,7 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
 - **Opt-In Structured JSONL Logging**
   - Record accepted TX bytes, raw RX bytes, lifecycle transitions, and delivery results to a brand-new JSONL file via `:log start <path>` / `:log stop`.
   - Disk I/O is isolated in a bounded worker subprocess so filesystem errors or queue overflows never block or terminate the UART session.
-- **Honest Delivery Accounting**
+- **Partial Writes and Retry Behavior**
   - Confirmed zero-byte failures retain the text buffer for explicit retry.
   - Partial or uncertain writes clear the editor, report accepted byte counts, and print a recoverable snapshot—never silently replaying potentially duplicated commands.
 
@@ -37,14 +37,23 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
 
 ## Quick Start
 
-### Install with `uv` (recommended)
+### Install from PyPI
+
+```bash
+uv tool install juart-cli
+juart --help
+```
+
+Alternatively, run `python -m pip install juart-cli` in an activated virtual environment. Neither method requires a source checkout. For these installations, use `juart` instead of `uv run juart` in the examples below.
+
+### Install from a source checkout with `uv`
 
 ```bash
 uv sync --dev
 uv run juart --help
 ```
 
-### Install with `pip` (without `uv`)
+### Install from a source checkout with `pip`
 
 ```powershell
 # PowerShell (Windows)

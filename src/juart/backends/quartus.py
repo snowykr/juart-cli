@@ -104,6 +104,8 @@ def _environment(installation: Installation) -> dict[str, str]:
     return env
 
 
+_DISCOVERY_OUTPUT_LIMIT = 1024 * 1024
+
 _CABLE = re.compile(r"^\s*\d+\)\s+(.+?)\s*$")
 _DEVICE = re.compile(r"^ {2}([0-9a-fA-F]{8})\s+[ !]\s*(.*)$")
 _NODE = re.compile(r"^(?P<indent>[ \t]*)\+ Node (?P<node>[0-9a-fA-F]{8})(?:\s|$)")
@@ -207,13 +209,51 @@ async def _discover(
         env=_environment(installation),
     )
     owner._discovery_process = process
+    captured = 0
+    overflow = False
+
+    async def collect(stream: asyncio.StreamReader) -> bytes:
+        nonlocal captured, overflow
+        data = bytearray()
+        while chunk := await stream.read(65536):
+            if overflow:
+                continue
+            captured += len(chunk)
+            if captured > _DISCOVERY_OUTPUT_LIMIT:
+                overflow = True
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                # Keep draining both pipes so process.wait() can confirm release.
+                continue
+            data.extend(chunk)
+        return bytes(data)
+
+    async def capture() -> tuple[bytes, bytes]:
+        async with asyncio.TaskGroup() as group:
+            stdout = group.create_task(collect(process.stdout))
+            stderr = group.create_task(collect(process.stderr))
+            await process.wait()
+        return stdout.result(), stderr.result()
+
+    reader = asyncio.create_task(capture())
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+        # Timeout/cancellation must leave readers alive until kill/reap finishes.
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(reader), timeout)
     except BaseException:
         await _reap(process)
         owner._discovery_process = None
         raise
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
     owner._discovery_process = None
+    if overflow:
+        raise TransportError(
+            f"jtagconfig discovery exceeded the {_DISCOVERY_OUTPUT_LIMIT}-byte output limit.",
+            code="discovery",
+        )
     output = stdout.decode("utf-8", "replace")
     diagnostic = stderr.decode("utf-8", "replace")
     local_output = _local_discovery_output(output)
@@ -385,7 +425,11 @@ class QuartusTransport:
                         raise ValueError("unexpected RPC response")
                     if response.get("event") == "accepted":
                         count = response.get("accepted")
-                        if type(count) is not int or not 0 <= count <= fields.get("length", 0):
+                        if (
+                            operation != "write"
+                            or type(count) is not int
+                            or not accepted <= count <= fields["length"]
+                        ):
                             raise ValueError("invalid write acknowledgement")
                         accepted = count
                         continue
@@ -397,7 +441,10 @@ class QuartusTransport:
                             uncertain=operation == "write",
                             accepted=accepted,
                         )
-                    return response.get("result")
+                    result = response.get("result")
+                    if operation == "write" and (type(result) is not int or result != accepted):
+                        raise ValueError("invalid final write acknowledgement")
+                    return result
         except asyncio.CancelledError as exc:
             try:
                 await self._stop()
@@ -525,13 +572,7 @@ class QuartusTransport:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         async with self._lock:
-            count = await self._rpc("write", timeout=timeout, data=data.hex(), length=len(data))
-            if type(count) is not int or not 0 <= count <= len(data):
-                await self._stop()
-                raise TransportError(
-                    "Invalid accepted count from Quartus worker.", code="worker", uncertain=True
-                )
-            return count
+            return await self._rpc("write", timeout=timeout, data=data.hex(), length=len(data))
 
     async def close(self) -> None:
         self._epoch += 1

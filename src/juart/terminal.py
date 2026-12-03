@@ -63,13 +63,13 @@ class _Terminal:
     ) -> None:
         self.session = session
         self.shell = shell
-        self.output = output
         self.auto_connect = auto_connect
         self.input_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self.output_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self.pending_output: tuple[str, str] | None = None
         self.output_lock = asyncio.Lock()
         self.tasks: list[asyncio.Task] = []
+        self.shell_task: asyncio.Task | None = None
         self.shell_executable: str | None = None
         self.return_code = 0
         self.status_control = FormattedTextControl(self.status)
@@ -95,14 +95,12 @@ class _Terminal:
 
     def status(self) -> str:
         session = self.session
-        logger = getattr(session, "logger", None)
+        logger = session.logger
         logging = "on" if logger is not None and logger.active else "off"
-        pending = len(session.buffer.encode("ascii", errors="replace"))
+        pending = len(session.buffer)
         sending = ""
         if session.sending:
-            accepted = getattr(session, "send_accepted", 0)
-            requested = getattr(session, "send_requested", 0)
-            sending = f" [sending {accepted}/{requested}]"
+            sending = f" [sending {session.send_accepted}/{session.send_requested}]"
         return (
             f"[{session.state.lower()}] [{session.mode}] [{session.context}] "
             f"[pending {pending} bytes]{sending} [log {logging}] [view {session.view}]"
@@ -202,10 +200,11 @@ class _Terminal:
                     self.pending_output = None
                     for _ in range(63):
                         try:
-                            message = self.output_queue.get_nowait()
+                            self.pending_output = self.output_queue.get_nowait()
                         except asyncio.QueueEmpty:
                             break
-                        self.print_message(*message)
+                        self.print_message(*self.pending_output)
+                        self.pending_output = None
 
     async def handle_result(self, result: CommandResult | None) -> bool:
         if result is None:
@@ -234,7 +233,13 @@ class _Terminal:
                 session.shell = self.shell_executable
             async with self.output_lock:
                 async with in_terminal():
-                    status = await run_shell(command, self.shell_executable)
+                    if self.app.is_done:
+                        return
+                    self.shell_task = asyncio.current_task()
+                    try:
+                        status = await run_shell(command, self.shell_executable)
+                    finally:
+                        self.shell_task = None
             self.notify(f"Shell exited with status {status}.")
         except asyncio.CancelledError:
             self.notify("Shell interrupted.")
@@ -275,6 +280,10 @@ class _Terminal:
         if failure is not None and self.app.is_running and not self.app.is_done:
             self.app.exit(exception=failure)
 
+    def cancel_shell(self, future: asyncio.Future) -> None:
+        if self.shell_task is not None:
+            self.shell_task.cancel()
+
     def start(self) -> None:
         try:
             self.shell_executable = resolve_shell(self.shell)
@@ -289,6 +298,10 @@ class _Terminal:
         ]
         for task in self.tasks:
             task.add_done_callback(self.worker_done)
+        # Stop an active shell before run_async waits for its terminal handoff.
+        # Do not cancel workers entering in_terminal() while awaiting cursor reports.
+        assert self.app.future is not None
+        self.app.future.add_done_callback(self.cancel_shell)
 
     async def run(self) -> int:
         session = self.session
