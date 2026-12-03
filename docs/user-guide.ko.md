@@ -1,0 +1,332 @@
+[English](user-guide.en.md) | [日本語](user-guide.ja.md) | [한국어](user-guide.ko.md) · [README로 돌아가기](../README.ko.md)
+
+# juart 운영 런북 및 사용자 가이드
+
+`juart-cli`(직접·버퍼 전송, 정확한 HEX 입출력, 셸 전환, 선택적 JSONL 로깅을 지원하는 대화형 JTAG UART 터미널)의 설치, 연결, 일상 운영, 장애 복구 및 실장비 검증 절차를 정리한 운영 런북입니다.
+
+---
+
+## 1. 사전 점검 및 환경 구성
+
+### 1.1 작업 환경 사전 체크리스트
+
+하드웨어 연결 전 다음 항목을 확인하세요.
+
+- [ ] **Python 3.12 이상(64-bit)** 이 설치되어 있으며 Quartus 네이티브 라이브러리 아키텍처(Windows x64 또는 Linux x64)와 일치함.
+- [ ] **[`uv`](https://docs.astral.sh/uv/)** 가 `PATH`에서 실행 가능함.
+- [ ] **Quartus**(또는 **Quartus Programmer**), JTAG 서버 및 케이블에 맞는 OS 드라이버가 설치되어 있음.
+- [ ] **FPGA에 JTAG UART 디자인이 이미 로드되어 있음**.
+
+> **범위 경계**: `juart-cli`는 벤더 DLL/공유 라이브러리, 케이블 OS 드라이버, FPGA 비트스트림을 배포하지 않으며, 하드웨어를 자동으로 프로그래밍·리셋·플래시하지 않습니다.
+
+### 1.2 프로젝트 설치 및 로컬 스모크 점검
+
+저장소 루트에서 실행합니다(`uv.lock`이 모든 Python 의존성을 고정합니다).
+
+```bash
+uv sync --dev
+uv run juart --help
+uv run juart --list-drivers
+uv run pytest
+uv run ruff check .
+```
+
+- `juart`와 `python -m juart`는 동일한 진입점을 실행합니다.
+- 배포용 wheel 및 소스 아카이브를 빌드하려면 `uv build`를 실행하세요.
+
+---
+
+## 2. 대상 탐색 및 연결 절차
+
+### 2.1 벤더 파일 검증 및 케이블 열거
+
+아래 경로 예시는 실제 Quartus 설치 디렉터리로 바꿔 실행하세요.
+
+```powershell
+# PowerShell (Windows)
+$env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
+uv run juart --list-drivers
+uv run juart --list-cables
+```
+
+```bash
+# Bash (Linux)
+export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
+uv run juart --list-drivers
+uv run juart --list-cables
+```
+
+정상 확인 기준:
+1. `--list-drivers`가 `quartus	available	...`를 출력함(UI 프로세스에 벤더 라이브러리를 로드하지 않고 `bin64` 또는 `linux64` 필수 파일 존재 여부만 점검).
+2. `--list-cables`가 감지된 로컬 JTAG 케이블의 정확한 식별자를 한 줄에 하나씩 출력함.
+
+### 2.2 실행 및 대상 지정
+
+- **케이블·디바이스·UART 인스턴스가 유일한 경우**:
+  ```powershell
+  uv run juart --quartus-root $env:QUARTUS_ROOTDIR
+  ```
+- **명시적 대상 지정**(케이블/디바이스/인스턴스가 여러 개이거나 노드 스캔이 불완전한 경우):
+  ```bash
+  uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
+  ```
+  - `--cable`: `--list-cables`가 출력한 정확한 문자열.
+  - `--device`: JTAG 체인의 1부터 시작하는 디바이스 번호(첫 번째 디바이스가 `1`).
+  - `--instance`: 벤더 탐색이 보고하는 JTAG UART 인스턴스 번호(`0`–`255`).
+
+탐색 결과가 모호하거나 불완전하면 동일한 Quartus 설치의 `jtagconfig`로 체인을 직접 점검하세요.
+
+```bash
+jtagconfig --debug
+```
+
+### 2.3 시작 동작 및 워커 격리
+
+- **시작 시 장치가 없는 경우**: CLI는 `DISCONNECTED` 상태로 열린 채 유지되므로 명령 입력, 로그 설정, `:!` 실행 후 나중에 `:c`(`:connect`)로 연결할 수 있습니다.
+- **서브프로세스 격리**: 모든 벤더 호출(`jtag_client` / `jtag_atlantic`)은 별도 워커 프로세스(`_quartus_worker`)에서 제한된 타임아웃(기본 3초)으로 실행됩니다.
+- **타임아웃 안전성**: 읽기/쓰기 타임아웃이 발생하면 워커 프로세스를 강제 종료·회수해 OS 핸들을 해제하고 전송 불확실성을 보고합니다. 벤더 라이브러리가 수락한 바이트 수는 `flush()` **이전**에 부모 프로세스에 보고되므로, flush가 멈추더라도 이미 수락된 바이트 수는 유실되지 않습니다.
+
+---
+
+## 3. 터미널 및 셸 런타임 플레이북
+
+`:!`에 사용할 셸 선택(`--shell` / `COMSPEC` / `SHELL`)과 Python 런타임은 독립적입니다. 지원하는 셸은 `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`입니다.
+
+### 3.1 네이티브 Windows (PowerShell, CMD, Git Bash)
+
+네이티브 Windows x64 Python과 Windows용 Quartus(`bin64`)를 함께 사용합니다.
+
+```powershell
+# :!에 PowerShell 명시 지정
+uv run juart --shell powershell.exe
+
+# :!에 Git Bash 명시 지정
+uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
+```
+
+### 3.2 Cygwin Bash 및 Mintty
+
+**네이티브 Windows** 가상 환경의 `python.exe`를 실행하고 `cygpath -w`로 Cygwin Bash를 명시 지정하세요.
+
+```bash
+/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"
+```
+
+- Cygwin은 일반적으로 셸 프로파일을 통해 자체 `PATH`를 구성합니다.
+- 프로파일 없는 검증용 셸에서는 해당 프로세스의 `PATH` 앞에 `/usr/bin:/bin`을 추가해 Cygwin 도구가 우선 해석되도록 하세요. **Windows 사용자/시스템 `PATH`는 변경하지 마세요.**
+- 검증 완료 환경: Cygwin Bash, Cygwin PTY, 숨겨진 Mintty 창에서 네이티브 Windows Python 실행(Mintty 검증은 프로그래밍 방식 키 입력 사용).
+
+### 3.3 WSL (Windows Subsystem for Linux)
+
+일관된 런타임 조합 중 하나를 선택하고 해당 경로로 실제 통신을 확인하세요.
+
+1. **Windows 상호 운용(Interop)**: WSL에서 네이티브 Windows Python(`.venv/Scripts/python.exe`)과 Windows Quartus `bin64` 호출.
+2. **WSL 내 네이티브 Linux**: Linux x64 Python + Linux Quartus(`linux64`) + 동작하는 USB 포워딩 또는 JTAG 서버 연결 사용:
+   ```bash
+   uv run juart --quartus-root /opt/intelFPGA/quartus --shell /bin/bash
+   ```
+
+---
+
+## 4. 동작 모드, 상태 표시줄 및 명령 레퍼런스
+
+### 4.1 상태 표시줄 읽기
+
+인라인 상단 상태 줄에 실시간 세션 상태가 표시되며, 스크롤되는 `[RX]` / `[juart]` 출력과 분리되어 편집 줄을 방해하지 않습니다.
+
+```text
+[connected] [buffer] [TRANSMIT] [pending 12 bytes] [log on] [view text]
+```
+
+| 항목 | 값 / 의미 |
+| --- | --- |
+| 연결 상태 | `disconnected`, `connecting`, `connected`, `disconnecting`, `error` |
+| 전송 모드 | `direct`(초기 모드) 또는 `buffer` |
+| 입력 컨텍스트 | `TRANSMIT`, `COMMAND`, `SHELL` |
+| 대기 바이트 수 | 로컬 텍스트 버퍼에 보관 중인 바이트 수(`0`–`4096`) |
+| 전송 중 배지 *(전송 중에만 표시)* | `[sending <accepted>/<requested>]` |
+| 로깅 상태 | `log on` 또는 `log off` |
+| 수신 표시 형식 | `view text` 또는 `view hex` |
+
+### 4.2 명령 및 단축키 표
+
+어느 전송 모드에서나 `:`를 누르면 `COMMAND` 컨텍스트로 전환됩니다(`Esc`로 취소하고 대기 중인 버퍼 복원).
+
+| 명령 / 키 | 동작 |
+| --- | --- |
+| `:direct`, `:buffer` | 전송 모드 전환. `:direct`로 돌아가기 전에 대기 중인 버퍼를 전송하거나 비워야 합니다. |
+| `:c` / `:connect` | 대상 UART에 연결합니다. |
+| `:d` / `:disconnect` | CLI와 대기 중인 버퍼를 유지한 채 UART 점유를 해제합니다. |
+| `:r` / `:reconnect` | 연결 해제 후 다시 연결합니다. |
+| `:s` / `:status` | `shell`과 `last_error`를 포함한 전체 상태를 출력합니다. |
+| `:i` / `:info` | 드라이버, 확정된 `cable` / `device` / `instance`, 상태, 워커 PID를 출력합니다. |
+| `:h` / `:help` | 터미널 내 명령·키 도움말을 표시합니다. |
+| `:q` / `:quit`, `Ctrl+C` | UART 리소스를 해제하고 대기 버퍼를 폐기(바이트 수 안내)하며 로그를 플러시·종료한 뒤 나갑니다. |
+| `:hex <pairs>` | 공백 구분 2자리 HEX(1~4096바이트)를 CR/LF 없이 그대로 전송(빈 버퍼 및 유휴 연결 필요). |
+| `:view text`, `:view hex` | 수신 표시 전환(`text`는 비출력/제어 바이트를 `\xNN`으로 이스케이프, `hex`는 대문자 16진 출력). |
+| `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백 포함 경로는 `:log start "path with spaces.jsonl"`처럼 따옴표 사용). |
+| `:log stop` | 로그를 플러시하고 닫으며 마지막 기록 시퀀스 및 미기록 건수를 보고합니다. |
+| `:! <command>`, `:!` | `DISCONNECTED` 상태에서 셸 명령 실행 또는 대화형 셸 열기. 복귀 시 편집 상태를 유지합니다. |
+| `::` | 리터럴 콜론(`:`)을 전송(`direct`) 또는 삽입(`buffer`). |
+| `Esc` | `COMMAND`에서 명령 취소, `buffer` 편집 중에는 대기 중인 입력 줄 전체 삭제. |
+| `Backspace`, `Delete`, `←`/`→`, `Home`/`End` | `buffer` / `COMMAND` 편집 및 커서 이동. `direct`에서 `Backspace`는 `0x08` 전송. |
+| `Tab`, `↑`/`↓` *(`COMMAND` 중)* | 명령/하위 명령 자동 완성 및 세션 로컬 이력 탐색(최근 100개, `:!`/`:hex`/`:log` 제외). |
+
+### 4.3 정확한 바이트 전송 규칙 (`direct` vs. `buffer`)
+
+| 입력 | `[direct]` 모드 | `[buffer]` 모드 |
+| --- | --- | --- |
+| 출력 가능 ASCII (`0x20`–`0x7E`) | 즉시 전송(로컬 TX 에코 꺼짐) | 커서 위치에 삽입(최대 4096바이트) |
+| `Tab` | `0x09` 즉시 전송 | 버퍼에 삽입(`0x09`) |
+| `Enter` | CR(`0x0D`) 즉시 전송 | 편집된 바이트**만** 전송(CR/LF 미추가). 빈 버퍼 유휴 상태의 `Enter`는 연결 해제 중에도 아무것도 전송하지 않음. |
+| `Backspace` | `0x08` 즉시 전송 | 커서 앞 문자 삭제 |
+| `Ctrl+D` | `0x04` 즉시 전송 | 무시(편집기 변경 없음) |
+| 명시적 CR / LF | `Enter`가 CR 전송, LF는 `:hex 0a` | 장치 프로토콜이 종단 문자를 요구하면 `:hex 0d` 또는 `:hex 0a` 명시 전송 |
+| 한 줄 ASCII/Tab 붙여넣기 | `:` 명령 전환 규칙 적용 | `:` 명령 전환 규칙 적용 |
+| 여러 줄 / 제어 문자 포함 붙여넣기 | 전체 일괄 거부 | 전체 일괄 거부 |
+
+- **연결 해제 중 편집**: `DISCONNECTED` 상태에서 `buffer` 모드에 입력한 내용은 `:connect` 이후에도 유지되며, 연결 후 `Enter`를 새로 눌러야 전송됩니다.
+- **전송 중 잠금**: 버퍼 또는 HEX 전송이 진행되는 동안에는 전송이 정산될 때까지 버퍼 편집, 추가 전송, 모드 전환이 잠깁니다.
+
+### 4.4 보드 참고 사항 (`juart_echo` 레퍼런스 디자인)
+
+제공된 `juart_echo` FPGA 디자인을 대상으로 테스트할 때의 참고 사항:
+- `direct` 모드에서 `Ctrl+D`(`0x04`)를 전송하면 FPGA 애플리케이션이 **정지(stopped)** 상태에 들어갑니다. 보드의 `KEY[1]`을 누르면 애플리케이션과 UART/FIFO가 리셋됩니다.
+- `buffer` 모드에서 `abc`를 전송하면 정확히 `61 62 63`이 전송됩니다. 보드의 2자리 7-세그먼트 HEX 표시기는 **마지막으로 수신한 1바이트**만 표시하므로 전체 문자열이 아니라 `63`이 남습니다. 이어서 CR을 명시적으로 전송하면 표시가 `0D`로 바뀝니다.
+
+---
+
+## 5. 표준 운영 절차 (SOP)
+
+### SOP 1: 세션과 초안을 유지한 채 FPGA 재프로그래밍하기
+
+`quartus_pgm` 등 외부 프로그래머에 JTAG 접근 권한을 넘길 때의 표준 절차입니다.
+
+1. *(선택)* `:buffer` 모드에 작성 중인 입력이 있어도 그대로 보존됩니다.
+2. JTAG UART 점유를 해제합니다.
+   ```text
+   :d
+   ```
+   상태 표시줄이 `[disconnected]`인지 확인합니다.
+3. 셸 전환으로 외부 프로그래머를 실행합니다(대화형 셸은 `:!`만 입력).
+   ```text
+   :! quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;path/to/design.sof"
+   ```
+   자식 셸이 실행 중일 때 `Ctrl+C`는 `juart`가 아닌 자식 프로세스로 전달됩니다.
+4. 셸 종료 메시지(`[juart] Shell exited with status 0.`)를 확인합니다. 기존 모드와 대기 버퍼가 자동 복원되며 **자동 재전송은 일어나지 않습니다**.
+5. UART에 다시 연결합니다.
+   ```text
+   :c
+   ```
+6. 전송할 준비가 되면 의도적으로 `Enter`를 눌러 보존된 버퍼를 전송합니다.
+
+### SOP 2: 구조화 JSONL 통신 로그 기록하기
+
+1. **존재하지 않는 새 파일 경로**로 로깅을 시작합니다(기존 파일을 덮어쓰지 않도록 배타적 생성 `'x'` 모드 사용).
+   ```text
+   :log start "logs/run-01.jsonl"
+   ```
+   상태 표시줄에 `[log on]`이 표시되는지 확인합니다.
+2. UART 통신을 수행합니다. 각 JSONL 줄에는 UTC 마이크로초 `timestamp`, 세션 단조 증가 `sequence`, `event`, `driver`, `target`(`cable`, `device`, `instance`)가 기록됩니다.
+   - `state`: `state`, `code` (상태 전이 및 `log_started`)
+   - `tx`: `data` (드라이버가 수락한 송신 바이트의 소문자 HEX)
+   - `rx`: `data` (수신된 원시 바이트의 소문자 HEX)
+   - `send_result`: `requested`, `accepted`, `uncertain`
+3. 로그를 플러시하고 닫습니다.
+   ```text
+   :log stop
+   ```
+   `Log stopped: last sequence N, unwritten 0.` 메시지를 확인합니다.
+
+> **보안 및 보관 주의**:
+> - `tx`/`rx`에는 장치 트래픽의 민감 데이터가 포함될 수 있으므로 로그 보관·권한·삭제는 직접 관리하세요.
+> - 편집기 초안, 명령 이력, 셸 명령 원문은 로그에서 **제외**됩니다.
+> - `:!`, `:hex`, `:log` 명령은 세션 내 명령 이력에도 저장되지 않습니다.
+
+### SOP 3: `:hex`로 바이너리 프레임 전송하기
+
+1. `[connected]`, 유휴 상태, `pending 0 bytes`인지 확인합니다(대기 입력이 있으면 `Esc`로 비움).
+2. 공백으로 구분된 2자리 HEX 바이트(1~4096바이트)를 전송합니다.
+   ```text
+   :hex 61 62 63 0d
+   ```
+3. *(선택)* `:view hex`로 전환하면 응답 바이트를 ASCII 해석 없이 그대로 확인할 수 있습니다.
+
+---
+
+## 6. 장애 복구 및 트러블슈팅 매트릭스
+
+### 6.1 전송 / 전달 오류 처리
+
+| 결과 유형 | `juart` 동작 | 운영자 조치 |
+| --- | --- | --- |
+| **0바이트 수락 확정 실패** (`accepted=0`, `uncertain=False`) | 텍스트 버퍼를 유지함(`:hex`는 재시도 가능한 명령 출력). | 연결·장치 상태를 복구(`:r`)한 뒤 명시적으로 `Enter` 또는 `:hex`를 재실행. |
+| **부분 수락 또는 전송 불확실** (`accepted > 0` 또는 `uncertain=True`) | 활성 편집기를 비우고 `send_result`를 기록한 뒤 `accepted/requested`와 복구용 `Snapshot: ...` 표시. | 명령 중복 실행을 방지하기 위해 **자동 재전송이 비활성화**되어 있음. 장치 상태를 확인한 뒤 수동으로 재입력. |
+| **쓰기 정체 / 타임아웃** | Quartus 워커를 강제 종료·회수하고 `ERROR`를 거쳐 `DISCONNECTED`로 전환. 확인된 수락 바이트 수 보고. | 케이블과 보드 응답을 확인하고 `:s` / `:i` 점검 후 `:c`로 재연결. |
+
+### 6.2 연결, 드라이버 및 탐색 오류 진단표
+
+| 증상 / 오류 코드 | 주요 원인 | 복구 절차 |
+| --- | --- | --- |
+| `architecture` — Windows x64 또는 Linux x64 Python 필요 | 32-bit Python, ARM/macOS 또는 런타임 아키텍처 불일치. | Quartus 설치와 일치하는 네이티브 x64 Python으로 전환. |
+| `installation` / `library` — `bin64` 또는 `linux64` 파일 누락 | `QUARTUS_ROOTDIR` / `--quartus-root` 미설정 또는 경로 오류. | `bin64/`(Windows) 또는 `linux64/`(Linux)를 포함한 경로를 지정하고 `--list-drivers`로 확인. |
+| `server` (오류 `-1`) / `discovery` 실패 | JTAG 서버 미실행, OS 드라이버 누락 또는 권한 부족. | 동일 Quartus의 `jtagconfig --debug` 실행; `jtagd`, Windows USB-Blaster 드라이버 또는 Linux udev 권한 점검. |
+| `target` (`-2`, `-7`, `-8`, 불완전 스캔 또는 계층형 노드) | 다중 케이블/UART, 불완전한 `jtagconfig --nodes` 스캔 또는 인덱스 오류. | `juart --list-cables`와 `jtagconfig --debug`를 확인해 `--cable`, `--device`, `--instance`를 명시 지정. |
+| `driver` (`-3`, `-4`) / `connection` (`-5`) | 케이블 분리, 보드 전원 꺼짐 또는 USB 연결 끊김. | 보드 전원과 USB 케이블을 확인하고 `--list-cables` 확인 후 `:c`. |
+| `contention` (오류 `-6`) | 다른 프로그램(`nios2-terminal`, Quartus Programmer, 다른 `juart` 등)이 UART 점유 중(보고 시 소유자 이름 표시). | 충돌 도구를 종료하거나 연결 해제한 뒤 `:c`. |
+| `library` (오류 `-9`) | FPGA UART IP와 Quartus 라이브러리 버전 비호환. | FPGA JTAG UART IP와 호환되는 Quartus 설치 경로 지정. |
+| `release` — 워커 해제 확인 불가 | Quartus 자식 프로세스 종료·회수가 타임아웃됨. | 외부 프로그래머를 실행하기 전에 상태가 `DISCONNECTED`로 확정될 때까지 `:d` 재시도. |
+
+### 6.3 로깅 오류
+
+- **파일 이미 존재 / 잘못된 경로**: `:log start`는 UART 세션을 방해하지 않고 실패합니다. 새 파일명을 지정하세요(공백 포함 시 따옴표 사용).
+- **큐 오버플로(미확인 레코드 256건 초과) 또는 디스크 쓰기 실패**: `last_written`을 포함한 오류를 표시하고 로깅만 중지하며 UART 연결은 유지됩니다. 디스크 공간·권한을 점검하고 필요하면 새 파일명으로 로깅을 다시 시작하세요.
+
+---
+
+## 7. 검증 및 실장비 하드웨어 수락 테스트 런북
+
+### 7.1 하드웨어 비의존 테스트 스위트
+
+명령 파싱, 테스트 전용 페이크를 이용한 세션 수명 주기, 네이티브 ABI 픽스처, 워커 타임아웃·회수, 로깅, 터미널 입력, CLI 패키징, 셸 연동을 보드 없이 검증합니다(테스트 페이크는 `tests/`에 국한).
+
+```bash
+uv run pytest
+uv run ruff check .
+```
+
+### 7.2 선택적 실장비 FPGA 에코 수락 테스트
+
+> **사전 조건**: 연결된 FPGA에 `juart_echo` 디자인이 **이미 로드**되어 있어야 합니다. 이 테스트는 보드를 프로그래밍·리셋·플래시하지 않으며 정지 바이트 `0x04`도 전송하지 않습니다. `JUART_RUN_HARDWARE=1`이 없으면 자동으로 건너뜁니다.
+
+```powershell
+# PowerShell — 실제 Quartus 경로와 --list-cables 케이블 이름 입력
+$env:JUART_RUN_HARDWARE = "1"
+$env:JUART_HARDWARE_ROOT = "C:/altera/25.1std/qprogrammer"
+$env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
+# 선택적 재정의 (기본값: device=1, instance=0)
+# $env:JUART_HARDWARE_DEVICE = "1"
+# $env:JUART_HARDWARE_INSTANCE = "0"
+
+uv run pytest -q tests/test_hardware.py
+
+# 테스트 후 opt-in 환경 변수 제거
+Remove-Item Env:JUART_RUN_HARDWARE
+```
+
+테스트 통과 후 동일한 설치 경로로 대화형 세션을 실행할 수 있습니다.
+
+```powershell
+uv run juart --quartus-root C:/altera/25.1std/qprogrammer
+```
+
+### 7.3 검증된 레퍼런스 기준선
+
+Cyclone V **`5CEBA4F23C7`**, **USB-Blaster**, **Quartus Programmer 25.1** 환경에서 다음 항목을 검증했습니다.
+
+- [x] `direct` 모드 문자 에코 및 명시적 `Enter`(`0x0D`) 에코
+- [x] `0`, `3`, `63`, `64`, `65`, `256`, `4096`바이트 정확 버퍼 전송(빈 버퍼 시 무전송, 후행 제어 바이트 없음)
+- [x] 원시 바이너리 `:hex` 에코(`00 01 08 09 0a 0d 1b 3a 7f 80 fe ff`) 및 JSONL `tx`/`rx` 일치
+- [x] `:d` 리소스 해제, 독립 외부 UART 점유, 대기 입력이 보존된 `:connect` 재연결
+- [x] 외부 프로그래머를 통한 휘발성 SRAM 재프로그래밍 전후 대기 입력 보존(자동 재전송 없음)
+- [x] Mintty 내 네이티브 Windows Python 환경에서의 실장비 에코 통신

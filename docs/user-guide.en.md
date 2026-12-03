@@ -1,0 +1,332 @@
+[English](user-guide.en.md) | [日本語](user-guide.ja.md) | [한국어](user-guide.ko.md) · [Back to README](../README.md)
+
+# juart Operations Runbook & User Guide
+
+Operational procedures for installing, connecting, operating, troubleshooting, and validating `juart-cli`—an interactive JTAG UART terminal with direct and buffered transmission, exact HEX I/O, shell handoff, and opt-in JSONL logging.
+
+---
+
+## 1. Preflight & Environment Setup
+
+### 1.1 Workstation Prerequisites
+
+Confirm the following before connecting to hardware:
+
+- [ ] **Python 3.12+ (64-bit)** installed and matching your Quartus native library architecture (Windows x64 or Linux x64).
+- [ ] **[`uv`](https://docs.astral.sh/uv/)** available in `PATH`.
+- [ ] **Quartus** (or **Quartus Programmer**) installed with its JTAG server and the OS driver matching your JTAG cable.
+- [ ] **FPGA already configured** with a JTAG UART design.
+
+> **Scope boundary**: `juart-cli` does **not** bundle vendor DLLs/shared libraries, cable OS drivers, or FPGA bitstreams, and never programs, resets, or flashes hardware on its own.
+
+### 1.2 Project Installation & Local Smoke Check
+
+Run from the repository root (`uv.lock` pins all Python dependencies):
+
+```bash
+uv sync --dev
+uv run juart --help
+uv run juart --list-drivers
+uv run pytest
+uv run ruff check .
+```
+
+- Both `juart` and `python -m juart` invoke the same entry point.
+- To build a distributable wheel and source archive, run `uv build`.
+
+---
+
+## 2. Target Discovery & Connection Procedure
+
+### 2.1 Verify Vendor Libraries & Enumerate Cables
+
+Replace the example path with your actual Quartus installation directory:
+
+```powershell
+# PowerShell (Windows)
+$env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
+uv run juart --list-drivers
+uv run juart --list-cables
+```
+
+```bash
+# Bash (Linux)
+export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
+uv run juart --list-drivers
+uv run juart --list-cables
+```
+
+Expected healthy checks:
+1. `--list-drivers` prints `quartus	available	...` (confirms `bin64` or `linux64` vendor files exist without loading them into the UI process).
+2. `--list-cables` prints one line per detected local JTAG cable (exact identifiers).
+
+### 2.2 Launch & Target Selection
+
+- **Unique cable, device, and UART instance**:
+  ```powershell
+  uv run juart --quartus-root $env:QUARTUS_ROOTDIR
+  ```
+- **Explicit target selection** (required when multiple cables/devices/instances exist or node scanning is incomplete):
+  ```bash
+  uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
+  ```
+  - `--cable`: exact string reported by `--list-cables`.
+  - `--device`: 1-based JTAG chain device index (first device is `1`).
+  - `--instance`: vendor-reported JTAG UART instance index (`0`–`255`).
+
+If discovery is ambiguous or incomplete, inspect the JTAG chain directly with the matching Quartus installation:
+
+```bash
+jtagconfig --debug
+```
+
+### 2.3 Startup Behavior & Worker Isolation
+
+- **Missing hardware on launch**: The CLI stays open in `DISCONNECTED` state so you can edit commands, configure logging, run `:!`, and later connect with `:c` (`:connect`).
+- **Process isolation**: All vendor calls (`jtag_client` / `jtag_atlantic`) execute in a dedicated subprocess (`_quartus_worker`) with a bounded operation timeout (3 s default).
+- **Timeout safety**: A stalled read or write kills and reaps the worker process, releasing OS handles and reporting delivery uncertainty. Bytes accepted by the vendor library are acknowledged to the parent **before** `flush()`, so a stalled flush never erases the known accepted-byte count.
+
+---
+
+## 3. Terminal & Shell Runtime Playbook
+
+Shell selection (`--shell` / `COMSPEC` / `SHELL`) is independent of the Python runtime. Supported shells for `:!` are `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, and `fish`.
+
+### 3.1 Native Windows (PowerShell, CMD, Git Bash)
+
+Use native Windows x64 Python paired with Windows Quartus (`bin64`):
+
+```powershell
+# Explicit PowerShell for :!
+uv run juart --shell powershell.exe
+
+# Explicit Git Bash for :!
+uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
+```
+
+### 3.2 Cygwin Bash & Mintty
+
+Run the **native Windows** virtual environment's `python.exe` and point `--shell` to Cygwin Bash using `cygpath -w`:
+
+```bash
+/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"
+```
+
+- Cygwin normally populates its own `PATH` via its shell profile.
+- For a profile-free validation shell, prepend `/usr/bin:/bin` to that process's `PATH` so commands resolve to Cygwin tools—**do not** modify the Windows user/system `PATH`.
+- Verified environments: Cygwin Bash, Cygwin PTY, and a hidden Mintty window running native Windows Python (Mintty verification used programmatic keyboard input).
+
+### 3.3 WSL (Windows Subsystem for Linux)
+
+Choose one consistent runtime stack and verify physical communication on that path:
+
+1. **Windows interop**: Invoke native Windows Python (`python.exe` / `.venv/Scripts/python.exe`) with Windows Quartus `bin64`.
+2. **Native Linux inside WSL**: Use Linux x64 Python with Linux Quartus (`linux64`) plus working USB forwarding or JTAG server connectivity:
+   ```bash
+   uv run juart --quartus-root /opt/intelFPGA/quartus --shell /bin/bash
+   ```
+
+---
+
+## 4. Operating Modes, Status Bar & Command Reference
+
+### 4.1 Reading the Status Bar
+
+The top inline status line continuously displays live session state, separate from scrolling `[RX]` and `[juart]` output lines:
+
+```text
+[connected] [buffer] [TRANSMIT] [pending 12 bytes] [log on] [view text]
+```
+
+| Field | Values / Meaning |
+| --- | --- |
+| Connection state | `disconnected`, `connecting`, `connected`, `disconnecting`, `error` |
+| Transmission mode | `direct` (default on startup) or `buffer` |
+| Input context | `TRANSMIT`, `COMMAND`, or `SHELL` |
+| Pending bytes | Byte count currently held in the local text buffer (`0`–`4096`) |
+| Sending badge *(active TX only)* | `[sending <accepted>/<requested>]` while a write is in flight |
+| Logging state | `log on` or `log off` |
+| Receive view | `view text` or `view hex` |
+
+### 4.2 Commands & Keybindings
+
+Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores pending buffer text).
+
+| Command / Key | Action |
+| --- | --- |
+| `:direct`, `:buffer` | Switch transmission mode. Submit or clear any pending buffer before switching back to `:direct`. |
+| `:c` / `:connect` | Connect to the target UART. |
+| `:d` / `:disconnect` | Release UART ownership cleanly while keeping the CLI open and preserving pending buffer text. |
+| `:r` / `:reconnect` | Disconnect, then connect again. |
+| `:s` / `:status` | Print full status summary including `shell` and `last_error`. |
+| `:i` / `:info` | Print driver, resolved `cable` / `device` / `instance`, state, and worker PIDs. |
+| `:h` / `:help` | Print in-terminal command and keybinding help. |
+| `:q` / `:quit`, `Ctrl+C` | Release UART resources, discard pending buffer (with byte count notice), flush/stop logging, and exit. |
+| `:hex <pairs>` | Send 1–4096 space-separated two-digit hex bytes without appending CR/LF (requires empty buffer and idle connection). |
+| `:view text`, `:view hex` | Switch RX display format (`text` escapes non-printable/control bytes as `\xNN`; `hex` prints uppercase byte pairs). |
+| `:log start <path>` | Create a new JSONL log file exclusively (`:log start "path with spaces.jsonl"`). |
+| `:log stop` | Flush, close, and report final written/unwritten log counts. |
+| `:! <command>`, `:!` | Run one shell command or start an interactive shell while `DISCONNECTED`; returns to preserved editor state. |
+| `::` | Send (`direct`) or insert (`buffer`) a literal colon (`:`). |
+| `Esc` | In `COMMAND`: cancel command. In `buffer`: clear the pending line. |
+| `Backspace`, `Delete`, `Left`/`Right`, `Home`/`End` | Edit/navigate in `buffer` or `COMMAND`. In `direct`, `Backspace` sends `0x08`. |
+| `Tab`, `Up`/`Down` *(in `COMMAND`)* | Complete command/subcommand names; browse session-local history (last 100 entries; excludes `:!`, `:hex`, `:log`). |
+
+### 4.3 Exact Byte Semantics (`direct` vs. `buffer`)
+
+| Input | `[direct]` Mode | `[buffer]` Mode |
+| --- | --- | --- |
+| Printable ASCII (`0x20`–`0x7E`) | Transmitted immediately (local TX echo is off) | Inserted at cursor (max 4096 bytes) |
+| `Tab` | Sends `0x09` immediately | Inserted into buffer (`0x09`) |
+| `Enter` | Sends CR (`0x0D`) immediately | Submits **only** the edited bytes (no CR/LF added). Empty idle `Enter` sends nothing, even while disconnected. |
+| `Backspace` | Sends `0x08` immediately | Deletes character before cursor |
+| `Ctrl+D` | Sends `0x04` immediately | Ignored (editor unchanged) |
+| Explicit CR / LF | `Enter` sends CR; use `:hex 0a` for LF | Use `:hex 0d` or `:hex 0a` when the device protocol expects a terminator |
+| Single-line ASCII/Tab paste | Follows `:` command transition rules | Follows `:` command transition rules |
+| Multiline / control-byte paste | Rejected atomically as a whole | Rejected atomically as a whole |
+
+- **Disconnected editing**: Text edited in `buffer` mode while `DISCONNECTED` is preserved across `:connect` and requires an explicit `Enter` after connecting.
+- **Busy lock**: While a buffered or HEX transmission is in flight, buffer editing, new submissions, and mode switches are locked until delivery settles.
+
+### 4.4 Board Note (`juart_echo` Reference Design)
+
+When testing against the supplied `juart_echo` FPGA design:
+- Sending `Ctrl+D` (`0x04`) in `direct` mode puts the FPGA application into its **stopped** state. Press `KEY[1]` on the board to reset the application and UART/FIFOs.
+- Submitting `abc` in `buffer` mode transmits exactly `61 62 63`. Because the board's two 7-segment HEX digits display the **last received byte**, they show `63` (not the whole string). Sending an explicit CR afterwards (`:hex 0d` or `Enter` in `direct` mode) updates the display to `0D`.
+
+---
+
+## 5. Standard Operating Procedures (SOPs)
+
+### SOP 1: Reprogram FPGA Without Losing Your Session or Draft
+
+Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclusive JTAG access:
+
+1. *(Optional)* Switch to `:buffer` and keep any draft payload in the editor—it will be preserved.
+2. Release the JTAG UART:
+   ```text
+   :d
+   ```
+   Verify the status bar shows `[disconnected]`.
+3. Run the external programmer through shell handoff (or open an interactive shell with `:!`):
+   ```text
+   :! quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;path/to/design.sof"
+   ```
+   While inside the child shell, `Ctrl+C` targets the child process rather than exiting `juart`.
+4. Confirm the shell exits cleanly (`[juart] Shell exited with status 0.`). Your mode and pending buffer are restored automatically, with **no** automatic transmission.
+5. Re-acquire the UART:
+   ```text
+   :c
+   ```
+6. Press `Enter` deliberately when you are ready to transmit the preserved buffer.
+
+### SOP 2: Record a Structured JSONL Communication Log
+
+1. Start logging to a **new** file path (existing files are never overwritten; opened with exclusive creation `'x'`):
+   ```text
+   :log start "logs/run-01.jsonl"
+   ```
+   Verify `[log on]` appears in the status bar.
+2. Perform your UART operations. Each JSONL line contains UTC microsecond `timestamp`, monotonically increasing session `sequence`, `event`, `driver`, and `target` (`cable`, `device`, `instance`):
+   - `state`: `state`, `code` (lifecycle transitions and `log_started`)
+   - `tx`: `data` (lowercase hex of bytes accepted by the driver)
+   - `rx`: `data` (lowercase hex of raw bytes received)
+   - `send_result`: `requested`, `accepted`, `uncertain`
+3. Stop and flush the log cleanly:
+   ```text
+   :log stop
+   ```
+   Check the notice: `Log stopped: last sequence N, unwritten 0.`
+
+> **Privacy & Retention**:
+> - Device traffic in `tx`/`rx` may contain sensitive data—manage log file retention and permissions yourself.
+> - Logs deliberately **exclude** editor drafts, command history, and shell command text.
+> - `:!`, `:hex`, and `:log` commands are also excluded from in-session command history.
+
+### SOP 3: Send Exact Binary Frames via `:hex`
+
+1. Ensure the session is `[connected]`, idle (not currently sending), and `pending 0 bytes` (clear buffer with `Esc` if needed).
+2. Transmit 1–4096 space-separated two-digit hex byte pairs:
+   ```text
+   :hex 61 62 63 0d
+   ```
+3. *(Optional)* Switch to `:view hex` to inspect exact returned byte values without ASCII interpretation.
+
+---
+
+## 6. Failure Recovery & Troubleshooting Matrix
+
+### 6.1 Transmission / Delivery Errors
+
+| Outcome | What `juart` Does | Operator Action |
+| --- | --- | --- |
+| **Confirmed zero-byte failure** (`accepted=0`, `uncertain=False`) | Retains the text buffer (or prints a retryable `:hex ...` command). | Resolve the connection/device issue (`:r`), then explicitly press `Enter` or re-run `:hex`. |
+| **Partial or uncertain delivery** (`accepted > 0` or `uncertain=True`) | Clears the active editor, logs `send_result`, reports `accepted/requested`, and prints a recoverable `Snapshot: ...`. | Inspect target device state before re-entering the payload manually. **Automatic replay is intentionally disabled** to prevent duplicate commands. |
+| **Write stall / timeout** | Kills and reaps the Quartus worker, transitions through `ERROR` to `DISCONNECTED`, reports accepted prefix if known. | Check cable/board responsiveness, run `:s` / `:i`, then `:c` once hardware is healthy. |
+
+### 6.2 Connection, Driver & Discovery Diagnostics
+
+| Symptom / Error Category | Likely Cause | Recovery Steps |
+| --- | --- | --- |
+| `architecture` — requires native Windows x64 or Linux x64 Python | Running 32-bit Python, ARM/macOS Python, or mismatched runtime. | Switch to native x64 Python matching your Quartus installation. |
+| `installation` / `library` — missing `bin64` or `linux64` files | `QUARTUS_ROOTDIR` / `--quartus-root` unset or wrong path. | Point `--quartus-root` to the directory containing `bin64/` (Windows) or `linux64/` (Linux); verify with `--list-drivers`. |
+| `server` (error `-1`) / `discovery` failure | Quartus JTAG server not running, cable driver missing, or OS permissions issue. | Run `jtagconfig --debug` from the same Quartus installation; start `jtagd` / check Windows USB-Blaster driver or Linux udev permissions. |
+| `target` (`-2`, `-7`, `-8`, incomplete scan, or hierarchical node) | Multiple cables/UARTs, incomplete `jtagconfig --nodes` scan, or wrong indices. | Run `juart --list-cables` and `jtagconfig --debug`, then pass explicit `--cable`, `--device`, and `--instance`. |
+| `driver` (`-3`, `-4`) / `connection` (`-5`) | Cable unplugged, board powered off, or USB link dropped. | Check board power and USB cable, confirm cable in `--list-cables`, then `:c`. |
+| `contention` (error `-6`) | Another program (e.g., `nios2-terminal`, Quartus Programmer, another `juart`) owns the UART. Error message names the current owner when reported. | Close or disconnect the conflicting tool, then run `:c`. |
+| `library` (error `-9`) | UART IP incompatible with this Quartus library version. | Use the Quartus installation version matching the FPGA JTAG UART IP. |
+| `release` — cannot confirm worker release | Killing/reaping the Quartus child process timed out. | Retry `:d` until state is confirmed `DISCONNECTED` before launching an external programmer. |
+
+### 6.3 Logging Failures
+
+- **File already exists / invalid path**: `:log start` fails without disturbing the UART session. Choose a fresh filename (and quote paths containing spaces).
+- **Queue overflow (> 256 unacknowledged records) or disk write failure**: Logging stops with a visible `[juart]` error showing `last_written`, while the UART connection remains open and usable. Inspect disk space/permissions and start a new log file if needed.
+
+---
+
+## 7. Verification & Physical Hardware Acceptance Runbook
+
+### 7.1 Hardware-Independent Test Suite
+
+Hardware-independent tests isolate command parsing, session lifecycle (with test-only fakes), native ABI fixtures, worker timeout/reaping, logging, terminal input, CLI packaging, and shell handoff:
+
+```bash
+uv run pytest
+uv run ruff check .
+```
+
+### 7.2 Opt-In Physical FPGA Echo Acceptance
+
+> **Prerequisites**: The connected FPGA must **already** be loaded with the `juart_echo` design. This suite never programs, resets, or flashes the board and never transmits the stop byte `0x04`. Without `JUART_RUN_HARDWARE=1`, all hardware tests are skipped.
+
+```powershell
+# PowerShell — set exact Quartus root and cable from --list-cables
+$env:JUART_RUN_HARDWARE = "1"
+$env:JUART_HARDWARE_ROOT = "C:/altera/25.1std/qprogrammer"
+$env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
+# Optional overrides (defaults: device=1, instance=0):
+# $env:JUART_HARDWARE_DEVICE = "1"
+# $env:JUART_HARDWARE_INSTANCE = "0"
+
+uv run pytest -q tests/test_hardware.py
+
+# Clear opt-in flag when done
+Remove-Item Env:JUART_RUN_HARDWARE
+```
+
+After tests pass, launch interactively against the same installation:
+
+```powershell
+uv run juart --quartus-root C:/altera/25.1std/qprogrammer
+```
+
+### 7.3 Reference Verified Baseline
+
+Verified on Cyclone V **`5CEBA4F23C7`** with **USB-Blaster** and **Quartus Programmer 25.1**:
+
+- [x] Direct-mode character echo and explicit `Enter` (`0x0D`) echo
+- [x] Exact buffer payloads of `0`, `3`, `63`, `64`, `65`, `256`, and `4096` bytes (zero TX for empty buffer; no trailing control byte)
+- [x] Raw binary `:hex` echo (`00 01 08 09 0a 0d 1b 3a 7f 80 fe ff`) and matching JSONL `tx`/`rx` records
+- [x] Clean UART release (`:d`), independent external UART acquisition, and `:connect` with retained pending buffer
+- [x] Retained buffer across volatile SRAM reprogramming via external programmer with no automatic replay
+- [x] Physical echo through native Windows Python inside Mintty
