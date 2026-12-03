@@ -21,7 +21,7 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 - **선택적 구조화 JSONL 로깅**
   - `:log start <path>` / `:log stop`으로 수락된 TX 바이트, 원시 RX 바이트, 상태 전이, 전송 결과를 새 JSONL 파일에 기록합니다.
   - 디스크 I/O가 유한 큐를 가진 별도 워커 서브프로세스로 격리되어 있어 파일 오류나 큐 오버플로가 발생해도 UART 세션은 중단되지 않습니다.
-- **정직한 전송 결과 회계**
+- **부분 전송 및 재시도 처리**
   - 0바이트 수락이 확정된 실패에서는 명시적 재시도를 위해 텍스트 버퍼를 유지합니다.
   - 부분 수락 또는 전송 불확실 오류에서는 중복 명령 전송을 막기 위해 자동 재전송하지 않고 편집기를 비운 뒤 수락 바이트 수와 복구용 스냅샷을 표시합니다.
 
@@ -37,14 +37,23 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 
 ## 빠른 시작
 
-### `uv`로 설치 (권장)
+### PyPI에서 설치
+
+```bash
+uv tool install juart-cli
+juart --help
+```
+
+또는 활성화된 가상 환경에서 `python -m pip install juart-cli`를 실행합니다. 두 방법 모두 소스 저장소를 내려받을 필요가 없습니다. 이 방식으로 설치했다면 아래 예제의 `uv run juart` 대신 `juart`를 사용합니다.
+
+### 소스 저장소에서 `uv`로 설치
 
 ```bash
 uv sync --dev
 uv run juart --help
 ```
 
-### `pip`로 설치 (`uv` 없이 사용)
+### 소스 저장소에서 `pip`로 설치
 
 ```powershell
 # PowerShell (Windows)

@@ -277,6 +277,87 @@ async def test_shell_exception_restores_context_and_editor(monkeypatch, failure,
         await eventually(lambda: ui.session.buffer == "abXc")
 
 
+async def test_cancellation_during_shell_stops_worker_before_application_cleanup(monkeypatch):
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(terminal, "resolve_shell", lambda explicit=None: "/test/sh")
+
+    async def shell_runner(command, executable):
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(terminal, "run_shell", shell_runner)
+    session = Session(MemoryTransport())
+    previous = (session.notify, session.on_rx, session.on_change)
+    with create_pipe_input() as pipe:
+        ui = _Terminal(
+            session, shell=None, input=pipe, output=RecordingOutput(), auto_connect=False
+        )
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: bool(ui.tasks))
+            pipe.send_text(":! wait\r")
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=1)
+            assert task in done, "Application cleanup waited for the uncancelled shell worker"
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert stopped.is_set()
+            assert all(worker.done() for worker in ui.tasks)
+            assert not ui.app._running_in_terminal
+            assert session.closed and session.context == "TRANSMIT"
+            assert (session.notify, session.on_rx, session.on_change) == previous
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+
+
+async def test_failed_batched_output_is_retried_during_final_flush(monkeypatch):
+    failure = BrokenPipeError("second message failed")
+    printed = []
+    attempted = False
+    original = _Terminal.print_message
+
+    def print_message(self, label, text):
+        nonlocal attempted
+        if text == "second" and not attempted:
+            attempted = True
+            raise failure
+        original(self, label, text)
+        printed.append(text)
+
+    monkeypatch.setattr(_Terminal, "print_message", print_message)
+    session = Session(MemoryTransport())
+    with create_pipe_input() as pipe:
+        ui = _Terminal(
+            session, shell=None, input=pipe, output=RecordingOutput(), auto_connect=False
+        )
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: bool(ui.tasks))
+            for text in ("first", "second", "third"):
+                ui.notify(text)
+            with pytest.raises(BrokenPipeError) as raised:
+                await asyncio.wait_for(task, 3)
+            assert raised.value is failure
+            assert [text for text in printed if text in {"first", "second", "third"}] == [
+                "first",
+                "second",
+                "third",
+            ]
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+
+
 async def test_connected_shell_request_does_not_spawn(monkeypatch):
     calls = []
 
