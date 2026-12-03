@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    outputs:
+      tag:
+        description: Validated package version as a release tag
+        value: ${{ jobs.build.outputs.tag }}
+      prerelease:
+        description: Whether the version is a prerelease
+        value: ${{ jobs.build.outputs.prerelease }}
+
+permissions:
+  contents: read
+
+env:
+  JUART_RUN_HARDWARE: "0"
+
+jobs:
+  test:
+    name: Pytest (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.12"]
+        include:
+          - os: ubuntu-latest
+            python: "3.14"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --frozen --dev
+      - run: uv run --frozen ruff check src tests
+      - run: uv run --frozen ruff format --check src tests
+      - run: uv run --frozen python -m pytest -q
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Validate package, runtime, lockfile and release versions
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          uv run --frozen python - <<'PY'
+          import ast
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          version = project["version"]
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:(a|b|rc)(0|[1-9][0-9]*))?", version):
+              raise SystemExit("Use X.Y.Z or X.Y.ZaN/bN/rcN for release versions")
+          module = ast.parse(Path("src/juart/__init__.py").read_text())
+          runtime = [ast.literal_eval(node.value) for node in module.body
+                     if isinstance(node, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)]
+          locked = [p["version"] for p in tomllib.loads(Path("uv.lock").read_text())["package"]
+                    if p["name"] == project["name"]]
+          if runtime != [version] or locked != [version]:
+              raise SystemExit("Synchronize pyproject.toml, src/juart/__init__.py and uv.lock")
+          tag = f"v{version}"
+          if os.environ.get("RELEASE_TAG") and os.environ["RELEASE_TAG"] != tag:
+              raise SystemExit(f"Release tag must be {tag}")
+          prerelease = str(any(c.isalpha() for c in version)).lower()
+          if os.environ.get("RELEASE_TAG") and os.environ["RELEASE_PRERELEASE"] != prerelease:
+              raise SystemExit("GitHub prerelease flag must match the package version")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"tag={tag}\nprerelease={prerelease}\n")
+          PY
+      - run: uv build
+      - run: uvx --from twine==7.0.0 twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  install:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - name: Install wheel and source distribution with pip
+        run: |
+          uv venv --seed --python 3.12 .smoke
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            bin=.smoke/Scripts
+          else
+            bin=.smoke/bin
+          fi
+          "$bin/python" -m pip install dist/*.whl
+          "$bin/juart" --version
+          "$bin/python" -m juart --help
+          "$bin/python" -m pip uninstall -y juart-cli
+          "$bin/python" -m pip install dist/*.tar.gz
+          "$bin/juart" --version
+          "$bin/python" -m juart --help
+      - name: Install wheel as an isolated uv tool
+        run: |
+          uv tool install --python 3.12 dist/*.whl
+          uv tool dir --bin >> "$GITHUB_PATH"
+      - name: Check installed tool entry point
+        run: |
+          juart --version
+          juart --help
