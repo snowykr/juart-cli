@@ -7,6 +7,8 @@ name = "juart-cli"
 version = "0.1.0"
 description = "Interactive JTAG UART terminal with direct and buffered transmission"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = ["prompt-toolkit>=3.0.48,<4"]
 
@@ -29,6 +31,7 @@ include = [
   "/docs/user-guide.en.md",
   "/docs/user-guide.ja.md",
   "/docs/user-guide.ko.md",
+  "/LICENSE",
   "/pyproject.toml",
   "/uv.lock",
   "/.python-version",
