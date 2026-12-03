@@ -287,7 +287,7 @@ def _resolve_target(
             "UART discovery unavailable; specify both --device and --instance.", code="target"
         )
     if target.device is None:
-        # A device with no nodes may have failed aji_get_nodes, even at exit status 0.
+        # None means no node records; aji_get_nodes may fail even at exit status 0.
         if any(instances is None for instances in devices.values()):
             raise TransportError(
                 "Incomplete UART node scan; specify --device and --instance explicitly.",

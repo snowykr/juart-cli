@@ -53,7 +53,7 @@ def parse_command(line: str) -> ParsedCommand:
     text = line.lstrip()
     if text.startswith(":"):
         text = text[1:].lstrip()
-    if not text.strip():
+    if not text:
         return ParsedCommand("")
     if text.startswith("!"):
         return ParsedCommand("!", text[1:].lstrip())

@@ -259,10 +259,10 @@ class JsonLogger:
                 process.kill()
             except ProcessLookupError:
                 pass
-        for task in (self._writer, self._reader):
-            if task is not None and not task.done():
-                task.cancel()
         tasks = [task for task in (self._writer, self._reader) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if process is not None:

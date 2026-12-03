@@ -433,19 +433,16 @@ class Session:
     ) -> None:
         requested = len(submission.data)
         self._log("send_result", requested=requested, accepted=accepted, uncertain=uncertain)
+        if submission.kind == "buffer" and (error is None or accepted or uncertain):
+            self.buffer = ""
+            self.cursor = 0
         if error is None:
-            if submission.kind == "buffer":
-                self.buffer = ""
-                self.cursor = 0
             self._changed()
             return
         self.last_error = (
             f"Send stopped: accepted {accepted}/{requested}, uncertain={uncertain}: {error}"
         )
         if accepted or uncertain:
-            if submission.kind == "buffer":
-                self.buffer = ""
-                self.cursor = 0
             snapshot = (
                 submission.data.hex(" ")
                 if submission.kind == "hex"

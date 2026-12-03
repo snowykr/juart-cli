@@ -165,12 +165,6 @@ class _Terminal:
             bindings.add(key)(handler)
 
         @bindings.add(Keys.SIGINT)
-        def interrupt(event):
-            # In cooked mode the foreground child already receives the OS signal.
-            if self.session.context != "SHELL":
-                self.input_queue.put_nowait(("key", "ctrl-c"))
-
-        @bindings.add(Keys.SIGINT)
         def terminal_signal(event):
             # POSIX foreground SIGINT reaches both CLI and child shell. During
             # shell handoff the child handles it; otherwise use normal cleanup.

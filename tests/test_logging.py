@@ -198,8 +198,9 @@ async def test_disk_failure_reports_only_acknowledged_records(tmp_path, monkeypa
     assert result["unwritten"] == 1
     assert "injected disk full" in result["error"]
     assert "last_written=1" in errors[0]
-    assert records(path)[0]["data"] == "11"
-    assert len(records(path)) == 1
+    content = records(path)
+    assert content[0]["data"] == "11"
+    assert len(content) == 1
     assert logger._process is None
     # An error does not poison a subsequent explicitly started recording.
     monkeypatch.setattr(logging_module, "_WORKER_PATH", Path(actual_worker))
