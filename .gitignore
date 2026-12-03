@@ -1,0 +1,54 @@
+# Local agent state and hardware evidence
+.gjc/
+artifacts/
+
+# Python / uv environments and caches (keep uv.lock tracked)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.uv-cache/
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Tests, coverage and static analysis
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+junit.xml
+
+# Local secrets; sanitized examples may be committed
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Editor and operating-system state
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Generated FPGA programming/build artifacts; keep RTL and project settings
+*.sof
+*.pof
+*.jic
+*.rbf
+*.svf
+*.qws
+*.qdb
+*.qdf
+incremental_db/
+output_files/
