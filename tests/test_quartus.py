@@ -35,9 +35,19 @@ class FakeHardwareLease:
 
     def launch_worker(self, env):
         assert self.acquired and not self.pending
+        if self.process is not None and self.process.returncode is None:
+            raise TransportError("Hardware child has not been waited/reaped.", code="release")
         self.pending = True
         self.events.append("launch")
         return [sys.executable, "-u", "-c", WORKER, self.mode], {"env": env}
+
+    def launch_discovery(self, argv, env):
+        assert self.acquired and not self.pending
+        if self.process is not None and self.process.returncode is None:
+            raise TransportError("Hardware child has not been waited/reaped.", code="release")
+        self.pending = True
+        self.events.append("launch_discovery")
+        return argv, {"env": env, "close_fds": True}
 
     def spawned(self, process=None):
         if self.spawn_error is not None:
@@ -857,18 +867,33 @@ async def test_connect_uses_lease_launch_and_borrows_it_for_discovery(installati
     monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
     transport = quartus.QuartusTransport(str(installation.root))
     try:
-        await transport.connect(Target(CABLE, 1, 7))
-        assert lease.events == ["acquire", "launch", "spawned"]
-        argv, kwargs = calls[1]
+        await transport.connect(Target(CABLE, instance=7))
+        assert lease.events == [
+            "acquire",
+            "launch_discovery",
+            "spawned",
+            "launch_discovery",
+            "spawned",
+            "launch",
+            "spawned",
+        ]
+        for (argv, kwargs), argument in zip(calls[:2], ("--listhardware", "--nodes")):
+            assert argv == (str(installation.jtagconfig), argument)
+            assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
+            assert kwargs["close_fds"] is True
+            assert kwargs["stdout"] == asyncio.subprocess.PIPE
+            assert kwargs["stderr"] == asyncio.subprocess.PIPE
+        argv, kwargs = calls[2]
         assert argv == (sys.executable, "-u", "-c", WORKER, "normal")
         assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
         assert kwargs["stdin"] == asyncio.subprocess.PIPE
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
         assert kwargs["stderr"] == asyncio.subprocess.DEVNULL
         assert transport.info()["lease_owned"]
-        assert await quartus._discover(installation, ["--nodes"], 2, owner=transport)
+        with pytest.raises(TransportError, match="waited/reaped"):
+            await quartus._discover(installation, ["--nodes"], 2, owner=transport)
         assert transport._lease is lease and lease.acquired
-        assert lease.events == ["acquire", "launch", "spawned"]
+        assert len(calls) == 3
     finally:
         await transport.close()
     assert lease.events[-1] == "close" and not lease.acquired
@@ -898,7 +923,9 @@ async def test_confirmed_spawn_failure_releases_lease(installation, monkeypatch,
     assert transport._lease is None and not lease.acquired
     assert transport._worker_spawn is None and transport._discovery_spawn is None
     assert lease.events == (
-        ["acquire", "close"] if discovery else ["acquire", "launch", "spawned", "close"]
+        ["acquire", "launch_discovery", "spawned", "close"]
+        if discovery
+        else ["acquire", "launch", "spawned", "close"]
     )
     assert lease.process is None and not lease.pending
     await transport.close()
@@ -944,7 +971,7 @@ async def test_pending_creation_retains_lease_until_late_adoption_and_reap(
         assert pending is not None and not pending.done()
         assert transport._lease is lease and lease.acquired
         assert "close" not in lease.events
-        assert lease.pending is not discovery
+        assert lease.pending
         with pytest.raises(TransportError) as error:
             await transport.close()
         assert error.value.code == "release"
@@ -958,13 +985,14 @@ async def test_pending_creation_retains_lease_until_late_adoption_and_reap(
         await transport.close()
     assert transport._lease is None and not lease.acquired and not lease.pending
     assert all(process.returncode is not None for process in children)
-    assert lease.events.count("spawned") == (0 if discovery else 1)
+    assert lease.events.count("spawned") == 1
     assert lease.events[-1] == "close"
 
 
+@pytest.mark.parametrize("discovery", [False, True])
 @pytest.mark.parametrize("failed_creation", [False, True])
 async def test_launch_handle_release_failure_retains_creation_for_close_retry(
-    installation, monkeypatch, failed_creation
+    installation, monkeypatch, failed_creation, discovery
 ):
     lease = FakeHardwareLease()
     lease.spawn_error = OSError("fixture duplicate close failed")
@@ -977,22 +1005,27 @@ async def test_launch_handle_release_failure_retains_creation_for_close_retry(
     async def spawn(*args, **kwargs):
         if failed_creation:
             raise OSError("fixture spawn failed")
+        if discovery:
+            args = (sys.executable, "-c", "import time; time.sleep(60)")
         return await original_spawn(*args, **kwargs)
 
-    monkeypatch.setattr(quartus, "_discover", discover)
+    if not discovery:
+        monkeypatch.setattr(quartus, "_discover", discover)
     monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
     transport = quartus.QuartusTransport(str(installation.root))
     try:
         with pytest.raises(TransportError) as error:
             await transport.connect(Target(CABLE, 1, 7))
         assert error.value.code == "release"
-        assert transport._worker_spawn is not None and transport._worker_spawn.done()
+        pending = transport._discovery_spawn if discovery else transport._worker_spawn
+        assert pending is not None and pending.done()
         assert transport._lease is lease and lease.pending and lease.acquired
         assert "close" not in lease.events
     finally:
         lease.spawn_error = None
         await transport.close()
     assert transport._worker_spawn is None and transport._process is None
+    assert transport._discovery_spawn is None and transport._discovery_process is None
     assert transport._lease is None and not lease.acquired and not lease.pending
     assert lease.process is None or lease.process.returncode is not None
 
@@ -1056,7 +1089,8 @@ async def test_disconnect_cancels_connect_during_discovery(installation, monkeyp
     assert not transport.info()["connected"]
 
 
-async def test_discovery_cancellation_reaps_child(installation, monkeypatch):
+@pytest.mark.parametrize("late_creation", [False, True])
+async def test_discovery_cancellation_reaps_child(installation, monkeypatch, late_creation):
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -1064,17 +1098,25 @@ async def test_discovery_cancellation_reaps_child(installation, monkeypatch):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    started = asyncio.Event()
+    started, release = asyncio.Event(), asyncio.Event()
 
     async def spawn(*args, **kwargs):
         started.set()
+        if late_creation:
+            await release.wait()
         return process
 
     monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
     owner = quartus.QuartusTransport()
     discovery = asyncio.create_task(quartus._discover(installation, ["--nodes"], 10, owner=owner))
     await started.wait()
+    lease = owner._lease
     discovery.cancel()
+    # Let cancellation reach the shielded, still unresolved creation first.
+    await asyncio.sleep(0)
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await discovery
     assert process.returncode is not None
+    assert lease.events == ["acquire", "launch_discovery", "spawned", "close"]
+    assert not lease.pending and not lease.acquired and owner._lease is None

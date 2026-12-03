@@ -5,6 +5,8 @@ from collections import deque
 
 import pytest
 
+from juart import memory as memory_module
+from juart.backends import quartus
 from juart.backends.base import Target, TransportError
 from juart.session import Session
 
@@ -136,6 +138,7 @@ class FakeMemory:
         self.start_on_run = True
         self.close_notice = None
         self.requests = []
+        self.discarded = []
         self.targets = []
         self.prepare_error = None
         self.run_error = None
@@ -153,6 +156,9 @@ class FakeMemory:
         request = (operation, instance, filename)
         self.requests.append(request)
         return request
+
+    def discard(self, request):
+        self.discarded.append(request)
 
     async def run(self, request, target, notify):
         self.started = self.start_on_run
@@ -1130,6 +1136,20 @@ async def test_memory_cancel_is_child_only_waits_cleanup_then_restores(memory_en
     assert not transport.writes and not session.closed
 
 
+async def test_memory_disposal_failure_returns_command_error(memory_env, monkeypatch):
+    session, transport, memory, _ = memory_env
+
+    def fail_discard(request):
+        raise OSError("snapshot cleanup denied")
+
+    monkeypatch.setattr(memory, "discard", fail_discard)
+    result = await session.execute("memget ram image.hex")
+    assert not result.ok
+    assert "Memory input cleanup failed: snapshot cleanup denied" in session.last_error
+    assert not session.memory_active and not memory.busy
+    assert not transport.writes
+
+
 async def test_memory_cancellation_before_child_starts_preserves_uart(memory_env):
     session, transport, memory, _ = memory_env
     await session.connect()
@@ -1140,7 +1160,70 @@ async def test_memory_cancellation_before_child_starts_preserves_uart(memory_env
     assert session.state == "CONNECTED" and transport.events == ["memory.prepare"]
     assert not memory.targets and not transport.writes
     assert "cancelled" in session.last_error
+    assert memory.discarded == memory.requests
     session.on_change = None
+
+
+@pytest.mark.parametrize("abort", ["cancel", "closed", "invalid_state"])
+async def test_memory_unstarted_transaction_discards_real_snapshot(
+    memory_env, monkeypatch, tmp_path, abort
+):
+    session, transport, _, messages = memory_env
+    monkeypatch.setattr(quartus.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(quartus.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(memory_module, "reconcile", lambda: None)
+    directory = tmp_path / "quartus" / "linux64"
+    directory.mkdir(parents=True)
+    for name in ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig", "quartus_stp"):
+        (directory / name).write_bytes(b"")
+    scripts = tmp_path / "teacher"
+    scripts.mkdir()
+    (scripts / "memset.tcl").write_text("# External teacher stand-in\n")
+    source = tmp_path / "input.mif"
+    source.write_bytes(b"prepared source bytes")
+    runner = memory_module.QuartusMemory(str(directory.parent), str(scripts))
+    session.memory = runner
+    snapshots = []
+    prepare = runner.prepare
+    prepared = asyncio.Event()
+
+    def capture(*args):
+        request = prepare(*args)
+        snapshots.append(request.input_filename)
+        prepared.set()
+        return request
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Aborted transaction must not start a memory child")
+
+    monkeypatch.setattr(runner, "prepare", capture)
+    monkeypatch.setattr(memory_module.asyncio, "create_subprocess_exec", forbidden)
+    await session.connect()
+    transport.events.clear()
+    command = f'memeset ram "{source}"'
+    if abort == "cancel":
+        session.on_change = lambda: session.cancel_memory() if session.memory_active else None
+        result = await session.execute(command)
+        session.on_change = None
+    else:
+        await session._lifecycle_lock.acquire()
+        task = asyncio.create_task(session.execute(command))
+        try:
+            await prepared.wait()
+            assert snapshots[0].exists() and not runner.busy
+            if abort == "closed":
+                session.closed = True
+            else:
+                session.state = "ERROR"
+        finally:
+            session._lifecycle_lock.release()
+        result = await task
+    assert not result.ok and snapshots
+    assert not snapshots[0].exists() and not snapshots[0].parent.exists()
+    assert runner._prepared is None and runner._snapshot is None and not runner.busy
+    assert not transport.events and not transport.writes
+    assert source.read_bytes() == b"prepared source bytes"
+    assert not any("partially modified" in message for message in messages)
 
 
 @pytest.mark.parametrize("closing", [False, True])

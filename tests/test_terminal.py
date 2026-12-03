@@ -115,6 +115,9 @@ class GatedMemoryTool:
     def prepare(self, operation, instance, filename):
         return operation, instance, filename
 
+    def discard(self, request):
+        assert len(request) == 3
+
     async def run(self, request, target, notify):
         self.busy = True
         self.started.set()
@@ -152,15 +155,25 @@ async def test_memory_discards_queued_input_and_ctrl_c_cancels_without_quitting(
         await eventually(lambda: transport.written == b"abc")
 
 
-async def test_terminal_exit_during_memory_does_not_reconnect():
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+async def test_terminal_exit_during_memory_does_not_reconnect(monkeypatch, cleanup_failure):
     async with running(auto_connect=True) as (ui, pipe, transport, output):
         tool = GatedMemoryTool()
+        if cleanup_failure:
+
+            def fail_discard(request):
+                raise OSError("snapshot cleanup denied")
+
+            monkeypatch.setattr(tool, "discard", fail_discard)
         ui.session.memory = tool
         pipe.send_text(":mget DMEM output.mif\r")
         await asyncio.wait_for(tool.started.wait(), 2)
         assert not transport.connected
         ui.app.exit(result=0)
-        await eventually(lambda: ui.session.closed and not ui.session.memory_active)
+        await eventually(lambda: ui.session.closed and all(task.done() for task in ui.tasks))
+        assert ui.tasks[0].cancelled()
+        if cleanup_failure:
+            assert "snapshot cleanup denied" in ui.session.last_error
         assert not transport.connected
         assert not tool.busy
 

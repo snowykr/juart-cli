@@ -147,6 +147,10 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 
 ## Memory Read/Write
 
+**Before upgrading, exit every older `juart` session and let its workers stop.** Older versions and other JTAG applications do not participate in the shared lease; `juart` does not detect or stop them automatically. Do not run them alongside memory operations.
+
+`:memeset` / `:mset` capture a private input-file snapshot before UART disconnection. Later edits or replacement of the original file do not change that operation's input. The snapshot is removed after confirmed tool release; abrupt process termination can leave private temporary files.
+
 Linux memory operations require kernel **5.3 or newer** and working `pidfd_open` / `pidfd_send_signal` support; this capability is checked before launching a tool. Only one `juart` process may own hardware per OS account and state directory: a connected UART holds the shared lease until its worker is closed and reaped. Disconnect it before another process accesses memory.
 
 Memory commands require Quartus `quartus_stp` and teacher-supplied `memset.tcl` / `memget.tcl` in `--hdl-dir`; these external scripts are not bundled. The default directory is `/usr/local/lib/hdl`. For Windows Python, pass native Windows paths:

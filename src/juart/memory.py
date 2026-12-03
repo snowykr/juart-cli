@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import math
 import os
+import stat
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from juart.backends.base import Target, TransportError
 from juart.backends.quartus import Installation, _environment, _installation
 
 _OUTPUT_LIMIT = 1024 * 1024
+_COPY_CHUNK_SIZE = 65536
 _SPAWN_RELEASE_TIMEOUT = 1.0
 _GUARD = Path(__file__).with_name("_memory_guard.tcl")
 
@@ -25,6 +27,7 @@ class MemoryRequest:
     operation: str
     instance: str
     filename: Path
+    input_filename: Path
     script: Path
     executable: Path
     installation: Installation
@@ -72,6 +75,8 @@ class QuartusMemory:
         self._release_lock = asyncio.Lock()
         self._temporary: Path | None = None
         self._temporary_identity: tuple[int, int] | None = None
+        self._prepared: MemoryRequest | None = None
+        self._snapshot: tempfile.TemporaryDirectory | None = None
 
     @property
     def busy(self) -> bool:
@@ -94,7 +99,15 @@ class QuartusMemory:
             self._owner = None
 
     def prepare(self, operation: str, instance: str, filename: str) -> MemoryRequest:
-        """Validate before UART disconnect. memget never overwrites an existing path."""
+        """Capture input before UART disconnect; never overwrite a memget destination."""
+        if self.busy:
+            raise TransportError(
+                "Memory child is still owned; retry disconnect first.", code="release"
+            )
+        if self._prepared is not None or self._snapshot is not None:
+            raise TransportError(
+                "A memory request is already prepared; discard it first.", code="memory"
+            )
         if operation not in {"memeset", "memget"}:
             raise TransportError("Unknown memory operation.", code="memory")
         if not instance or any(char in instance for char in "*?[]\\\x00"):
@@ -108,12 +121,7 @@ class QuartusMemory:
             path = Path(filename).expanduser().absolute()
             if path.suffix not in {".mif", ".hex"}:
                 raise ValueError("memory filename must end in lowercase .mif or .hex")
-            if operation == "memeset":
-                if not path.is_file():
-                    raise ValueError("memory source must be an existing readable file")
-                with path.open("rb"):
-                    pass
-            else:
+            if operation == "memget":
                 if not path.parent.is_dir():
                     raise ValueError("memory destination parent must be an existing directory")
                 if os.path.lexists(path):
@@ -133,9 +141,79 @@ class QuartusMemory:
                 raise ValueError(f"Quartus memory tool not found: {executable}")
             with _GUARD.open("rb"):
                 pass
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise TransportError(f"Cannot prepare memory operation: {exc}", code="memory") from exc
-        return MemoryRequest(operation, instance, path, script, executable, installation)
+            input_filename = path
+            if operation == "memeset":
+                input_filename = self._snapshot_input(path)
+            request = MemoryRequest(
+                operation, instance, path, input_filename, script, executable, installation
+            )
+        except BaseException as exc:
+            self._clean_snapshot()
+            if isinstance(exc, (OSError, ValueError, RuntimeError)):
+                raise TransportError(
+                    f"Cannot prepare memory operation: {exc}", code="memory"
+                ) from exc
+            raise
+        self._prepared = request
+        return request
+
+    def _snapshot_input(self, path: Path) -> Path:
+        # Open once, then validate the opened object rather than a prior pathname lookup.
+        # Nonblocking open lets us reject FIFOs without waiting for a writer.
+        try:
+            descriptor = os.open(
+                path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            )
+        except OSError as exc:
+            raise ValueError(f"memory source must be an existing readable file: {exc}") from exc
+        with os.fdopen(descriptor, "rb", buffering=0) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("memory source must be an existing readable regular file")
+            # GC/atexit cannot prove native release; only explicit cleanup may delete input.
+            self._snapshot = tempfile.TemporaryDirectory(prefix="juart-memory-input-", delete=False)
+            descriptor, name = tempfile.mkstemp(dir=self._snapshot.name, suffix=path.suffix)
+            with os.fdopen(descriptor, "wb") as destination:
+                copied = 0
+                while copied < before.st_size:
+                    chunk = source.read(min(_COPY_CHUNK_SIZE, before.st_size - copied))
+                    if not chunk:
+                        break
+                    destination.write(chunk)
+                    copied += len(chunk)
+            after = os.fstat(source.fileno())
+            current = path.stat()
+            fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+            # Windows pathname stat may report creation time where fstat reports change
+            # time. Descriptor ctime remains comparable before/after on every platform.
+            path_fields = fields[:-1] if os.name == "nt" else fields
+            if (
+                copied != before.st_size
+                or any(getattr(before, field) != getattr(after, field) for field in fields)
+                or any(getattr(before, field) != getattr(current, field) for field in path_fields)
+            ):
+                raise ValueError("memory source changed while preparing its input snapshot")
+        return Path(name)
+
+    def _clean_snapshot(self) -> None:
+        if self._snapshot is not None:
+            self._snapshot.cleanup()
+            self._snapshot = None
+
+    def discard(self, request: MemoryRequest) -> None:
+        """Clean this input after confirmed release, never beneath a live child.
+
+        Explicit cleanup covers normal failures/cancellation; SIGKILL may leave private files.
+        """
+        if request is not self._prepared or self.busy:
+            return
+        try:
+            self._clean_snapshot()
+        except OSError as exc:
+            raise TransportError(
+                f"Cannot remove owned memory input snapshot: {exc}", code="release"
+            ) from exc
+        self._prepared = None
 
     async def _capture(self, notify: Callable[[str], None]) -> None:
         process = self._process
@@ -233,17 +311,19 @@ class QuartusMemory:
             raise TransportError(
                 "Memory child is still owned; retry disconnect first.", code="release"
             )
+        if request is not self._prepared:
+            raise TransportError("Memory request is not prepared by this runner.", code="memory")
         self._started = False
-        if target.device is not None and (type(target.device) is not int or target.device != 1):
-            raise TransportError(
-                "Memory operations require the sole device (device 1).", code="target"
-            )
         self._running = asyncio.current_task()
         try:
+            if target.device is not None and (type(target.device) is not int or target.device != 1):
+                raise TransportError(
+                    "Memory operations require the sole device (device 1).", code="target"
+                )
             owner = MemoryOwner()
             owner.acquire()
             self._owner = owner
-            filename = request.filename
+            filename = request.input_filename
             if request.operation == "memget":
                 descriptor, name = tempfile.mkstemp(
                     prefix=".juart-memory-", suffix=filename.suffix, dir=filename.parent
@@ -320,6 +400,7 @@ class QuartusMemory:
         finally:
             self._started = self.started
             self._running = None
+            self.discard(request)
 
     async def close(self) -> str | None:
         running = self._running
@@ -333,6 +414,10 @@ class QuartusMemory:
 
             cancelled = await _finish(asyncio.create_task(observe()))
         cancelled = await _finish(asyncio.create_task(self._release())) or cancelled
+        if self._prepared is not None:
+            self.discard(self._prepared)
+        else:
+            self._clean_snapshot()
         if cancelled:
             raise asyncio.CancelledError()
         return reconcile()

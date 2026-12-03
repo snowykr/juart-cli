@@ -304,6 +304,10 @@ Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclus
 
 ### SOP 4: Dump, Write, and Read Back In-System Memory
 
+**Stop all older `juart` sessions and their workers before upgrading.** Older clients and unrelated JTAG applications do not participate in the shared lease and are not automatically detected or stopped. They must remain stopped during memory operations.
+
+Write commands capture a private `.mif`/`.hex` snapshot during preflight, before asynchronous UART disconnection. Later source-file edits or replacement do not affect the captured input. The snapshot remains available while native release is uncertain and is deleted after confirmed cleanup. Abrupt process termination can leave private temporary files; they are never replayed automatically. This is not a sandbox against trusted scripts or malicious code running as the same user.
+
 Linux memory operations require kernel **5.3+** and usable `pidfd_open` / `pidfd_send_signal` calls. Capability checks reject unsupported or syscall-restricted environments before tool launch. A shared cross-process lease permits only one hardware-owning `juart` per OS account and state directory. A connected UART keeps that lease until its worker is closed and reaped; another CLI must wait for disconnection before memory access.
 
 With reviewed memory-only teacher scripts, these commands access memory in the **already loaded FPGA design** without requesting FPGA programming or flash writes. External Tcl runs with your full user authority and is **not sandboxed**: a configured script can program/flash hardware or execute other tools. The selection guard does not constrain arbitrary Tcl effects; inspect and trust the scripts before use. They require a safely identified **single cable and single device matching the current UART target**, plus a **unique exact memory instance name**. Ambiguous/multiple targets or duplicate/missing instance names are rejected; specifying `--cable` / `--device` does not make an unsafe multi-target setup acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.

@@ -343,9 +343,10 @@ class Session:
         self._memory_reconnect = self.state == "CONNECTED"
         task = asyncio.create_task(self._memory_transaction(operation, request, self.target))
         self._memory_task = task
-        self._changed()
+        result = None
         try:
-            return await asyncio.shield(task)
+            self._changed()
+            result = await asyncio.shield(task)
         except asyncio.CancelledError:
             caller_cancelled = asyncio.current_task().cancelling()
             if self._memory_task is task:
@@ -358,9 +359,17 @@ class Session:
                     continue
             if caller_cancelled:
                 raise
-            return self._error("Memory command cancelled; no UART bytes were replayed.")
+            result = self._error("Memory command cancelled; no UART bytes were replayed.")
         finally:
+            # A task cancelled before its coroutine starts never reaches transaction cleanup.
+            # Disposal failure must not replace cancellation and strand the dispatcher.
+            try:
+                self.memory.discard(request)
+            except Exception as error:
+                previous = self.last_error + " " if result is not None and not result.ok else ""
+                result = self._error(f"{previous}Memory input cleanup failed: {error}")
             self._changed()
+        return result
 
     async def _memory_transaction(self, operation: str, request, target: Target) -> CommandResult:
         async with self._lifecycle_lock:

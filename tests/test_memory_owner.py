@@ -374,6 +374,83 @@ def test_hardware_failed_spawn_releases_duplicate_but_retains_original(journal):
     assert not locked
 
 
+def test_hardware_discovery_preserves_native_argv_and_sequential_lease(journal):
+    path, _, locked = journal
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    native = ["/vendor tools/jtagconfig", "--nodes", "argument with spaces", ""]
+    environment = {"OTHER": "preserved"}
+    children = []
+    for _ in range(2):
+        argv, kwargs = lease.launch_discovery(native, environment)
+        assert argv is native and kwargs["env"] is environment
+        assert kwargs["close_fds"] is True
+        descriptor = kwargs["pass_fds"][0]
+        assert os.fstat(descriptor)
+        with pytest.raises(TransportError, match="ready to launch"):
+            lease.launch_worker({})
+        with pytest.raises(TransportError, match="ready to launch"):
+            lease.launch_discovery(native, environment)
+        process = SimpleNamespace(returncode=None)
+        lease.spawned(process)
+        children.append(process)
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+        for launch in (lambda: lease.launch_worker({}), lambda: lease.launch_discovery(native, {})):
+            with pytest.raises(TransportError, match="waited/reaped"):
+                launch()
+        with pytest.raises(TransportError, match="waited/reaped"):
+            lease.close()
+        process.returncode = 0
+        assert locked and not path.exists()
+    _, kwargs = lease.launch_worker(environment)
+    lease.spawned(None)
+    with pytest.raises(OSError):
+        os.fstat(kwargs["pass_fds"][0])
+    assert all(process.returncode == 0 for process in children)
+    lease.close()
+    assert not locked and not path.exists()
+
+
+def test_hardware_discovery_failed_spawn_retains_original_and_can_retry(journal):
+    path, _, locked = journal
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    _, kwargs = lease.launch_discovery(["native", "--listhardware"], {})
+    descriptor = kwargs["pass_fds"][0]
+    lease.spawned(None)
+    with pytest.raises(OSError):
+        os.fstat(descriptor)
+    assert locked and not path.exists()
+    lease.launch_discovery(["native", "--nodes"], {})
+    lease.spawned(SimpleNamespace(returncode=0))
+    lease.close()
+    assert not locked
+
+
+def test_windows_hardware_discovery_inherits_handle_without_bootstrap(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "STARTUPINFO", SimpleNamespace, raising=False)
+    windows = SimpleNamespace(close=Mock(side_effect=os.close))
+    monkeypatch.setattr(ownership, "_windows", lambda: windows)
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    native = [r"C:\vendor tools\jtagconfig.exe", "--listhardware"]
+    argv, kwargs = lease.launch_discovery(native, {"PATH": "vendor"})
+    assert argv is native
+    handles = kwargs["startupinfo"].lpAttributeList["handle_list"]
+    assert len(handles) == 1 and os.fstat(handles[0])
+    assert kwargs["close_fds"] is True and "pass_fds" not in kwargs
+    process = SimpleNamespace(returncode=None)
+    lease.spawned(process)
+    windows.close.assert_called_once_with(handles[0])
+    assert locked and not path.exists()
+    process.returncode = 0
+    lease.close()
+    assert not locked
+
+
 def test_windows_hardware_worker_uses_base_executable_and_inherited_lease(journal, monkeypatch):
     path, _, locked = journal
     monkeypatch.setattr(ownership.sys, "platform", "win32")
@@ -497,6 +574,26 @@ def test_linux_identity_compares_boot_and_birth(monkeypatch):
     monkeypatch.setattr(ownership, "_linux_process", lambda pid: (expected.copy(), "S", 1))
     assert ownership._alive(expected)
     assert not ownership._alive({**expected, "boot": "0941e451-222e-4b88-a74c-bba0428cb43b"})
+
+
+@pytest.mark.parametrize("events", [[], [(4096, 1)], [(4096, 8)], [(4096, 32)]])
+def test_pidfd_readiness_uses_nonblocking_poll_for_high_descriptors(monkeypatch, events):
+    import select
+
+    poller = SimpleNamespace(register=Mock(), poll=Mock(return_value=events))
+    monkeypatch.setattr(select, "poll", Mock(return_value=poller), raising=False)
+    monkeypatch.setattr(select, "POLLIN", 1, raising=False)
+    monkeypatch.setattr(select, "POLLERR", 8, raising=False)
+    monkeypatch.setattr(select, "POLLNVAL", 32, raising=False)
+    monkeypatch.setattr(select, "select", Mock(side_effect=AssertionError("FD_SETSIZE limit")))
+    if events and events[0][1] != select.POLLIN:
+        with pytest.raises(TransportError, match="pidfd readiness"):
+            ownership._pidfd_exited(4096)
+    else:
+        assert ownership._pidfd_exited(4096) is bool(events)
+    poller.register.assert_called_once_with(4096, 1)
+    poller.poll.assert_called_once_with(0)
+    select.select.assert_not_called()
 
 
 @pytest.mark.parametrize("evidence", ["matching", "reused-birth", "dead-before", "dead-after"])
@@ -1192,6 +1289,68 @@ def test_native_terminate_wait_finish_proves_release(native_state):
             owner.terminate()
             process.wait(timeout=8)
         process.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux real high-numbered pidfd regression")
+def test_native_linux_high_pidfd_terminate_reaps_only_owned_child(native_state, monkeypatch):
+    import fcntl
+    import resource
+
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if limits[0] <= 2048:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (2049, limits[1]))
+    path, env, directory = native_state
+    owner = ownership.MemoryOwner(path)
+    owner.acquire()
+    marker = directory / "high-pidfd-native-entered"
+    argv, kwargs = owner.launch(
+        [
+            sys._base_executable,
+            "-c",
+            "from pathlib import Path; import sys,time; Path(sys.argv[1]).touch(); time.sleep(60)",
+            str(marker),
+        ],
+        env,
+    )
+    process = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **kwargs)
+    owner.spawned(process)
+    unrelated = subprocess.Popen([sys._base_executable, "-c", "import time; time.sleep(60)"])
+    opener = os.pidfd_open
+    descriptors = []
+
+    def high_pidfd(pid):
+        assert pid == process.pid
+        original = opener(pid)
+        try:
+            descriptor = fcntl.fcntl(original, fcntl.F_DUPFD_CLOEXEC, 2048)
+        finally:
+            os.close(original)
+        descriptors.append(descriptor)
+        return descriptor
+
+    try:
+        _until(marker.exists)
+        with monkeypatch.context() as guarded:
+            guarded.setattr(os, "pidfd_open", high_pidfd)
+            guarded.setattr(os, "kill", Mock(side_effect=AssertionError("no numeric PID kill")))
+            owner.terminate()
+            assert len(descriptors) == 1 and descriptors[0] >= 2048
+            assert owner._pidfd == descriptors[0]
+            assert os.get_inheritable(descriptors[0]) is False
+            assert process.wait(timeout=8) == -signal.SIGKILL
+            assert unrelated.poll() is None
+            owner.finish()
+        ownership.assert_hardware_clear()
+    finally:
+        if process.poll() is None:
+            owner.terminate()
+            process.wait(timeout=8)
+        owner.finish()
+        process.stderr.close()
+        if unrelated.poll() is None:
+            unrelated.kill()
+        unrelated.wait(timeout=8)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows unassigned bootstrap containment")

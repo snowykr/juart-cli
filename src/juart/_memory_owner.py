@@ -303,7 +303,7 @@ class HardwareLease:
 
     Call spawned() only once creation has resolved, and close() only after the
     caller has waited/reaped every worker or discovery process using this lease.
-    The inherited worker copy protects hardware even if this parent dies.
+    The inherited child copy protects hardware even if this parent dies.
     """
 
     def __init__(self, state_path: Path | None = None):
@@ -312,7 +312,6 @@ class HardwareLease:
         self._launch_handles: list[int] = []
         self._process = None
         self._spawn_pending = False
-        self._attempted = False
         self._closed = False
 
     def acquire(self) -> None:
@@ -327,9 +326,11 @@ class HardwareLease:
             lease.close()
             raise
 
-    def launch_worker(self, env: dict) -> tuple[list[str], dict]:
-        if self._lease is None or self._attempted:
-            raise _error("Hardware lease is not ready to launch a worker.")
+    def _launch(self, env: dict) -> tuple[int, dict]:
+        if self._lease is None or self._spawn_pending or self._launch_handles:
+            raise _error("Hardware lease is not ready to launch a child.")
+        if self._process is not None and self._process.returncode is None:
+            raise _error("Hardware child has not been waited/reaped.")
         lease = self._lease.duplicate()
         self._launch_handles.append(lease)
         try:
@@ -340,12 +341,26 @@ class HardwareLease:
                 kwargs["startupinfo"] = startup
             else:
                 kwargs["pass_fds"] = (lease,)
-            argv = _helper_argv("juart.backends._quartus_worker", lease)
         except BaseException:
             _close_handles(self._launch_handles)
             raise
-        self._attempted = True
         self._spawn_pending = True
+        return lease, kwargs
+
+    def launch_worker(self, env: dict) -> tuple[list[str], dict]:
+        lease, kwargs = self._launch(env)
+        try:
+            return _helper_argv("juart.backends._quartus_worker", lease), kwargs
+        except BaseException:
+            self.spawned(None)
+            raise
+
+    def launch_discovery(self, argv: list[str], env: dict) -> tuple[list[str], dict]:
+        if not argv or not all(isinstance(arg, str) and "\x00" not in arg for arg in argv):
+            raise ValueError("discovery argv must contain non-NUL strings")
+        # Unlike the isolated worker bootstrap, native discovery must keep the
+        # inherited copy open across exec to protect hardware after parent death.
+        _, kwargs = self._launch(env)
         return argv, kwargs
 
     def spawned(self, process=None) -> None:
@@ -359,9 +374,9 @@ class HardwareLease:
     def close(self) -> None:
         """Release only after the caller confirms worker/discovery wait/reap."""
         if self._spawn_pending:
-            raise _error("Hardware worker spawn has not been adopted.")
+            raise _error("Hardware child spawn has not been adopted.")
         if self._process is not None and self._process.returncode is None:
-            raise _error("Hardware worker has not been waited/reaped.")
+            raise _error("Hardware child has not been waited/reaped.")
         if self._lease is not None:
             self._lease.close()
             self._lease = None
@@ -633,7 +648,12 @@ class MemoryOwner:
 def _pidfd_exited(fd: int) -> bool:
     import select
 
-    return bool(select.select([fd], [], [], 0)[0])
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    events = poller.poll(0)
+    if any(event & (select.POLLNVAL | select.POLLERR) for _, event in events):
+        raise _error("Cannot verify memory child pidfd readiness.")
+    return bool(events)
 
 
 def assert_hardware_clear() -> None:

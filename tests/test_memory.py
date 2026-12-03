@@ -1,8 +1,11 @@
 import asyncio
+import os
 import shutil
+import stat
 import subprocess
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,7 +67,9 @@ def configured(monkeypatch, tmp_path):
     source = tmp_path / "input with spaces.mif"
     source.write_text("memory input")
     runner = memory.QuartusMemory(str(directory.parent), str(hdl))
-    return runner, source
+    yield runner, source
+    if runner._prepared is not None:
+        runner.discard(runner._prepared)
 
 
 class Child:
@@ -135,7 +140,245 @@ def test_prepare_is_immutable_and_does_not_spawn(configured, monkeypatch):
     assert request.script.name == "memset.tcl"
     with pytest.raises(FrozenInstanceError):
         request.operation = "memget"
+    with pytest.raises(FrozenInstanceError):
+        request.input_filename = source
     assert not runner.busy
+    assert request.input_filename != source
+    assert request.input_filename.read_bytes() == source.read_bytes()
+    runner.discard(request)
+    assert not request.input_filename.exists()
+
+
+@pytest.mark.parametrize("suffix", [".mif", ".hex"])
+@pytest.mark.parametrize("mutation", ["inplace", "replace"])
+async def test_set_uses_private_prepared_bytes(configured, monkeypatch, suffix, mutation):
+    runner, source = configured
+    source = source.with_suffix(suffix)
+    prepared = bytes(range(256)) * 1024 + b"\x00\r\n\xff\x1a"
+    source.write_bytes(prepared)
+    request = runner.prepare("memeset", "ram", str(source))
+    snapshot = request.input_filename
+    assert request.filename == source and snapshot != source
+    assert snapshot.suffix == suffix and snapshot.read_bytes() == prepared
+    if os.name != "nt":
+        assert stat.S_IMODE(snapshot.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
+    changed = b"changed original after prepare"
+    if mutation == "replace":
+        replacement = source.with_name("replacement" + suffix)
+        replacement.write_bytes(changed)
+        replacement.replace(source)
+    else:
+        source.write_bytes(changed)
+
+    def check_input(args, kwargs):
+        assert Path(args[5]) == snapshot
+        assert Path(args[5]).read_bytes() == prepared
+        assert source.read_bytes() == changed
+
+    spawn_child(monkeypatch, Child(), check_input)
+    await runner.run(request, Target(), lambda text: None)
+    assert not snapshot.exists() and not snapshot.parent.exists()
+    assert source.read_bytes() == changed
+
+
+@pytest.mark.parametrize("mutation", ["none", "append", "truncate"])
+def test_prepare_streams_single_open_regular_source(configured, monkeypatch, mutation):
+    runner, source = configured
+    prepared = b"\x00\r\n\xff\x1a" * memory._COPY_CHUNK_SIZE
+    source.write_bytes(prepared)
+    original_open, original_fdopen = os.open, os.fdopen
+    opened = []
+    reads = []
+
+    def open_source(path, *args, **kwargs):
+        descriptor = original_open(path, *args, **kwargs)
+        if Path(path) == source:
+            opened.append(descriptor)
+        return descriptor
+
+    class Reader:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self, size):
+            assert 0 < size <= memory._COPY_CHUNK_SIZE
+            assert sum(reads) + size <= len(prepared)
+            reads.append(size)
+            chunk = self.stream.read(size)
+            if mutation == "append":
+                # Keep appending: copying must still stop at the initial fstat size.
+                with source.open("ab") as writer:
+                    writer.write(b"extra source bytes")
+            elif mutation == "truncate" and len(reads) == 1:
+                source.write_bytes(b"short")
+            return chunk
+
+    def fdopen(descriptor, mode, *args, **kwargs):
+        stream = original_fdopen(descriptor, mode, *args, **kwargs)
+        return Reader(stream) if descriptor in opened and mode == "rb" else stream
+
+    monkeypatch.setattr(os, "open", open_source)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    if mutation == "none":
+        request = runner.prepare("memeset", "ram", str(source))
+        assert request.input_filename.read_bytes() == prepared
+        assert source.read_bytes() == prepared
+    else:
+        with pytest.raises(TransportError, match="changed while preparing"):
+            runner.prepare("memeset", "ram", str(source))
+        assert runner._snapshot is None and runner._prepared is None
+    assert len(opened) == 1 and len(reads) > 1
+
+
+@pytest.mark.parametrize("mutation", ["size", "timestamp"])
+def test_prepare_rejects_source_change_and_cleans_snapshot(configured, monkeypatch, mutation):
+    runner, source = configured
+    original_fstat = os.fstat
+    checks = 0
+    snapshots = []
+
+    def fstat(descriptor):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            snapshots.append(Path(runner._snapshot.name))
+            if mutation == "timestamp":
+                before = source.stat()
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+            else:
+                source.write_bytes(b"changed source length")
+        return original_fstat(descriptor)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    with pytest.raises(TransportError, match="changed while preparing"):
+        runner.prepare("memeset", "ram", str(source))
+    assert snapshots and not snapshots[0].exists()
+    assert runner._snapshot is None and runner._prepared is None and not runner.busy
+
+
+@pytest.mark.parametrize(
+    "system, changed_field, success",
+    [
+        ("nt", None, True),
+        ("nt", "descriptor_ctime", False),
+        ("nt", "st_dev", False),
+        ("nt", "st_ino", False),
+        ("nt", "st_mode", False),
+        ("nt", "st_size", False),
+        ("nt", "st_mtime_ns", False),
+        ("posix", None, False),
+    ],
+)
+def test_prepare_platform_timestamp_comparisons(
+    configured, monkeypatch, system, changed_field, success
+):
+    runner, source = configured
+    original_stat = Path.stat
+    fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+    before = source.stat()
+    metadata = {field: getattr(before, field) for field in fields}
+    checks = 0
+
+    def fstat(descriptor):
+        nonlocal checks
+        checks += 1
+        result = dict(metadata)
+        if checks == 2 and changed_field == "descriptor_ctime":
+            result["st_ctime_ns"] += 1_000_000_000
+        return SimpleNamespace(**result)
+
+    def path_stat(path, *args, **kwargs):
+        if path != source:
+            return original_stat(path, *args, **kwargs)
+        result = dict(metadata)
+        # Model Windows 3.12: stable fstat change time differs from stat creation time.
+        result["st_ctime_ns"] -= 1_000_000_000
+        if changed_field in fields:
+            result[changed_field] += 1
+        return SimpleNamespace(**result)
+
+    # Replace only memory's module reference; changing global os.name breaks pathlib.
+    native_os = SimpleNamespace(**vars(os))
+    native_os.name = system
+    native_os.fstat = fstat
+    monkeypatch.setattr(memory, "os", native_os)
+    monkeypatch.setattr(Path, "stat", path_stat)
+    if success:
+        request = runner.prepare("memeset", "ram", str(source))
+        assert request.input_filename.read_bytes() == b"memory input"
+        runner.discard(request)
+    else:
+        with pytest.raises(TransportError, match="changed while preparing"):
+            runner.prepare("memeset", "ram", str(source))
+    assert checks == 2 and runner._snapshot is None and runner._prepared is None
+    assert source.read_bytes() == b"memory input"
+
+
+def test_prepare_copy_failure_cleans_snapshot(configured, monkeypatch):
+    runner, source = configured
+    directories = []
+
+    def fail_copy(*args, **kwargs):
+        directories.append(Path(runner._snapshot.name))
+        raise OSError("cannot create snapshot file")
+
+    monkeypatch.setattr(memory.tempfile, "mkstemp", fail_copy)
+    with pytest.raises(TransportError, match="cannot create snapshot"):
+        runner.prepare("memeset", "ram", str(source))
+    assert directories and not directories[0].exists()
+    assert runner._snapshot is None and runner._prepared is None
+    assert source.read_text() == "memory input"
+
+
+async def test_discard_and_close_clean_unconsumed_snapshot(configured):
+    runner, source = configured
+    request = runner.prepare("memeset", "ram", str(source))
+    snapshot = request.input_filename
+    assert not runner.busy
+    with pytest.raises(TransportError, match="already prepared"):
+        runner.prepare("memeset", "ram", str(source))
+    assert snapshot.read_bytes() == source.read_bytes()
+    runner.discard(request)
+    runner.discard(request)
+    assert not snapshot.parent.exists()
+    next_request = runner.prepare("memeset", "ram", str(source))
+    runner.discard(request)
+    assert next_request.input_filename.exists()
+    await runner.close()
+    assert not next_request.input_filename.parent.exists()
+    assert source.read_text() == "memory input"
+
+
+async def test_snapshot_cleanup_failure_is_retryable_on_close(configured, monkeypatch):
+    runner, source = configured
+    request = runner.prepare("memeset", "ram", str(source))
+    snapshot = runner._snapshot
+    cleanup = snapshot.cleanup
+
+    def failed_cleanup():
+        raise OSError("snapshot still open")
+
+    monkeypatch.setattr(snapshot, "cleanup", failed_cleanup)
+    with pytest.raises(TransportError, match="snapshot still open"):
+        runner.discard(request)
+    assert runner._prepared is request and request.input_filename.exists()
+    with pytest.raises(TransportError, match="already prepared"):
+        runner.prepare("memeset", "ram", str(source))
+    monkeypatch.setattr(snapshot, "cleanup", cleanup)
+    await runner.close()
+    assert not request.input_filename.parent.exists()
+    assert runner._prepared is None and source.read_text() == "memory input"
 
 
 @pytest.mark.parametrize("instance", ["", "*", "ram?", "ram[0]", "ram]", "ram\\name", "a\x00b"])
@@ -202,6 +445,12 @@ def test_prepare_rejects_unreadable_files(configured, monkeypatch, kind):
     runner, source = configured
     selected = source if kind == "source" else Path(runner.hdl_dir) / "memset.tcl"
     original = Path.open
+    original_os_open = os.open
+
+    def open_source(path, *args, **kwargs):
+        if Path(path) == selected:
+            raise PermissionError("unreadable")
+        return original_os_open(path, *args, **kwargs)
 
     def open_path(path, *args, **kwargs):
         if path == selected:
@@ -209,6 +458,7 @@ def test_prepare_rejects_unreadable_files(configured, monkeypatch, kind):
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", open_path)
+    monkeypatch.setattr(os, "open", open_source)
     with pytest.raises(TransportError, match="unreadable"):
         runner.prepare("memeset", "ram", str(source))
 
@@ -245,7 +495,7 @@ async def test_run_argv_environment_streaming_and_reaped_success(configured, mon
         str(memory._GUARD),
         str(request.script),
         request.instance,
-        str(source),
+        str(request.input_filename),
         CABLE,
         "1",
     )
@@ -257,6 +507,8 @@ async def test_run_argv_environment_streaming_and_reaped_success(configured, mon
     assert "".join(notices) == "\x1b[31mnotice\nutf8: ☃\n"
     assert child.returncode == 0
     assert runner.started and not runner.busy
+    assert not request.input_filename.exists()
+    assert source.read_text() == "memory input"
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -298,13 +550,17 @@ async def test_finish_failure_retains_owner_until_close(configured, monkeypatch)
     owner.finish_error = TransportError("job processes still owned", code="release")
     monkeypatch.setattr(memory, "MemoryOwner", lambda: owner)
     spawn_child(monkeypatch, Child())
+    request = runner.prepare("memeset", "ram", str(source))
     with pytest.raises(TransportError, match="still owned"):
-        await runner.run(runner.prepare("memeset", "ram", str(source)), Target(), lambda text: None)
+        await runner.run(request, Target(), lambda text: None)
     assert runner.busy and runner._owner is owner and runner.started
     assert owner.events.count("finish") == 1
+    runner.discard(request)
+    assert request.input_filename.exists()
     owner.finish_error = None
     await runner.close()
     assert not runner.busy and runner.started
+    assert not request.input_filename.parent.exists()
 
 
 async def test_acquire_precedes_temporary_creation_and_spawn(configured, monkeypatch, tmp_path):
@@ -409,11 +665,12 @@ async def test_success_waits_for_child_exit(configured, monkeypatch):
 async def test_invalid_device_never_spawns(configured, monkeypatch, device):
     runner, source = configured
     calls = spawn_child(monkeypatch, Child())
+    request = runner.prepare("memeset", "ram", str(source))
     with pytest.raises(TransportError, match="sole device"):
-        await runner.run(
-            runner.prepare("memeset", "ram", str(source)), Target(device=device), lambda text: None
-        )
+        await runner.run(request, Target(device=device), lambda text: None)
     assert not calls and not runner.busy and not runner.started
+    assert not request.input_filename.parent.exists()
+    assert source.read_text() == "memory input"
 
 
 async def test_failed_exit_and_callback_failure_reap(configured, monkeypatch):
@@ -424,12 +681,15 @@ async def test_failed_exit_and_callback_failure_reap(configured, monkeypatch):
     with pytest.raises(TransportError, match="exit 3"):
         await runner.run(request, Target(), lambda text: None)
     assert child.returncode == 3 and not runner.busy
+    assert not request.input_filename.parent.exists()
+    assert source.read_text() == "memory input"
     child = Child([b"notice"], blocked=True)
     spawn_child(monkeypatch, child)
 
     def broken_notice(text):
         raise RuntimeError("notice failed")
 
+    request = runner.prepare("memeset", "ram", str(source))
     with pytest.raises(TransportError, match="notice failed"):
         await runner.run(request, Target(), broken_notice)
     assert child.returncode == -9 and not runner.busy
@@ -566,14 +826,21 @@ async def test_reap_failure_retains_child_until_close_retry(configured, monkeypa
     with pytest.raises(TransportError, match="cannot reap"):
         await runner.run(request, Target(), lambda text: None)
     assert runner.busy and runner._process is child and child.returncode is None
+    runner.discard(request)
+    assert request.input_filename.exists()
     with pytest.raises(TransportError, match="still owned"):
         await runner.run(request, Target(), lambda text: None)
     with pytest.raises(TransportError, match="cannot reap"):
         await runner.close()
     assert runner.busy
+    # Interpreter shutdown must not remove input beneath the retained native child.
+    runner._snapshot._finalizer()
+    assert request.input_filename.read_bytes() == source.read_bytes()
     monkeypatch.setattr(memory, "_reap", original)
     await runner.close()
     assert child.returncode == -9 and not runner.busy
+    assert not request.input_filename.exists()
+    assert source.read_text() == "memory input"
 
 
 @pytest.mark.parametrize("outcome", ["success", "exit", "collision", "cancel", "spawn"])
@@ -658,11 +925,14 @@ async def test_pending_spawn_timeout_retains_ownership_for_close(configured, mon
     with pytest.raises(TransportError, match="creation/release"):
         await runner.run(request, Target(), lambda text: None)
     assert runner.busy and runner._spawn is not None and not runner._spawn.cancelled()
+    runner.discard(request)
+    assert request.input_filename.exists()
     with pytest.raises(TransportError, match="still owned"):
         await runner.run(request, Target(), lambda text: None)
     release.set()
     await runner.close()
     assert child.returncode == -9 and not runner.busy
+    assert not request.input_filename.exists()
 
 
 async def test_cancellation_reports_reap_failure_and_close_retries(configured, monkeypatch):

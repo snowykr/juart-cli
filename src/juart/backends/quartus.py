@@ -225,13 +225,15 @@ async def _discover_owned(
     *,
     owner: "QuartusTransport",
 ) -> str:
+    argv, kwargs = owner._lease.launch_discovery(
+        [str(installation.jtagconfig), *arguments], _environment(installation)
+    )
     owner._discovery_spawn = asyncio.create_task(
         asyncio.create_subprocess_exec(
-            str(installation.jtagconfig),
-            *arguments,
+            *argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=_environment(installation),
+            **kwargs,
         )
     )
     try:
@@ -445,13 +447,13 @@ class QuartusTransport:
             self._discovery_process = process
         else:
             self._process = process
-            try:
-                self._lease.spawned(process)
-            except OSError as exc:
-                raise TransportError(
-                    "Cannot release Quartus worker launch handles; retry disconnect.",
-                    code="release",
-                ) from exc
+        try:
+            self._lease.spawned(process)
+        except OSError as exc:
+            raise TransportError(
+                "Cannot release Quartus child launch handles; retry disconnect.",
+                code="release",
+            ) from exc
         # Keep the task until parent launch handles have also been released.
         setattr(self, attribute, None)
 

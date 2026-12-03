@@ -4,8 +4,11 @@ The fixtures are deterministic stand-ins, not hardware verification.
 """
 
 import asyncio
+import ctypes
+import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -267,6 +270,234 @@ asyncio.run(main())
         if process.returncode is None:
             process.kill()
             await process.communicate()
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "win32"}, reason="native Windows/Linux lease")
+async def test_native_discovery_then_worker_reuses_one_lease(tmp_path, monkeypatch):
+    from juart._memory_owner import MemoryOwner
+    from juart.backends import quartus
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "state"))
+    executable = Path(sys._base_executable)
+    installation = quartus.Installation(
+        tmp_path,
+        executable.parent,
+        executable,
+        executable,
+        executable,
+        "Windows" if sys.platform == "win32" else "Linux",
+    )
+    owner = quartus.QuartusTransport()
+    owner._acquire_lease()
+    lease = owner._lease
+    try:
+        for argument in ("--listhardware", "--nodes"):
+            output = await quartus._discover(
+                installation,
+                ["-I", "-S", "-c", "import sys; print(sys.argv[1])", argument],
+                8,
+                owner=owner,
+            )
+            assert output.strip() == argument
+            assert owner._lease is lease and lease._process.returncode == 0
+            assert not lease._spawn_pending and not lease._launch_handles
+            with pytest.raises(TransportError, match="lease"):
+                MemoryOwner().acquire()
+        argv, kwargs = lease.launch_worker(os.environ.copy())
+        owner._worker_spawn = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                **kwargs,
+            )
+        )
+        await asyncio.shield(owner._worker_spawn)
+        owner._adopt_spawn(discovery=False)
+        process = owner._process
+        output, errors = await asyncio.wait_for(
+            process.communicate(b'{"id":7,"op":"read","length":1}\n'), 8
+        )
+        assert process.returncode == 0, errors.decode("utf-8", "replace")
+        assert json.loads(output)["error"]["code"] == "closed"
+        assert lease._process is process and owner._lease is lease
+        with pytest.raises(TransportError, match="lease"):
+            MemoryOwner().acquire()
+    finally:
+        await owner._stop()
+    released = MemoryOwner()
+    released.acquire()
+    released.finish()
+
+
+_DISCOVERY_OWNER = r'''
+import asyncio, json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from juart._memory_owner import _identity
+from juart.backends import quartus
+child_code = """
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from juart._memory_owner import _identity
+marker = Path(sys.argv[2])
+temporary = marker.with_suffix(".tmp")
+temporary.write_text(json.dumps(_identity()))
+temporary.replace(marker)
+time.sleep(60)
+"""
+async def main():
+    executable = Path(sys._base_executable)
+    installation = quartus.Installation(
+        Path(sys.argv[2]), executable.parent, executable, executable, executable,
+        "Windows" if sys.platform == "win32" else "Linux",
+    )
+    owner = quartus.QuartusTransport()
+    discovery = asyncio.create_task(quartus._discover(
+        installation, ["-I", "-S", "-c", child_code, sys.argv[1], sys.argv[3]],
+        60, owner=owner,
+    ))
+    while owner._discovery_process is None:
+        if discovery.done():
+            await discovery
+            raise AssertionError("discovery exited before entry")
+        await asyncio.sleep(0.01)
+    print(json.dumps({"owner": _identity(), "child": _identity(owner._discovery_process.pid)}), flush=True)
+    await discovery
+asyncio.run(main())
+'''
+
+
+@pytest.mark.skipif(sys.platform not in {"linux", "win32"}, reason="native Windows/Linux lease")
+async def test_native_discovery_retains_lease_after_actual_owner_death(tmp_path):
+    from juart import _memory_owner as ownership
+
+    package_parent = Path(juart.__file__).resolve().parent.parent
+    environment = os.environ.copy()
+    environment["XDG_STATE_HOME"] = str(tmp_path / "state")
+    environment["LOCALAPPDATA"] = str(tmp_path / "state")
+    marker = tmp_path / "native discovery entered.json"
+    capture = None
+    child = None
+    process = None
+    previous = ctypes.c_int()
+    if sys.platform == "linux":
+        # Adopt/reap only this orphaned fixture after its actual owner dies.
+        libc = ctypes.CDLL(None, use_errno=True)
+        assert libc.prctl(37, ctypes.byref(previous), 0, 0, 0) == 0
+        assert libc.prctl(36, 1, 0, 0, 0) == 0
+
+    def pin(identity):
+        if sys.platform == "linux":
+            handle = os.pidfd_open(identity["pid"])
+            try:
+                assert not ownership._pidfd_exited(handle)
+                assert ownership._identity(identity["pid"]) == identity
+                assert not ownership._pidfd_exited(handle)
+            except BaseException:
+                os.close(handle)
+                raise
+        else:
+            windows = ownership._windows()
+            handle = windows.check(
+                windows.api.OpenProcess(0x00100000 | 0x1000 | 1, False, identity["pid"])
+            )
+            try:
+                assert windows._birth(handle) == identity["start"]
+                assert windows.api.WaitForSingleObject(handle, 0) == 258
+            except BaseException:
+                windows.close(handle)
+                raise
+        return handle
+
+    async def terminate_and_reap():
+        nonlocal capture
+        if capture is None:
+            return
+        try:
+            if sys.platform == "linux":
+                try:
+                    signal.pidfd_send_signal(capture, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                async with asyncio.timeout(8):
+                    while os.waitpid(child["pid"], os.WNOHANG) == (0, 0):
+                        await asyncio.sleep(0.01)
+                assert ownership._pidfd_exited(capture)
+            else:
+                windows = ownership._windows()
+                terminate = windows.api.TerminateProcess
+                terminate.argtypes = [windows.w.HANDLE, windows.w.UINT]
+                terminate.restype = windows.w.BOOL
+                windows.check(terminate(capture, 1))
+                assert windows.api.WaitForSingleObject(capture, 8000) == 0
+        finally:
+            if sys.platform == "linux":
+                os.close(capture)
+            else:
+                ownership._windows().close(capture)
+            capture = None
+
+    try:
+        # Python is the native fake discovery executable, not a shell or module
+        # launcher; its inherited lease must survive entry into the actual tool.
+        process = await asyncio.create_subprocess_exec(
+            sys._base_executable,
+            "-I",
+            "-S",
+            "-c",
+            _DISCOVERY_OWNER,
+            str(package_parent),
+            str(tmp_path),
+            str(marker),
+            env=environment,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        line = await asyncio.wait_for(process.stdout.readline(), 10)
+        evidence = json.loads(line)
+        actual_owner, child = evidence["owner"], evidence["child"]
+        assert actual_owner["pid"] == process.pid  # Never kill a venv redirector.
+        assert ownership._identity(process.pid) == actual_owner
+        capture = pin(child)
+        async with asyncio.timeout(8):
+            while not marker.exists():
+                await asyncio.sleep(0.01)
+        assert json.loads(marker.read_text()) == child
+        if sys.platform == "linux":
+            links = []
+            for descriptor in Path(f"/proc/{child['pid']}/fd").iterdir():
+                try:
+                    links.append(os.readlink(descriptor))
+                except FileNotFoundError:
+                    pass
+            assert str(tmp_path / "state" / "juart" / "memory.json.lock") in links
+        # Kill ONLY the retained actual owner root; discovery is still alive.
+        process.kill()
+        await asyncio.wait_for(process.communicate(), 8)
+        assert not ownership._alive(actual_owner) and ownership._alive(child)
+        result = await _fresh_probe(package_parent, tmp_path, environment, "memory")
+        assert result == b"blocked"
+        assert not (tmp_path / "state" / "juart" / "memory.json").exists()
+        await terminate_and_reap()
+        result = await _fresh_probe(package_parent, tmp_path, environment, "memory")
+        assert result == b"acquired"
+    finally:
+        try:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await asyncio.wait_for(process.communicate(), 8)
+            if capture is None and child is None and marker.exists():
+                child = json.loads(marker.read_text())
+                capture = pin(child)
+            await terminate_and_reap()
+        finally:
+            if sys.platform == "linux":
+                assert libc.prctl(36, previous.value, 0, 0, 0) == 0
 
 
 async def test_real_native_symbols_short_write_binary_read_and_reopen(native_root):
