@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "juart-cli"
-version = "0.1.0"
+version = "0.1.1"
 description = "Interactive JTAG UART terminal with direct and buffered transmission"
 readme = "README.md"
 license = "MIT"

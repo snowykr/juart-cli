@@ -3,6 +3,7 @@ import sys
 
 import pytest
 
+from juart import __version__
 from juart.cli import main, parser, run
 
 
@@ -14,7 +15,7 @@ def test_help_and_version_do_not_import_vendor_libraries(capsys):
     with pytest.raises(SystemExit) as version_result:
         main(["--version"])
     assert version_result.value.code == 0
-    assert "juart 0.1.0" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"juart {__version__}\n"
 
 
 @pytest.mark.parametrize(
