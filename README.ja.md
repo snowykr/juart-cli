@@ -246,7 +246,7 @@ uv build
 
 [`tests/test_hardware.py`](tests/test_hardware.py) の実機受け入れテストはデフォルトではスキップされます。バイトエコー（ループバック）動作を行う任意の JTAG UART デザインを書き込んだ実機に対して実行する場合のみ、`JUART_RUN_HARDWARE=1` を明示してください。サポート対象の Windows/Linux ベンダー環境では、`juart-cli` は標準の Intel/Altera JTAG UART IP を備えた互換 FPGA デザインと通信できます。同梱サンプルは上記の DE0-CV デバイスを対象とします。これらの既存検証は、新 macOS バックエンドの実機合格を意味しません。今回の macOS 実機検証キャンペーンでは、`Ctrl+D` を含むすべての経路での `0x04` 送信とフラッシュ書き込みを禁止します。一般製品としての `Ctrl+D` → `0x04` の動作は変わりません。
 
-macOS では、`JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py` が別途のオプトインのメモリ往復テストです。実際の UART を使う Session 経由で、インスタンスを `.mif` と `.hex` に読み出し、同じ内容を書き戻してから再度読み出して比較します。テスト後のメモリ内容は元のままで、FPGA のプログラミングは行いません。
+macOS では、`JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py` が別途のオプトインのメモリ往復テストです。実際の UART を使う Session 経由で、インスタンスを `.mif` と `.hex` に読み出し、全ワードを反転した内容を書き込んで読み戻し、比較したあと、元の内容を復元して確認します。FPGA のプログラミングは行いません。
 
 ## リリース（管理者向け）
 

@@ -504,10 +504,10 @@ Verified on Cyclone V **`5CEBA4F23C7`** with **USB-Blaster** and **Quartus Progr
 
 ### 7.4 Opt-In macOS Memory Round Trip
 
-> **Prerequisites**: macOS with a Python that includes Tcl (§1.3), and an FPGA already configured with a design that exposes a JTAG UART and a runtime-modifiable memory instance (for example, `echo_memory`). It never programs the FPGA, and memory contents are unchanged afterwards. Without `JUART_RUN_MACOS_MEMORY=1`, it is skipped.
+> **Prerequisites**: macOS with a Python that includes Tcl (§1.3), and an FPGA already configured with a design that exposes a JTAG UART and a runtime-modifiable memory instance (for example, `echo_memory`). It never programs the FPGA and restores the original memory contents at the end. Without `JUART_RUN_MACOS_MEMORY=1`, it is skipped.
 
 ```bash
 JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py
 ```
 
-Through Session with the real UART, the test runs memget to `.mif` and `.hex`, writes the same contents back, reads again, and compares.
+Through Session with the real UART, the test runs memget to `.mif` and `.hex`, writes the inverted contents, reads them back and compares, then restores and checks the original contents.

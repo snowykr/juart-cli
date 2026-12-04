@@ -526,10 +526,10 @@ uv run juart --quartus-root C:/altera/25.1std/qprogrammer
 
 ### 7.5 オプトインの macOS メモリ往復テスト
 
-> **前提**: macOS 上で Tcl を含む Python（§1.3）を使用し、JTAG UART と実行時に変更可能なメモリインスタンスを持つデザイン（例: `echo_memory`）が FPGA に**すでにロード済み**であること。FPGA のプログラミングは行わず、テスト後のメモリ内容は元のままです。`JUART_RUN_MACOS_MEMORY=1` を設定しない限りスキップされます。
+> **前提**: macOS 上で Tcl を含む Python（§1.3）を使用し、JTAG UART と実行時に変更可能なメモリインスタンスを持つデザイン（例: `echo_memory`）が FPGA に**すでにロード済み**であること。FPGA のプログラミングは行わず、最後に元のメモリ内容を復元します。`JUART_RUN_MACOS_MEMORY=1` を設定しない限りスキップされます。
 
 ```bash
 JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py
 ```
 
-実際の UART を使う Session 経由で memget により `.mif` と `.hex` を読み出し、同じ内容を書き戻してから再度読み出して比較します。
+実際の UART を使う Session 経由で memget により `.mif` と `.hex` を読み出し、全ワードを反転した内容を書き込んで読み戻し、比較したあと、元の内容を復元して確認します。

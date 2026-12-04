@@ -526,10 +526,10 @@ uv run juart --quartus-root C:/altera/25.1std/qprogrammer
 
 ### 7.5 선택적 macOS 메모리 왕복 테스트
 
-> **사전 조건**: macOS에서 Tcl이 포함된 Python(§1.3)을 사용하고, JTAG UART와 런타임에 수정 가능한 메모리 인스턴스가 있는 디자인(예: `echo_memory`)이 FPGA에 **이미 로드**되어 있어야 합니다. FPGA를 프로그래밍하지 않으며 테스트 후 메모리 내용은 그대로입니다. `JUART_RUN_MACOS_MEMORY=1`이 없으면 건너뜁니다.
+> **사전 조건**: macOS에서 Tcl이 포함된 Python(§1.3)을 사용하고, JTAG UART와 런타임에 수정 가능한 메모리 인스턴스가 있는 디자인(예: `echo_memory`)이 FPGA에 **이미 로드**되어 있어야 합니다. FPGA를 프로그래밍하지 않으며 마지막에 원래 메모리 내용을 복원합니다. `JUART_RUN_MACOS_MEMORY=1`이 없으면 건너뜁니다.
 
 ```bash
 JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py
 ```
 
-실제 UART를 쓰는 Session을 통해 memget으로 `.mif`와 `.hex`를 읽고, 같은 내용을 다시 쓴 뒤 한 번 더 읽어 비교합니다.
+실제 UART를 쓰는 Session을 통해 memget으로 `.mif`와 `.hex`를 읽고, 모든 워드를 반전한 내용을 써서 다시 읽어 비교한 뒤, 원래 내용을 복원해 확인합니다.

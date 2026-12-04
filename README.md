@@ -243,7 +243,7 @@ uv build
 
 Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) are skipped by default and require explicit opt-in (`JUART_RUN_HARDWARE=1`) against a board loaded with any JTAG UART byte-echo (loopback) design. On supported Windows/Linux vendor stacks, `juart-cli` can communicate with compatible FPGA designs exposing standard Intel/Altera JTAG UART IP; the bundled examples specifically target the DE0-CV device above.
 
-On macOS, `JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py` is a separate opt-in memory round trip: through Session with the real UART, it reads the instance to `.mif` and `.hex`, writes the same contents back, reads again, and compares. Memory contents are unchanged afterwards, and the test never programs the FPGA.
+On macOS, `JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py` is a separate opt-in memory round trip: through Session with the real UART, it reads the instance to `.mif` and `.hex`, writes the inverted contents, reads them back and compares, then restores and checks the original contents. The test never programs the FPGA.
 
 ## Releases (maintainers)
 

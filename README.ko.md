@@ -246,7 +246,7 @@ uv build
 
 [`tests/test_hardware.py`](tests/test_hardware.py)의 실장비 수락 테스트는 기본적으로 건너뛰며, 바이트 에코(루프백) 동작을 하는 임의의 JTAG UART 디자인이 로드된 보드에 대해 `JUART_RUN_HARDWARE=1`을 명시적으로 설정해야 실행됩니다. 지원되는 Windows/Linux 벤더 스택에서 `juart-cli`는 표준 Intel/Altera JTAG UART IP를 제공하는 호환 FPGA 디자인과 통신할 수 있습니다. 내장 예제는 위 DE0-CV 디바이스를 대상으로 합니다. 이 기존 검증은 새 macOS 백엔드의 실장비 통과를 뜻하지 않습니다. 이번 macOS 하드웨어 검증 캠페인에서는 `Ctrl+D`를 포함한 모든 경로의 `0x04` 전송과 플래시 쓰기를 금지합니다. 일반 제품의 `Ctrl+D` → `0x04` 동작은 바뀌지 않습니다.
 
-macOS에서는 `JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py`가 별도의 선택적 메모리 왕복 테스트입니다. 실제 UART를 쓰는 Session을 통해 인스턴스를 `.mif`와 `.hex`로 읽고, 같은 내용을 다시 쓴 뒤 한 번 더 읽어 비교합니다. 테스트 후 메모리 내용은 그대로이며 FPGA를 프로그래밍하지 않습니다.
+macOS에서는 `JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py`가 별도의 선택적 메모리 왕복 테스트입니다. 실제 UART를 쓰는 Session을 통해 인스턴스를 `.mif`와 `.hex`로 읽고, 모든 워드를 반전한 내용을 써서 다시 읽어 비교한 뒤, 원래 내용을 복원해 확인합니다. FPGA를 프로그래밍하지 않습니다.
 
 ## 릴리즈 (관리자)
 
