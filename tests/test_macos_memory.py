@@ -342,3 +342,20 @@ def test_killed_owner_leaves_a_record_that_blocks_until_recovery(monkeypatch, sc
             owner.kill()
         owner.wait(timeout=5)
         owner.stdout.close()
+
+
+@darwin
+async def test_disconnect_leaves_another_process_operation_in_place(state):
+    # Another juart process is mid-operation: it holds the lease and its record.
+    other = ownership.LeasedToolOwner(state / "memory.json")
+    other.acquire()
+    try:
+        notice = await memory.MacOSMemory().close()
+        assert notice == (
+            "Another juart process holds the hardware; its memory operation record remains."
+        )
+        assert (state / "memory.json").exists()
+    finally:
+        other.finish()
+    assert not (state / "memory.json").exists()
+    assert await memory.MacOSMemory().close() is None

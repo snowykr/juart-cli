@@ -348,8 +348,11 @@ def test_macos_owner_death_blocks_hardware_until_recovery_reports_unknown(journa
     monkeypatch.setattr(ownership.sys, "platform", "darwin")
     owner = ownership.LeasedToolOwner()
     owner.acquire()
-    with pytest.raises(TransportError, match="in use"):
-        ownership.reconcile()  # the live owner still holds the lease
+    # Another session's :d while the owner still holds the lease is not a failure,
+    # and the record stays for the owner.
+    assert ownership.reconcile() == (
+        "Another juart process holds the hardware; its memory operation record remains."
+    )
     assert path.exists()
     owner._lease._lease.close()  # the owner dies: its descriptor closes without finish()
     with pytest.raises(TransportError, match="unreconciled memory journal"):

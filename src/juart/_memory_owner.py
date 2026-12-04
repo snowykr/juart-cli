@@ -844,7 +844,15 @@ def reconcile() -> str | None:
 
 
 def _reconcile_darwin(path: Path) -> str | None:
-    path, lease = _reserve(path)
+    path = _directory(path)
+    try:
+        lease = _Lease(path.with_suffix(path.suffix + ".lock"))
+    except BlockingIOError:
+        # Another juart process (or its tool) holds the lease and may still own this
+        # record; it stays in place and keeps blocking hardware access until then.
+        return "Another juart process holds the hardware; its memory operation record remains."
+    except OSError as exc:
+        raise _error("Hardware is in use or its lease cannot be acquired.") from exc
     try:
         record = _read(path)
         if record is None:
