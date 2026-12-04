@@ -1,10 +1,10 @@
-# Runs in the same interpreter as the unmodified, externally installed teacher script.
+# Runs in the same interpreter as the selected memory script.
 namespace eval ::juart_memory_guard {}
 
 proc ::juart_memory_guard::run {} {
     global argc argv argv0
     if {$argc != 5} {
-        error "Usage: memory guard <teacher-script> <instance> <filename> <cable> <device>"
+        error "Usage: memory guard <script> <instance> <filename> <cable> <device>"
     }
     lassign $argv script instance filename expected_cable expected_device
     if {$instance eq "" || [regexp {[\*\?\[\]\\]} $instance]} {
@@ -36,7 +36,7 @@ proc ::juart_memory_guard::run {} {
         error "Memory operation requires exactly one exact named editable instance"
     }
 
-    # The teacher scripts select element zero; pin their later enumeration calls to
+    # The memory scripts select element zero; pin their later enumeration calls to
     # our validated names so a rescan cannot silently redirect an operation.
     set ::juart_memory_guard::hardware $hardware
     set ::juart_memory_guard::device $device

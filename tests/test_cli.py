@@ -1,9 +1,11 @@
+import builtins
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from juart import __version__
+from juart import __version__, cli
 from juart.cli import main, parser, run
 
 
@@ -25,12 +27,91 @@ def test_help_and_version_do_not_import_vendor_libraries(capsys):
         ["--device", "-1"],
         ["--instance", "NaN"],
         ["--list-cables", "--list-drivers"],
+        ["--copy-examples", "examples", "--list-cables"],
+        ["--copy-examples", "examples", "--list-drivers"],
     ],
 )
 def test_invalid_configuration_is_rejected(args):
     with pytest.raises(SystemExit) as result:
         parser().parse_args(args)
     assert result.value.code == 2
+
+
+@pytest.mark.parametrize("term", ["dumb", "xterm-256color"])
+def test_copy_examples_needs_neither_backend_imports_nor_tty(monkeypatch, tmp_path, capsys, term):
+    monkeypatch.setenv("TERM", term)
+    for variable in ("NO_COLOR", "FORCE_COLOR", "PYTHON_COLORS"):
+        monkeypatch.delenv(variable, raising=False)
+    original_import = builtins.__import__
+
+    def checked_import(name, *args, **kwargs):
+        assert not name.startswith("juart.backends"), "example export must not import a backend"
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", checked_import)
+    # Python 3.14 argparse probes stdout for optional color; export must work
+    # without a TTY, not prohibit the standard library from checking for one.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    destination = tmp_path / "exported examples"
+    assert main(["--copy-examples", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Copied examples to {destination}\n"
+    source = Path(cli.__file__).resolve().parent / "examples"
+    for relative in ("scripts/memset.tcl", "scripts/memget.tcl", "fpga/build.tcl"):
+        assert (destination / relative).read_bytes() == (source / relative).read_bytes()
+
+
+def test_copy_examples_refuses_existing_destination(tmp_path, capsys):
+    destination = tmp_path / "existing"
+    destination.mkdir()
+    sentinel = destination / "keep.txt"
+    sentinel.write_text("unchanged")
+    assert main(["--copy-examples", str(destination)]) == 1
+    assert sentinel.read_text() == "unchanged"
+    assert set(destination.iterdir()) == {sentinel}
+    assert "juart:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_copy_examples_rejects_source_and_its_subdirectories(tmp_path, capsys, nested):
+    source = Path(cli.__file__).resolve().parent / "examples"
+    destination = source / tmp_path.name if nested else source
+    assert main(["--copy-examples", str(destination)]) == 1
+    assert "outside the bundled examples directory" in capsys.readouterr().err
+    if nested:
+        assert not destination.exists()
+
+
+@pytest.mark.parametrize("arguments", [[], ["--hdl-dir", "custom scripts"]])
+async def test_interactive_cli_preserves_bundled_default_and_custom_script_directory(
+    monkeypatch, arguments
+):
+    from juart import memory, terminal
+    from juart.backends import quartus
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(quartus, "QuartusTransport", lambda root: object())
+    observed = []
+
+    async def capture_session(session, *, shell):
+        observed.append(session.memory)
+        assert shell is None
+        return 0
+
+    monkeypatch.setattr(terminal, "run_terminal", capture_session)
+    args = parser().parse_args(arguments)
+    assert await run(args) == 0
+    assert len(observed) == 1
+    expected = (
+        Path("custom scripts")
+        if arguments
+        else Path(memory.__file__).resolve().parent / "examples" / "scripts"
+    )
+    assert Path(observed[0].hdl_dir) == expected
+    if not arguments:
+        assert args.hdl_dir is None
+        assert observed[0].hdl_dir == memory.QuartusMemory().hdl_dir
 
 
 async def test_driver_listing_reports_unavailable_without_connect(monkeypatch, capsys):

@@ -1176,9 +1176,9 @@ async def test_memory_unstarted_transaction_discards_real_snapshot(
     directory.mkdir(parents=True)
     for name in ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig", "quartus_stp"):
         (directory / name).write_bytes(b"")
-    scripts = tmp_path / "teacher"
+    scripts = tmp_path / "custom_scripts"
     scripts.mkdir()
-    (scripts / "memset.tcl").write_text("# External teacher stand-in\n")
+    (scripts / "memset.tcl").write_text("# Custom memory script stand-in\n")
     source = tmp_path / "input.mif"
     source.write_bytes(b"prepared source bytes")
     runner = memory_module.QuartusMemory(str(directory.parent), str(scripts))

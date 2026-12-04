@@ -327,7 +327,9 @@ class Session:
         try:
             instance, filename = parse_memory(argument)
             if self.memory is None:
-                raise ValueError("Memory commands are unavailable; configure the external tools.")
+                raise ValueError(
+                    "Memory commands are unavailable; configure Quartus memory access."
+                )
             if self.memory_active or self._memory_owned:
                 raise ValueError("Memory tool is busy or release is unconfirmed; use :disconnect.")
             if self.sending:
@@ -388,7 +390,7 @@ class Session:
                 if self.state != "DISCONNECTED" or self._owns_transport:
                     return self._error("Memory command not started: UART release is unconfirmed.")
                 self._memory_needs_close = True
-                self._notice(f"Memory {operation}: running external tool.")
+                self._notice(f"Memory {operation}: running Quartus memory tool.")
                 await self.memory.run(request, target, self._notice)
             except asyncio.CancelledError:
                 command_error = "Memory command cancelled; no UART bytes were replayed."
@@ -748,8 +750,8 @@ class Session:
                 "  :q / :quit           Release resources and exit.\n"
                 "  :hex <pairs>         Send exact bytes, e.g. :hex 61 62 63.\n"
                 "  :view text|hex       Select receive display format.\n"
-                "  :mset / :memeset <instance> <file>  Write memory with external tools.\n"
-                "  :mget / :memget <instance> <file>   Read memory with external tools.\n"
+                "  :mset / :memeset <instance> <file>  Write memory with Quartus tools.\n"
+                "  :mget / :memget <instance> <file>   Read memory with Quartus tools.\n"
                 "  :log start <path>    Create a new JSONL log; quote paths with spaces.\n"
                 "  :log stop            Flush and close the log.\n"
                 "  :! [shell command]   Run a command, or open an interactive shell.\n"

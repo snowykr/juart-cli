@@ -131,10 +131,25 @@ jobs:
           "$bin/python" -m pip install dist/*.whl
           "$bin/juart" --version
           "$bin/python" -m juart --help
+          "$bin/juart" --copy-examples wheel-examples
           "$bin/python" -m pip uninstall -y juart-cli
           "$bin/python" -m pip install dist/*.tar.gz
           "$bin/juart" --version
           "$bin/python" -m juart --help
+          "$bin/juart" --copy-examples sdist-examples
+          "$bin/python" - <<'PY'
+          from pathlib import Path
+          from juart.memory import QuartusMemory
+          required = ("scripts/memset.tcl", "scripts/memget.tcl", "scripts/common.tcl",
+                      "fpga/build.tcl", "fpga/echo/juart_echo.sv",
+                      "fpga/echo_memory/juart_echo.sv", "fpga/common/ram.sv", "NOTICE")
+          for relative in required:
+              wheel = Path("wheel-examples") / relative
+              source = Path("sdist-examples") / relative
+              assert wheel.is_file() and source.is_file(), relative
+              assert wheel.read_bytes() == source.read_bytes(), relative
+          assert (Path(QuartusMemory().hdl_dir) / "common.tcl").is_file()
+          PY
       - name: Install wheel as an isolated uv tool
         run: |
           uv tool install --python 3.12 dist/*.whl
@@ -143,3 +158,4 @@ jobs:
         run: |
           juart --version
           juart --help
+          juart --copy-examples tool-examples

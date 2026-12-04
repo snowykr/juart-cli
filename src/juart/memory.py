@@ -1,4 +1,4 @@
-"""External teacher memory tools with exclusive, bounded child ownership."""
+"""Quartus memory tools with exclusive, bounded child ownership."""
 
 from __future__ import annotations
 
@@ -65,7 +65,11 @@ class QuartusMemory:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         self.root = root
-        self.hdl_dir = hdl_dir if hdl_dir is not None else "/usr/local/lib/hdl"
+        self.hdl_dir = (
+            hdl_dir
+            if hdl_dir is not None
+            else Path(__file__).resolve().parent / "examples" / "scripts"
+        )
         self.timeout = timeout
         self._owner: MemoryOwner | None = None
         self._started = False
@@ -137,7 +141,9 @@ class QuartusMemory:
                 "memset.tcl" if operation == "memeset" else "memget.tcl"
             )
             if not script.is_file():
-                raise ValueError(f"teacher script not found: {script}; set --hdl-dir")
+                raise ValueError(
+                    f"memory script not found: {script}; check installation or --hdl-dir"
+                )
             with script.open("rb"):
                 pass
             installation = _installation(self.root)

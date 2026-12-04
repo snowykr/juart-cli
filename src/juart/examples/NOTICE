@@ -1,0 +1,18 @@
+FPGA example HDL
+================
+The UART echo sources and RAM wrapper are redistributed with permission from
+their provider. Original source comments and fpga/SOURCE_REFERENCES.txt are
+retained. The echo_memory variant
+adds a 256-by-32-bit editable DMEM instance to the echo design. The RAM wrapper
+contains parameter and read-during-write mode adjustments for Quartus 25.1.
+
+Project-authored Tcl examples, build configuration, and timing constraints are
+covered by the repository's MIT license. Permission to include the supplied HDL
+does not grant rights to separately installed Altera/Intel software or IP.
+The HDL instantiates Quartus-provided primitives; their implementations, vendor
+libraries, tools, drivers, generated project notices, and bitstreams are not
+included in this Python package.
+
+These are DE0-CV test designs, not production timing-certified designs. Building
+creates local Quartus output under fpga/build. Programming is a separate manual
+action; verify the board/device and use volatile SRAM, not flash.

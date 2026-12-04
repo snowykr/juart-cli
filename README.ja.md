@@ -33,7 +33,8 @@ Intel/Altera Quartus FPGA 環境向けの対話型 JTAG UART ターミナルで�
   - ネイティブ Windows x64 Python + Quartus `bin64`（`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`）
   - Linux x64 Python + Quartus `linux64`（`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`）
 - **ハードウェア**: ケーブル対応 OS ドライバ、稼働中の JTAG サーバー、および JTAG UART 回路が書き込み済みの FPGA
-  - `juart-cli` はベンダーライブラリ・OS ドライバ・ビットストリームを同梱せず、設定済みの FPGA を使用します。呼び出す外部コマンド・Tcl スクリプトはユーザー権限で動作し、サンドボックス化されていません。
+  - ネイティブ FPGA アクセスは、対応するベンダー環境を備えた Windows x64 と Linux x64 でサポートします。すべてのプラットフォームやハードウェアをサポートするものではありません。
+  - Tcl サンプルスクリプトと FPGA デザインのソースは同梱しますが、Quartus ツール、ベンダーライブラリ/IP 実装、ケーブルドライバの導入と FPGA の書き込みは別途必要です。ビルド済み `.sof` ビットストリームを提供する場合は、wheel ではなく個別のリリースアセットとして配布します。呼び出す外部コマンド・Tcl スクリプトはユーザー権限で動作し、サンドボックス化されていません。
 
 ## クイックスタート
 
@@ -82,7 +83,7 @@ uv run juart --list-drivers
 uv run juart --list-cables
 
 # 対話ターミナルを起動（対象が一意であれば自動接続）
-uv run juart --quartus-root $env:QUARTUS_ROOTDIR
+juart
 ```
 
 ```bash
@@ -103,6 +104,24 @@ uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 
 CLI は `juart` コマンドまたは `python -m juart` のどちらからでも起動できます。CMD、Git Bash、Cygwin の `PATH` 設定、WSL の詳細は[運用ランブック・ユーザーガイド](docs/user-guide.ja.md)を参照してください。
 
+## 同梱サンプル
+
+この機能は現在のチェックアウトとそこからビルドした wheel に含まれ、公開済みの PyPI 0.2.0 にはありません。ソースチェックアウトでは、以下の `juart` を `uv run juart` に置き換えてください。
+
+wheel と sdist には、`juart` パッケージ内の `examples/scripts/memset.tcl`、`examples/scripts/memget.tcl`、および `examples/fpga` の FPGA ソースが含まれます。FPGA サンプルの対象は **Cyclone V 5CEBA4F23C7 搭載の DE0-CV** です。`echo` は JTAG UART バイトエコーを提供し、`echo_memory` はメモリの読み書きコマンド用の編集可能なメモリインスタンスを追加します。他のボードではデバイスとピン割り当ての変更が必要で、汎用ハードウェアデザインではありません。
+
+サンプル一式を**新規**ディレクトリへコピーし（既存の出力先は拒否）、別途インストールした Quartus ツールを `PATH` に設定してビルドします。
+
+```bash
+juart --copy-examples ./juart-examples
+cd juart-examples/fpga
+quartus_sh -t build.tcl echo
+# または UART エコー + メモリのサンプルをビルド:
+quartus_sh -t build.tcl echo_memory
+```
+
+`juart` で接続する前に、Quartus Programmer で生成された `.sof` を対応するボードに書き込んでください。Python パッケージにビルド済みビットストリームは含まれません。サンプルの著作権・ライセンス表示は保持してください。ベンダー IP 実装にはプロジェクトの MIT ライセンスではなく、各ベンダーのライセンスが適用されます。
+
 ## CLI オプション
 
 | オプション | 説明 |
@@ -116,9 +135,10 @@ CLI は `juart` コマンドまたは `python -m juart` のどちらからでも
 | `--instance N` | JTAG UART インスタンス番号（`0`〜`255`）。 |
 | `--quartus-root PATH` | Quartus インストールディレクトリ（`QUARTUS_ROOTDIR` より優先）。 |
 | `--shell PATH` | `:!` で使用するシェル実行ファイル（`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`）。 |
-| `--hdl-dir PATH` | 外部メモリ Tcl スクリプトのディレクトリ（デフォルト: `/usr/local/lib/hdl`。Windows Python ではネイティブ Windows パスを使用）。 |
+| `--hdl-dir PATH` | `memset.tcl` / `memget.tcl` を含む任意のカスタムスクリプトディレクトリ。デフォルトは同梱サンプルです（Windows Python ではネイティブ Windows パスを使用）。 |
+| `--copy-examples DIRECTORY` | 同梱スクリプトと FPGA ソースを新規ディレクトリにコピーして終了します。既存の出力先は上書きしません。 |
 
-> `--list-drivers` と `--list-cables` は排他指定であり、非対話モードで実行されます。対話セッションの起動には TTY が必要です。
+> `--list-drivers`、`--list-cables`、`--copy-examples` は排他指定であり、非対話モードで実行されます。対話セッションの起動には TTY が必要です。
 
 ## 対話コマンドとキー操作
 
@@ -149,30 +169,30 @@ CLI は `juart` コマンドまたは `python -m juart` のどちらからでも
 
 **更新前に旧バージョンのすべての `juart` セッションを終了し、ワーカーの停止を確認してください。** 旧バージョンや他の JTAG アプリケーションは共通ロックに参加せず、自動検出・停止されません。メモリ操作と同時に実行しないでください。
 
-`:memeset` / `:mset` は UART 切断前に入力ファイルの非公開コピーを作成します。その後に元ファイルを編集・置換しても、その操作の入力は変わりません。ツールの解放確認後にコピーを削除しますが、プロセスの強制終了により非公開の一時ファイルが残る場合があります。ダンプはまず非公開の一時領域に書き込み、既存ファイルを上書きせずに新しい出力先へコピー・公開します。
+`:memeset` / `:mset` は UART 切断前に入力ファイルの非公開コピーを作成します。その後に元ファイルを編集・置換しても、その操作の入力は変わりません。ツールの解放確認後にコピーを削除しますが、プロセスの強制終了により非公開の一時ファイルが残る場合があります。ダンプはまず非公開の一時領域に書き込み、既存ファイルを上書きせずに新しい出力先へコピー・公開します。出力先のファイルシステムはハードリンクをサポートする必要があります（NTFS、ext4 など）。非対応の場合は既存の出力先を上書きせずに失敗します。
 
 Linux のメモリ操作には **カーネル 5.3 以降**と動作可能な `pidfd_open` / `pidfd_send_signal` が必要で、ツール起動前に対応状況を確認します。同じ OS アカウント・状態ディレクトリでは、ハードウェアを所有できる `juart` は一つだけです。UART 接続はワーカーの終了・回収まで共通ロックを保持するため、別プロセスからメモリにアクセスする前に切断してください。
 
-メモリコマンドには Quartus `quartus_stp` と、教員から提供される `memset.tcl` / `memget.tcl` が必要です。これらの外部スクリプトは同梱されていないため、`--hdl-dir` に配置してください。デフォルトは `/usr/local/lib/hdl` です。Windows Python にはネイティブ Windows パスを渡します。
+メモリコマンドには、別途インストールした Quartus `quartus_stp` と、互換性のあるメモリ対応 FPGA デザインが必要です。デフォルトで同梱の `memset.tcl` / `memget.tcl` サンプルを使うため、スクリプトディレクトリの設定なしで `juart` を起動します。確認済みのカスタムスクリプトに置き換える場合のみ `--hdl-dir` を指定し、Windows Python にはネイティブ Windows パスを渡します。
 
 ```powershell
-juart --hdl-dir "C:/course/hdl"
+juart --hdl-dir "C:/my-scripts"
 ```
 
-Cygwin から Windows Python を起動する場合はディレクトリを変換します（以下は POSIX シェル専用の構文です）。
+Cygwin から Windows Python を起動してカスタムスクリプトを指定する場合は、ディレクトリを変換します（以下は POSIX シェル専用の構文です）。
 
 ```bash
-juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
 
-ワイルドカードを使わず、一意に識別できるメモリインスタンスの正確な名前と小文字の `.mif` または `.hex` 拡張子を指定します。相対メモリファイルパスは現在の作業ディレクトリ基準で解決され、空白を含むパスは引用符で囲みます。Windows プロセスに絶対パスを渡す場合は `/cygdrive/...` ではなく、ネイティブ Windows パス（例: `"C:/course/memory files/input.mif"`）を使用します。
+ワイルドカードを使わず、一意に識別できるメモリインスタンスの正確な名前と小文字の `.mif` または `.hex` 拡張子を指定します。相対メモリファイルパスは現在の作業ディレクトリ基準で解決され、空白を含むパスは引用符で囲みます。Windows プロセスに絶対パスを渡す場合は `/cygdrive/...` ではなく、ネイティブ Windows パス（例: `"C:/work/memory files/input.mif"`）を使用します。
 
 ```text
 :memeset ram_inst "memory files/input.mif"
 :memget ram_inst "memory files/readback.hex"
 ```
 
-`:mset` と `:mget` は別名です。`:memget` / `:mget` には新規出力ファイルを指定してください。既存ファイルは上書きしません。安全チェックでは、選択した UART 対象と一致する単一ケーブル・単一 FPGA、および一意に完全一致するメモリ名のみを許可します。`juart` 自体は FPGA のプログラミングやフラッシュ書き込みを要求しません。ただし、**外部 Tcl はサンドボックス化されていない信頼対象のコード**であり、ユーザー権限でハードウェアのプログラミング・フラッシュ書き込みや他のツール実行が可能です。確認済みのメモリ専用教員スクリプトのみ使用してください。対象の検査はスクリプトの任意の動作までは制限しません。
+`:mset` と `:mget` は別名です。`:memget` / `:mget` には新規出力ファイルを指定してください。既存ファイルは上書きしません。安全チェックでは、選択した UART 対象と一致する単一ケーブル・単一 FPGA、および一意に完全一致するメモリ名のみを許可します。`juart` 自体は FPGA のプログラミングやフラッシュ書き込みを要求しません。ただし、**Tcl スクリプトはサンドボックス化されていない信頼対象のコード**であり、ユーザー権限でハードウェアのプログラミング・フラッシュ書き込みや他のツール実行が可能です。カスタムの置き換えも含め、確認済みのメモリ専用スクリプトのみ使用してください。対象の検査はスクリプトの任意の動作までは制限しません。
 
 ツール実行前に UART を自動切断します。ツールが失敗した場合も、プロセスが安全に終了・回収された後で、実行前に接続していた UART のみ再接続します。それ以外は切断状態を維持します。未送信バッファは保持され、自動再送されません。ツール出力は端末へリアルタイム表示され、stdout/stderr 合計の上限は 1 MiB、タイムアウトは 120 秒です。ツールや再接続の失敗も表示されます。既存の `:!` シェル連携は引き続き利用でき、事前に `:d` による手動切断が必要です。
 
@@ -189,7 +209,7 @@ uv run ruff check .
 uv build
 ```
 
-[`tests/test_hardware.py`](tests/test_hardware.py) の実機受け入れテストはデフォルトではスキップされます。バイトエコー（ループバック）動作を行う任意の JTAG UART デザインを書き込んだ実機に対して実行する場合のみ、`JUART_RUN_HARDWARE=1` を明示してください。`juart-cli` 本体は、標準の Intel/Altera JTAG UART IP を備えた任意の FPGA デザインで利用できます。
+[`tests/test_hardware.py`](tests/test_hardware.py) の実機受け入れテストはデフォルトではスキップされます。バイトエコー（ループバック）動作を行う任意の JTAG UART デザインを書き込んだ実機に対して実行する場合のみ、`JUART_RUN_HARDWARE=1` を明示してください。サポート対象の Windows/Linux ベンダー環境では、`juart-cli` は標準の Intel/Altera JTAG UART IP を備えた互換 FPGA デザインと通信できます。同梱サンプルは上記の DE0-CV デバイスを対象とします。
 
 ## リリース（管理者向け）
 

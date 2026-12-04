@@ -33,7 +33,8 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
   - Native Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
 - **Hardware**: Matching JTAG cable OS driver, running JTAG server, and an FPGA already configured with a JTAG UART design.
-  - `juart-cli` does **not** bundle vendor libraries, OS drivers, or bitstreams, and expects an already configured FPGA. External commands or Tcl scripts you invoke run with your authority and are not sandboxed.
+  - Native FPGA access is supported on Windows x64 and Linux x64 with the matching vendor stack; support is not universal across platforms or hardware.
+  - Example Tcl scripts and FPGA design sources are bundled, but Quartus tools, vendor libraries/IP implementations, cable drivers, and FPGA programming remain separate requirements. Prebuilt `.sof` bitstreams, when provided, are separate release assets, not wheel contents. External commands or Tcl scripts you invoke run with your authority and are not sandboxed.
 
 ## Quick Start
 
@@ -82,7 +83,7 @@ uv run juart --list-drivers
 uv run juart --list-cables
 
 # Launch interactive terminal (auto-connects if target is unique)
-uv run juart --quartus-root $env:QUARTUS_ROOTDIR
+juart
 ```
 
 ```bash
@@ -103,6 +104,24 @@ uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 
 You can invoke the CLI either as `juart` or via `python -m juart`. See the [User Guide & Operations Runbook](docs/user-guide.en.md) for CMD, Git Bash, Cygwin `PATH`, and WSL details.
 
+## Bundled Examples
+
+This workflow is available in this checkout and wheels built from it, not the previously published PyPI 0.2.0. In a source checkout, use `uv run juart` in place of `juart` below.
+
+The wheel and sdist include `examples/scripts/memset.tcl`, `examples/scripts/memget.tcl`, and FPGA sources under `examples/fpga` (inside the `juart` package). The FPGA examples target the **DE0-CV with Cyclone V 5CEBA4F23C7**: `echo` provides JTAG UART byte echo, and `echo_memory` adds an editable memory instance for memory read/write commands. Other boards require appropriate device and pin assignments; these projects are not universal hardware designs.
+
+Copy the bundled tree into a **new** directory (existing destinations are refused), then build with separately installed Quartus tools available on `PATH`:
+
+```bash
+juart --copy-examples ./juart-examples
+cd juart-examples/fpga
+quartus_sh -t build.tcl echo
+# Or build the UART echo + memory example:
+quartus_sh -t build.tcl echo_memory
+```
+
+Program the resulting `.sof` onto the matching board with Quartus Programmer before connecting with `juart`. No prebuilt bitstream is included in the Python packages. Keep the example copyright/license notices; vendor IP implementations remain subject to their vendor licenses, not the project's MIT license.
+
 ## CLI Options
 
 | Option | Description |
@@ -116,9 +135,10 @@ You can invoke the CLI either as `juart` or via `python -m juart`. See the [User
 | `--instance N` | JTAG UART instance index (`0`–`255`). |
 | `--quartus-root PATH` | Quartus installation directory (overrides `QUARTUS_ROOTDIR`). |
 | `--shell PATH` | Shell executable for `:!` (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
-| `--hdl-dir PATH` | Directory containing external memory Tcl scripts (default: `/usr/local/lib/hdl`; use a native Windows path with Windows Python). |
+| `--hdl-dir PATH` | Optional custom directory containing `memset.tcl` / `memget.tcl`; defaults to the bundled example scripts (use native Windows paths with Windows Python). |
+| `--copy-examples DIRECTORY` | Copy bundled scripts and FPGA sources into a new directory and exit; never overwrite an existing destination. |
 
-> `--list-drivers` and `--list-cables` are mutually exclusive and run non-interactively. Starting an interactive session requires a TTY.
+> `--list-drivers`, `--list-cables`, and `--copy-examples` are mutually exclusive and run non-interactively. Starting an interactive session requires a TTY.
 
 ## Interactive Commands & Keys
 
@@ -149,30 +169,30 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 
 **Before upgrading, exit every older `juart` session and let its workers stop.** Older versions and other JTAG applications do not participate in the shared lease; `juart` does not detect or stop them automatically. Do not run them alongside memory operations.
 
-`:memeset` / `:mset` capture a private input-file snapshot before UART disconnection. Later edits or replacement of the original file do not change that operation's input. The snapshot is removed after confirmed tool release; abrupt process termination can leave private temporary files. Dump commands write into private staging first, then copy and publish a new destination without overwriting existing files.
+`:memeset` / `:mset` capture a private input-file snapshot before UART disconnection. Later edits or replacement of the original file do not change that operation's input. The snapshot is removed after confirmed tool release; abrupt process termination can leave private temporary files. Dump commands write into private staging first, then copy and publish a new destination without overwriting existing files. The destination filesystem must support hard links (such as NTFS or ext4); unsupported filesystems fail without overwriting the destination.
 
 Linux memory operations require kernel **5.3 or newer** and working `pidfd_open` / `pidfd_send_signal` support; this capability is checked before launching a tool. Only one `juart` process may own hardware per OS account and state directory: a connected UART holds the shared lease until its worker is closed and reaped. Disconnect it before another process accesses memory.
 
-Memory commands require Quartus `quartus_stp` and teacher-supplied `memset.tcl` / `memget.tcl` in `--hdl-dir`; these external scripts are not bundled. The default directory is `/usr/local/lib/hdl`. For Windows Python, pass native Windows paths:
+Memory commands require separately installed Quartus `quartus_stp` and a compatible memory-enabled FPGA design. The bundled `memset.tcl` / `memget.tcl` example scripts are used by default: start with `juart`, with no script-directory setup. To use reviewed custom scripts instead, override `--hdl-dir`; for Windows Python, pass a native Windows path:
 
 ```powershell
-juart --hdl-dir "C:/course/hdl"
+juart --hdl-dir "C:/my-scripts"
 ```
 
-From Cygwin, convert the directory before launching Windows Python (this syntax is for POSIX shells only):
+From Cygwin, convert a custom script directory before launching Windows Python (this syntax is for POSIX shells only):
 
 ```bash
-juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
 
-Use an exact, uniquely named memory instance, never wildcards, and a lowercase `.mif` or `.hex` extension. Relative memory file paths resolve from the current working directory; quote paths containing spaces. For absolute paths in a Windows process, use native Windows paths (for example, `"C:/course/memory files/input.mif"`), not `/cygdrive/...` paths.
+Use an exact, uniquely named memory instance, never wildcards, and a lowercase `.mif` or `.hex` extension. Relative memory file paths resolve from the current working directory; quote paths containing spaces. For absolute paths in a Windows process, use native Windows paths (for example, `"C:/work/memory files/input.mif"`), not `/cygdrive/...` paths.
 
 ```text
 :memeset ram_inst "memory files/input.mif"
 :memget ram_inst "memory files/readback.hex"
 ```
 
-`:mset` and `:mget` are aliases. Choose a new output file for `:memget` / `:mget`; existing files are never overwritten. The safety guard permits only a single cable and a single FPGA matching the selected UART target, with a unique exact memory name. `juart` does not itself request FPGA programming or flash writes. **External Tcl is trusted code, not sandboxed**: it runs with your authority and can program/flash hardware or launch other tools. Use only reviewed memory-only teacher scripts; the target guard does not restrict arbitrary script effects.
+`:mset` and `:mget` are aliases. Choose a new output file for `:memget` / `:mget`; existing files are never overwritten. The safety guard permits only a single cable and a single FPGA matching the selected UART target, with a unique exact memory name. `juart` does not itself request FPGA programming or flash writes. **Tcl scripts are trusted code, not sandboxed**: they run with your authority and can program/flash hardware or launch other tools. Use only reviewed memory-only scripts, including any custom overrides; the target guard does not restrict arbitrary script effects.
 
 The UART disconnects automatically before the tool runs. Only a previously connected UART is reconnected, after the tool has been safely terminated and reaped, even when the tool fails; otherwise it stays disconnected. Pending buffer input is preserved and never resent automatically. Tool output appears live in the terminal, with a combined stdout/stderr limit of 1 MiB and a 120-second timeout. Tool and reconnection failures are shown. The existing `:!` shell handoff remains available and still requires manual disconnection with `:d`.
 
@@ -189,7 +209,7 @@ uv run ruff check .
 uv build
 ```
 
-Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) are skipped by default and require explicit opt-in (`JUART_RUN_HARDWARE=1`) against a board loaded with any JTAG UART byte-echo (loopback) design. `juart-cli` itself works with any FPGA design that exposes a standard Intel/Altera JTAG UART IP core.
+Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) are skipped by default and require explicit opt-in (`JUART_RUN_HARDWARE=1`) against a board loaded with any JTAG UART byte-echo (loopback) design. On supported Windows/Linux vendor stacks, `juart-cli` can communicate with compatible FPGA designs exposing standard Intel/Altera JTAG UART IP; the bundled examples specifically target the DE0-CV device above.
 
 ## Releases (maintainers)
 

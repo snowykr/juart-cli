@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+import shutil
 import sys
+from pathlib import Path
 
 from juart import __version__
 
@@ -32,19 +34,36 @@ def parser() -> argparse.ArgumentParser:
     discovery = result.add_mutually_exclusive_group()
     discovery.add_argument("--list-drivers", action="store_true")
     discovery.add_argument("--list-cables", action="store_true")
+    discovery.add_argument(
+        "--copy-examples",
+        metavar="DIRECTORY",
+        help="copy bundled scripts and FPGA examples to a new directory without Quartus",
+    )
     result.add_argument("--cable", help="exact cable identifier reported by --list-cables")
     result.add_argument("--device", type=nonnegative_index, help="driver-reported device index")
     result.add_argument("--instance", type=nonnegative_index, help="driver-reported UART index")
     result.add_argument("--quartus-root", help="Quartus directory (or QUARTUS_ROOTDIR)")
     result.add_argument(
         "--hdl-dir",
-        help="directory containing memset.tcl/memget.tcl (default: /usr/local/lib/hdl; use a native Windows path on Windows)",
+        help=(
+            "directory containing memset.tcl/memget.tcl (default: bundled example scripts; "
+            "use a native Windows path on Windows)"
+        ),
     )
     result.add_argument("--shell", help="shell executable for :! (cmd, PowerShell, or POSIX shell)")
     return result
 
 
 async def run(args: argparse.Namespace) -> int:
+    if args.copy_examples is not None:
+        source = (Path(__file__).resolve().parent / "examples").resolve()
+        destination = Path(args.copy_examples).expanduser().resolve()
+        if destination == source or source in destination.parents:
+            raise ValueError("example destination must be outside the bundled examples directory")
+        shutil.copytree(source, destination)
+        print(f"Copied examples to {destination}")
+        return 0
+
     # Vendor loading occurs only in an isolated backend child, never at CLI import.
     from juart.backends.base import Target, TransportError
     from juart.backends.quartus import QuartusTransport, availability, list_cables

@@ -60,7 +60,7 @@ def configured(monkeypatch, tmp_path):
     directory.mkdir(parents=True)
     for name in ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig", "quartus_stp"):
         (directory / name).write_bytes(b"")
-    hdl = tmp_path / "teacher scripts"
+    hdl = tmp_path / "script scripts"
     hdl.mkdir()
     for name in ("memset.tcl", "memget.tcl"):
         (hdl / name).write_text("# External script stand-in; no hardware operations.\n")
@@ -137,7 +137,7 @@ def test_prepare_is_immutable_and_does_not_spawn(configured, monkeypatch):
     request = runner.prepare("memeset", "RAM exact ; $name", str(source))
     assert request.operation == "memeset"
     assert request.filename == source
-    assert request.script.name == "memset.tcl"
+    assert request.script == Path(runner.hdl_dir).resolve() / "memset.tcl"
     with pytest.raises(FrozenInstanceError):
         request.operation = "memget"
     with pytest.raises(FrozenInstanceError):
@@ -147,6 +147,26 @@ def test_prepare_is_immutable_and_does_not_spawn(configured, monkeypatch):
     assert request.input_filename.read_bytes() == source.read_bytes()
     runner.discard(request)
     assert not request.input_filename.exists()
+
+
+@pytest.mark.parametrize(
+    "operation, script_name", [("memeset", "memset.tcl"), ("memget", "memget.tcl")]
+)
+def test_prepare_uses_bundled_scripts_by_default(
+    configured, monkeypatch, tmp_path, operation, script_name
+):
+    configured_runner, source = configured
+    monkeypatch.chdir(tmp_path)
+    runner = memory.QuartusMemory(configured_runner.root)
+    filename = source if operation == "memeset" else tmp_path / "output.hex"
+    request = runner.prepare(operation, "ram", str(filename))
+    try:
+        expected = Path(memory.__file__).resolve().parent / "examples" / "scripts" / script_name
+        assert request.script == expected
+        assert request.script.is_absolute()
+        assert request.script.is_file()
+    finally:
+        runner.discard(request)
 
 
 @pytest.mark.parametrize("suffix", [".mif", ".hex"])
@@ -1360,9 +1380,9 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
     tclsh = shutil.which("tclsh")
     if tclsh is None:
         pytest.skip("tclsh unavailable")
-    teacher = tmp_path / "external teacher.tcl"
-    teacher.write_text(
-        'if {$argc != 2} {error "incorrect teacher argc"}\n'
+    script = tmp_path / "external script.tcl"
+    script.write_text(
+        'if {$argc != 2} {error "incorrect script argc"}\n'
         "set hw [lindex [get_hardware_names] 0]\n"
         "set dev [lindex [get_device_names -hardware_name $hw] 0]\n"
         'if {$hw ne "Cable A" || $dev ne "Device A"} {error "target drift"}\n'
@@ -1381,13 +1401,13 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         '  error "wrong editable instance record"\n'
         "}\n"
         'if {$instance_calls != 2} {error "instance was not re-enumerated"}\n'
-        + ('error "teacher failed"\n' if case == "script_error" else "")
-        + 'puts "TEACHER_OK [lindex $argv 0] [lindex $argv 1]"\n'
+        + ('error "script failed"\n' if case == "script_error" else "")
+        + 'puts "SCRIPT_OK [lindex $argv 0] [lindex $argv 1]"\n'
     )
     harness = tmp_path / "harness.tcl"
     harness.write_text(
         "set case [lindex $argv 0]\n"
-        "set teacher [lindex $argv 1]\n"
+        "set script [lindex $argv 1]\n"
         "set guard [lindex $argv 2]\n"
         "set hardware_calls 0\n"
         "set device_calls 0\n"
@@ -1443,11 +1463,11 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         'if {$case eq "wrong_device"} {set device 2}\n'
         'if {$case eq "wildcard"} {set instance "ram*"}\n'
         "set argc 5\n"
-        'set argv [list $teacher $instance "output with spaces.hex" $cable $device]\n'
+        'set argv [list $script $instance "output with spaces.hex" $cable $device]\n'
         "source $guard\n"
     )
     result = subprocess.run(
-        [tclsh, str(harness), case, str(teacher), str(memory._GUARD)],
+        [tclsh, str(harness), case, str(script), str(memory._GUARD)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -1455,11 +1475,11 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
     )
     if success:
         assert result.returncode == 0, result.stderr
-        assert "TEACHER_OK ram exact output with spaces.hex" in result.stdout
+        assert "SCRIPT_OK ram exact output with spaces.hex" in result.stdout
     else:
         assert result.returncode == 7
         assert "QEXIT -error" in result.stderr
-        assert "TEACHER_OK" not in result.stdout
+        assert "SCRIPT_OK" not in result.stdout
         if case.startswith("second_"):
             expected = (
                 "Unexpected memory hardware/device selection"

@@ -17,7 +17,7 @@ Confirm the following before connecting to hardware:
 - [ ] **Quartus** (or **Quartus Programmer**) installed with its JTAG server and the OS driver matching your JTAG cable.
 - [ ] **FPGA already configured** with a JTAG UART design.
 
-> **Scope boundary**: `juart-cli` does **not** bundle vendor DLLs/shared libraries, cable OS drivers, or FPGA bitstreams, and expects an already configured FPGA. External commands and Tcl scripts run with your authority and can change hardware state; they are not sandboxed.
+> **Scope boundary**: `juart-cli` bundles example Tcl scripts and FPGA design sources, but Quartus tools, vendor DLLs/shared libraries and IP implementations, and cable OS drivers must be installed separately. Python packages contain no prebuilt FPGA bitstreams. `juart` expects an already configured FPGA and does not automatically program the FPGA or write flash. External commands and Tcl scripts run with your authority and can change hardware state; they are not sandboxed.
 
 ### 1.2 Project Installation & Local Smoke Check
 
@@ -62,25 +62,41 @@ python3 -m venv .venv
 
 ### 1.3 Optional In-System Memory Setup
 
-The memory commands require Quartus **`quartus_stp`** and the external teacher-provided **`memset.tcl` / `memget.tcl`** scripts. These scripts are **not bundled** with `juart-cli`; obtain them separately. `--hdl-dir` selects their directory and defaults to `/usr/local/lib/hdl`:
+Memory commands require separately installed Quartus **`quartus_stp`** and a compatible memory-enabled FPGA design. The default **`memset.tcl` / `memget.tcl`** scripts are bundled under `src/juart/examples/scripts/` in the source tree and `juart/examples/scripts/` in installed packages. No prior course materials or separate script download is needed:
 
 ```bash
-juart --hdl-dir /usr/local/lib/hdl
+juart
 ```
 
-On native Windows, explicitly supply a **Windows-native path**, rather than relying on the Unix default:
+`--hdl-dir` is an **optional override** for reviewed custom scripts. With native Windows Python, use a **Windows-native path**:
 
 ```powershell
-juart --hdl-dir "C:\course tools\hdl"
+juart --hdl-dir "C:/my scripts"
 ```
 
-From Cygwin, launch the **native Windows Python** installation's `juart` executable (not Cygwin Python), converting the scripts directory:
+From Cygwin, launch the **native Windows Python** installation's `juart` executable (not Cygwin Python). Convert the directory only when using custom scripts:
 
 ```bash
-juart --hdl-dir "$(cygpath -w /usr/local/lib/hdl)"
+juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
 
 Memory file arguments must use paths native to the **OS running Python**, or paths relative to its current working directory. A Windows Python process cannot use `/cygdrive/...` file paths directly; convert them before entering the command. Quote filenames or paths containing spaces. `--shell` does not change these path rules.
+
+### 1.4 Copy and Build the Bundled FPGA Examples
+
+These resources belong to this source revision and newly built packages; published PyPI 0.2.0 predates bundling. From this checkout, run `uv run juart` instead of `juart` below.
+
+The wheel and sdist include the scripts and FPGA design sources. `--copy-examples DIR` copies the bundled tree to a **new directory** and exits without loading Quartus or requiring hardware; existing destinations are refused. The examples target the **DE0-CV, Cyclone V 5CEBA4F23C7**: `echo` provides JTAG UART byte echo, and `echo_memory` adds a memory instance for the existing memory commands. Other boards require matching device and pin assignments.
+
+```bash
+juart --copy-examples my-examples
+cd my-examples/fpga
+quartus_sh -t build.tcl echo
+# Alternatively, build UART echo with memory:
+quartus_sh -t build.tcl echo_memory
+```
+
+Building requires a **separate Quartus installation** with Cyclone V device support and the required vendor IP, with `quartus_sh` available on `PATH`. Copying alone needs none of these tools. Program the resulting `.sof` onto the matching board manually with Quartus Programmer before connecting; neither the copy command nor the build command automatically programs hardware or writes flash. FPGA design sources are redistributed with permission; retain the existing copyright and attribution notices. Vendor IP implementations remain under their vendor licenses, not the project's MIT license.
 
 ---
 
@@ -314,7 +330,7 @@ Write commands capture a private `.mif`/`.hex` snapshot during preflight, before
 
 Linux memory operations require kernel **5.3+** and usable `pidfd_open` / `pidfd_send_signal` calls. Capability checks reject unsupported or syscall-restricted environments before tool launch. A shared cross-process lease permits only one hardware-owning `juart` per OS account and state directory. A connected UART keeps that lease until its worker is closed and reaped; another CLI must wait for disconnection before memory access.
 
-With reviewed memory-only teacher scripts, these commands access memory in the **already loaded FPGA design** without requesting FPGA programming or flash writes. External Tcl runs with your full user authority and is **not sandboxed**: a configured script can program/flash hardware or execute other tools. The selection guard does not constrain arbitrary Tcl effects; inspect and trust the scripts before use. They require a safely identified **single cable and single device matching the current UART target**, plus a **unique exact memory instance name**. Ambiguous/multiple targets or duplicate/missing instance names are rejected; specifying `--cable` / `--device` does not make an unsafe multi-target setup acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.
+With the bundled memory-only scripts or reviewed memory-only custom scripts, these commands access memory in the **already loaded FPGA design** without requesting FPGA programming or flash writes. External Tcl runs with your full user authority and is **not sandboxed**: a configured script can program/flash hardware or execute other tools. The selection guard does not constrain arbitrary Tcl effects; inspect and trust the scripts before use. They require a safely identified **single cable and single device matching the current UART target**, plus a **unique exact memory instance name**. Ambiguous/multiple targets or duplicate/missing instance names are rejected; specifying `--cable` / `--device` does not make an unsafe multi-target setup acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.
 
 1. Complete the setup in §1.3. Identify the actual instance name (the example `RAM_A` is illustrative), prepare an existing input file, and create the destination directory. Extensions must be lowercase `.mif` or `.hex` (not `.MIF` / `.HEX`).
 2. Wait until UART transmission is idle: an active sender causes the memory command to be rejected, not queued.
