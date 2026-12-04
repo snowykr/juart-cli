@@ -9,6 +9,7 @@ _MODULES = {
     "juart._memory_child",
     "juart.backends._quartus_worker",
     "juart.backends._macos_worker",
+    "juart.backends._macos_memory",
 }
 
 

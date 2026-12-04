@@ -379,7 +379,11 @@ class HardwareLease:
     def launch_worker(
         self, env: dict, *, module: str = "juart.backends._quartus_worker"
     ) -> tuple[list[str], dict]:
-        if module not in {"juart.backends._quartus_worker", "juart.backends._macos_worker"}:
+        if module not in {
+            "juart.backends._quartus_worker",
+            "juart.backends._macos_worker",
+            "juart.backends._macos_memory",
+        }:
             raise ValueError("unsupported hardware worker module")
         lease, kwargs = self._launch(env)
         try:
@@ -415,6 +419,52 @@ class HardwareLease:
             self._lease = None
         self._process = None
         self._closed = True
+
+
+class LeasedToolOwner:
+    """macOS memory ownership: the first-party tool child holds the inherited lease.
+
+    The tool loads no vendor code and starts no children of its own, so the
+    shared hardware lease plus waiting/reaping the adopted process is complete
+    release evidence. Once spawned, the tool may have changed memory.
+    """
+
+    def __init__(self, state_path: Path | None = None):
+        self._lease = HardwareLease(state_path)
+        self._process = None
+        self._started = False
+
+    def acquire(self) -> None:
+        self._lease.acquire()
+
+    def launch(self, argv: list[str], env: dict) -> tuple[list[str], dict]:
+        module, *arguments = argv
+        if not all(isinstance(arg, str) and "\x00" not in arg for arg in arguments):
+            raise ValueError("memory argv must contain non-NUL strings")
+        helper, kwargs = self._lease.launch_worker(env, module=module)
+        return [*helper, *arguments], kwargs
+
+    def spawned(self, process=None) -> None:
+        self._lease.spawned(process)
+        if process is not None:
+            self._process = process
+            self._started = True
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    def terminate(self) -> None:
+        if self._process is not None and self._process.returncode is None:
+            try:
+                self._process.kill()
+            except ProcessLookupError:
+                pass
+
+    def finish(self) -> None:
+        """Only after the adopted child (or failed spawn) has been waited/reaped."""
+        self._lease.close()
+        self._process = None
 
 
 class MemoryOwner:

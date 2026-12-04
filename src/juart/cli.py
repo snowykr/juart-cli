@@ -25,7 +25,8 @@ def parser() -> argparse.ArgumentParser:
         prog="juart",
         description="JTAG UART terminal: :direct, :buffer, :help, :disconnect, :quit",
         epilog=(
-            "macOS uses Homebrew libftdi/libusb; Windows and Linux use Quartus. "
+            "macOS uses Homebrew libftdi/libusb (memory scripts run natively); "
+            "Windows and Linux use Quartus. "
             "Install the matching cable OS driver separately. "
             "Buffer Enter submits only edited bytes (empty is a no-op); direct Enter sends CR. Use :hex 0d for an explicit CR. Direct Ctrl+D sends 0x04."
         ),
@@ -48,7 +49,7 @@ def parser() -> argparse.ArgumentParser:
         "--hdl-dir",
         help=(
             "directory containing memset.tcl/memget.tcl (default: bundled example scripts; "
-            "use a native Windows path on Windows)"
+            "use a native Windows path on Windows; macOS runs them in embedded Tcl)"
         ),
     )
     result.add_argument("--shell", help="shell executable for :! (cmd, PowerShell, or POSIX shell)")
@@ -88,8 +89,8 @@ async def run(args: argparse.Namespace) -> int:
             print(f"{driver}\t{label}\t{status['detail']}")
         return 0
     driver = resolve_driver(args.driver)
-    if driver == "macos" and (args.quartus_root is not None or args.hdl_dir is not None):
-        raise ValueError("--quartus-root and --hdl-dir are unsupported with the macos driver.")
+    if driver == "macos" and args.quartus_root is not None:
+        raise ValueError("--quartus-root is unsupported with the macos driver.")
     if args.list_cables:
         try:
             cables = (
@@ -114,7 +115,7 @@ async def run(args: argparse.Namespace) -> int:
         return 2
 
     from juart.logging import JsonLogger
-    from juart.memory import QuartusMemory
+    from juart.memory import MacOSMemory, QuartusMemory
     from juart.session import Session
     from juart.terminal import run_terminal
 
@@ -134,7 +135,11 @@ async def run(args: argparse.Namespace) -> int:
         transport,
         Target(args.cable, args.device, args.instance),
         logger=JsonLogger(on_error=log_error),
-        memory=QuartusMemory(args.quartus_root, args.hdl_dir),
+        memory=(
+            MacOSMemory(args.hdl_dir)
+            if driver == "macos"
+            else QuartusMemory(args.quartus_root, args.hdl_dir)
+        ),
         concurrent_io=driver == "macos",
     )
     return await run_terminal(session, shell=args.shell)

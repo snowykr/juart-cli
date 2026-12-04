@@ -1,0 +1,210 @@
+"""MacOSMemory lifecycle: preflight, real isolated tool child, lease release."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from juart import _memory_owner as ownership
+from juart import memory
+from juart.backends.base import Target, TransportError
+
+darwin = pytest.mark.skipif(sys.platform != "darwin", reason="native Darwin leased tool child")
+CABLE = "usbblaster:6001:1:3:-"
+
+
+@pytest.fixture
+def state(monkeypatch, tmp_path):
+    directory = tmp_path / "state"
+    monkeypatch.setattr(ownership, "state_directory", lambda: directory)
+    return directory
+
+
+@pytest.fixture
+def scripts(tmp_path):
+    directory = tmp_path / "custom scripts"
+    directory.mkdir()
+    for name in ("memset.tcl", "memget.tcl"):
+        (directory / name).write_text("# replaced by the test guard\n")
+    return directory
+
+
+def test_command_runs_the_guard_and_script_through_the_leased_module(scripts, monkeypatch):
+    monkeypatch.setattr(memory.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(memory, "_embedded_tcl_available", lambda: True)
+    runner = memory.MacOSMemory(str(scripts), timeout=12.5)
+    request = runner.prepare("memget", "DMEM", str(scripts / "dump.mif"))
+    try:
+        output = Path("/private/out.mif")
+        argv, env = runner._command(request, output, Target(CABLE, 1, None))
+        assert argv == [
+            "juart.backends._macos_memory",
+            "12.5",
+            str(memory._GUARD),
+            str(scripts.resolve() / "memget.tcl"),
+            "DMEM",
+            str(output),
+            CABLE,
+            "1",
+        ]
+        assert env["JUART_RUN_HARDWARE"] == "0"
+        assert request.installation is None
+    finally:
+        runner.discard(request)
+
+
+def test_missing_embedded_tcl_rejects_during_preflight(scripts, monkeypatch, tmp_path):
+    monkeypatch.setattr(memory.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(memory, "_embedded_tcl_available", lambda: False)
+    source = tmp_path / "input.mif"
+    source.write_text("WIDTH=8;")
+    runner = memory.MacOSMemory(str(scripts))
+    with pytest.raises(TransportError, match="tkinter"):
+        runner.prepare("memeset", "DMEM", str(source))
+    assert runner._prepared is None and runner._snapshot is None and not runner.busy
+
+
+def test_native_runner_requires_macos(scripts, monkeypatch):
+    monkeypatch.setattr(memory.platform, "system", lambda: "Linux")
+    with pytest.raises(TransportError, match="requires macOS"):
+        memory.MacOSMemory(str(scripts)).prepare("memget", "DMEM", str(scripts / "x.mif"))
+
+
+class GuardedRunner(memory.MacOSMemory):
+    """Real bootstrap, lease and embedded Tcl; the guard is a hardware-free script."""
+
+    def __init__(self, hdl_dir, guard, **kwargs):
+        super().__init__(hdl_dir, **kwargs)
+        self.guard = guard
+
+    def _command(self, request, filename, target):
+        argv, env = super()._command(request, filename, target)
+        argv[2] = str(self.guard)
+        return argv, env
+
+
+def guard(tmp_path, body):
+    path = tmp_path / "guard.tcl"
+    path.write_text("lassign $argv script instance filename cable device\n" + body)
+    return path
+
+
+def lease_is_free(state):
+    lease = ownership.HardwareLease(state / "memory.json")
+    lease.acquire()
+    lease.close()
+    return True
+
+
+@darwin
+async def test_real_tool_publishes_memget_output_and_streams_text(state, scripts, tmp_path):
+    body = (
+        'puts "tool says $instance"\nset f [open $filename w]\nputs -nonewline $f DATA\nclose $f\n'
+    )
+    runner = GuardedRunner(str(scripts), guard(tmp_path, body))
+    destination = tmp_path / "dump.mif"
+    request = runner.prepare("memget", "DMEM", str(destination))
+    notices = []
+    await runner.run(request, Target(CABLE, 1, None), notices.append)
+    assert destination.read_bytes() == b"DATA"
+    assert "tool says DMEM" in "".join(notices)
+    assert not runner.busy and runner.started
+    assert lease_is_free(state)
+
+
+@darwin
+async def test_real_tool_exit_status_is_a_memory_failure(state, scripts, tmp_path):
+    runner = GuardedRunner(str(scripts), guard(tmp_path, 'puts stderr "refused"\nexit 3\n'))
+    request = runner.prepare("memget", "DMEM", str(tmp_path / "dump.mif"))
+    notices = []
+    with pytest.raises(TransportError, match=r"exit 3"):
+        await runner.run(request, Target(CABLE, 1, None), notices.append)
+    assert "refused" in "".join(notices)
+    assert not (tmp_path / "dump.mif").exists()
+    assert not runner.busy
+    assert lease_is_free(state)
+
+
+@darwin
+async def test_real_tool_timeout_kills_reaps_and_releases_the_lease(state, scripts, tmp_path):
+    runner = GuardedRunner(str(scripts), guard(tmp_path, "after 60000\n"), timeout=1.0)
+    request = runner.prepare("memget", "DMEM", str(tmp_path / "dump.mif"))
+    started = time.monotonic()
+    with pytest.raises(TransportError) as error:
+        await runner.run(request, Target(CABLE, 1, None), lambda text: None)
+    assert error.value.code == "timeout"
+    assert str(error.value) == "Memory tool operation timed out."
+    assert time.monotonic() - started < 10
+    assert not runner.busy
+    assert lease_is_free(state)
+
+
+@darwin
+async def test_real_tool_cancellation_reaps_before_returning(state, scripts, tmp_path):
+    runner = GuardedRunner(str(scripts), guard(tmp_path, "puts ready\nflush stdout\nafter 60000\n"))
+    request = runner.prepare("memget", "DMEM", str(tmp_path / "dump.mif"))
+    ready = asyncio.Event()
+    task = asyncio.create_task(
+        runner.run(request, Target(CABLE, 1, None), lambda text: ready.set())
+    )
+    await asyncio.wait_for(ready.wait(), 20)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not runner.busy
+    assert lease_is_free(state)
+
+
+@darwin
+async def test_held_lease_blocks_the_tool_before_spawn(state, scripts, tmp_path):
+    holder = ownership.HardwareLease(state / "memory.json")
+    holder.acquire()
+    try:
+        runner = GuardedRunner(str(scripts), guard(tmp_path, "puts never\n"))
+        request = runner.prepare("memget", "DMEM", str(tmp_path / "dump.mif"))
+        with pytest.raises(TransportError, match="in use"):
+            await runner.run(request, Target(CABLE, 1, None), lambda text: None)
+        assert not runner.started
+    finally:
+        holder.close()
+
+
+@darwin
+def test_tool_exits_when_its_owner_closes_stdin(tmp_path):
+    script = guard(tmp_path, "after 60000\n")
+    lease = os.open(os.devnull, os.O_RDONLY)
+    try:
+        bootstrap = Path(memory.__file__).with_name("_bootstrap.py")
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                str(bootstrap),
+                "juart.backends._macos_memory",
+                str(lease),
+                "--",
+                "30",
+                str(script),
+                str(script),
+                "DMEM",
+                str(tmp_path / "x.mif"),
+                CABLE,
+                "1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(lease,),
+        )
+        time.sleep(1.0)
+        process.stdin.close()
+        assert process.wait(timeout=10) == 125
+    finally:
+        os.close(lease)

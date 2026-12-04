@@ -169,8 +169,7 @@ def test_driver_routing_is_platform_explicit(system, expected):
         cli.resolve_driver(incompatible, system)
 
 
-@pytest.mark.parametrize("argument", ["--quartus-root", "--hdl-dir"])
-async def test_macos_rejects_vendor_arguments_before_discovery(monkeypatch, argument):
+async def test_macos_rejects_quartus_root_before_discovery(monkeypatch):
     from juart.backends import macos
 
     monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
@@ -180,7 +179,30 @@ async def test_macos_rejects_vendor_arguments_before_discovery(monkeypatch, argu
 
     monkeypatch.setattr(macos, "list_cables", forbidden)
     with pytest.raises(ValueError, match="unsupported"):
-        await run(parser().parse_args(["--list-cables", argument, "not used"]))
+        await run(parser().parse_args(["--list-cables", "--quartus-root", "not used"]))
+
+
+@pytest.mark.parametrize("arguments", [[], ["--hdl-dir", "custom scripts"]])
+async def test_macos_session_uses_native_memory_with_script_directory(monkeypatch, arguments):
+    from juart import memory, terminal
+    from juart.backends import macos
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(macos, "MacOSTransport", lambda: object())
+    observed = []
+
+    async def capture_session(session, *, shell):
+        observed.append(session.memory)
+        return 0
+
+    monkeypatch.setattr(terminal, "run_terminal", capture_session)
+    assert await run(parser().parse_args(arguments)) == 0
+    (runner,) = observed
+    assert isinstance(runner, memory.MacOSMemory)
+    expected = Path("custom scripts") if arguments else memory.QuartusMemory().hdl_dir
+    assert Path(runner.hdl_dir) == Path(expected)
 
 
 async def test_macos_discovery_and_connect_share_routing(monkeypatch, capsys):

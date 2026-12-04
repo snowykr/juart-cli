@@ -310,6 +310,32 @@ async def test_receive_discards_data_after_generation_changes(concurrent):
         await session.shutdown()
 
 
+@pytest.mark.parametrize("command", ["memeset ram missing.hex", "mget ram output.hex"])
+async def test_native_macos_memory_preflight_failure_keeps_uart(monkeypatch, command):
+    monkeypatch.setattr(memory_module.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(memory_module, "_embedded_tcl_available", lambda: False)
+    transport = MemoryTransport()
+    runner = memory_module.MacOSMemory()
+    session = Session(transport, memory=runner, concurrent_io=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("failed macOS memory preflight touched files or ownership")
+
+    monkeypatch.setattr(memory_module, "reconcile", forbidden)
+    monkeypatch.setattr(runner, "_snapshot_input", forbidden)
+    try:
+        await session.connect()
+        generation = session._generation
+        assert not (await session.execute(command)).ok
+        assert "tkinter" in session.last_error
+        assert session.state == "CONNECTED" and session._generation == generation
+        assert transport.close_calls == 0 and transport.events == ["uart.connect"]
+        assert not runner.busy and runner._prepared is None
+    finally:
+        monkeypatch.undo()
+        await session.shutdown()
+
+
 @pytest.mark.parametrize(
     "command",
     [

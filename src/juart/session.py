@@ -392,7 +392,7 @@ class Session:
                 if self.state != "DISCONNECTED" or self._owns_transport:
                     return self._error("Memory command not started: UART release is unconfirmed.")
                 self._memory_needs_close = True
-                self._notice(f"Memory {operation}: running Quartus memory tool.")
+                self._notice(f"Memory {operation}: running memory tool.")
                 await self.memory.run(request, target, self._notice)
             except asyncio.CancelledError:
                 command_error = "Memory command cancelled; no UART bytes were replayed."
