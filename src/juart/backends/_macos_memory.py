@@ -14,7 +14,7 @@ written to standard output; the exit status reports success.
 from __future__ import annotations
 
 import os
-import signal
+import re
 import sys
 import threading
 import time
@@ -26,6 +26,7 @@ from juart import _memfile
 from . import _macos_ismce as ismce
 
 _FILE_LIMIT = 64 * 1024 * 1024
+_HEX_DIGITS = re.compile(r"[0-9A-Fa-f]+")
 # Quartus 25.1 device names for qualified parts; other parts use a generic label.
 _DEVICE_NAMES = {0x02B050DD: "5CE(BA4|FA4)"}
 _COMMANDS = (
@@ -180,6 +181,10 @@ class Native:
             transport.close()
 
     def _chain_for(self, hardware: str):
+        transport = self._transport
+        if transport is not None and getattr(transport, "_opened", True) is False:
+            # A failed transfer closes the cable; the next command reconnects.
+            self.close()
         if self._hardware != hardware:
             if hardware not in self._enumerate(self._command_deadline()):
                 raise ToolError("The specified hardware is not found.")
@@ -231,6 +236,8 @@ class Native:
     def _write_words(self, parsed, start: int, words: list[int]) -> int:
         access, instance = self._instance(parsed["instance_index"])
         deadline = self._command_deadline(parsed.get("timeout"))
+        # Refusals before any data scan are plain errors, not partial writes.
+        access.check_write(instance, start, words)
         written = 0
 
         def progress(count: int) -> None:
@@ -338,7 +345,7 @@ class Native:
         )
         try:
             if parsed.get("content_in_hex"):
-                if len(content) != (bits + 3) // 4:
+                if len(content) != (bits + 3) // 4 or not _HEX_DIGITS.fullmatch(content):
                     raise mismatch
                 value = int(content, 16)
             else:
@@ -409,8 +416,15 @@ class Native:
 class Tool:
     """Evaluate the guard and memory script with native commands installed."""
 
-    def __init__(self, native: Native, tcl_factory: Callable[[], object] | None = None):
+    def __init__(
+        self,
+        native: Native,
+        tcl_factory: Callable[[], object] | None = None,
+        *,
+        hard_exit: bool = False,
+    ):
         self.native = native
+        self.hard_exit = hard_exit
         self.exit_status: int | None = None
         if tcl_factory is None:
             import tkinter
@@ -432,12 +446,16 @@ class Tool:
             return ("error", f"ERROR: {exc}")
         except TimeoutError as exc:
             return ("error", f"ERROR: {exc or 'Memory operation timed out.'}")
+        except ismce.MemoryNodeError as exc:
+            return ("error", f"ERROR: {exc}")
         except ismce.ProtocolError as exc:
             return ("error", f"ERROR: JTAG communication error is detected: {exc}")
         except _memfile.MemoryFileError as exc:
             return ("error", f"ERROR: {exc}")
         except OSError as exc:
             return ("error", f"ERROR: JTAG communication error is detected: {exc}")
+        except Exception as exc:  # never surface an empty Tcl error
+            return ("error", f"ERROR: {type(exc).__name__}: {exc}")
 
     def _exit(self, status: str = "0"):
         # Tcl's exit never returns: the first call decides the status, and later
@@ -447,6 +465,14 @@ class Tool:
                 self.exit_status = int(status)
             except ValueError:
                 self.exit_status = 1
+            if self.hard_exit:
+                # Like tclsh/quartus_stp: exit ends the process even inside catch.
+                try:
+                    self.tcl.eval("flush stdout; flush stderr")
+                finally:
+                    self.native.close()
+                    sys.stdout.flush()
+                    os._exit(self.exit_status)
             self.tcl.eval("proc ::puts {args} {}")
         raise _Exit(self.exit_status)
 
@@ -494,18 +520,20 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         print("Invalid memory tool timeout.")
         return 2
-    # Hard stop slightly after the parent's own timeout, even inside native calls.
-    signal.signal(signal.SIGALRM, lambda *_: os._exit(124))
-    signal.setitimer(signal.ITIMER_REAL, timeout + 2.0)
+    # Hard stop slightly after the parent's own timeout. A thread, not a signal
+    # handler, so it also fires while the main thread is inside Tcl or a ctypes call.
+    watchdog = threading.Timer(timeout + 2.0, os._exit, (124,))
+    watchdog.daemon = True
+    watchdog.start()
     threading.Thread(target=_watch_parent, daemon=True).start()
     native = Native(time.monotonic() + timeout)
     try:
         try:
-            tool = Tool(native)
-        except ImportError:
+            tool = Tool(native, hard_exit=True)
+        except Exception as exc:  # ImportError, or TclError when Tcl cannot initialize
             print(
-                "juart memory tool: this Python has no Tcl (tkinter); install juart with "
-                "uv tool install or use a Python build that includes tkinter."
+                "juart memory tool: this Python has no usable Tcl (tkinter); run juart with a "
+                f"Python that includes tkinter, such as a uv-managed Python ({exc})"
             )
             return 3
         status = tool.run(args[1], args[2:])

@@ -662,6 +662,7 @@ def test_mif_bom_is_ignored() -> None:
         (mif("[6..8] : 1;"), "line 6: address 8 exceeds"),
         (mif("[5..3] : 1;"), "line 6: .*reversed"),
         (mif("6 : 1 2 3;"), "run past the memory depth"),
+        (mif("[0..1] : 1 2 3;"), "3 values for an address range of 2 words"),
         (mif("0 : 100000000;"), "line 6: value 100000000 does not fit in 32 bits"),
         (mif("0 : 0x1;"), "not a valid HEX"),
         (mif("0 : 1_0;"), "not a valid HEX"),

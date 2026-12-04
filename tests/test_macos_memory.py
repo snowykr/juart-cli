@@ -208,3 +208,45 @@ def test_tool_exits_when_its_owner_closes_stdin(tmp_path):
         assert process.wait(timeout=10) == 125
     finally:
         os.close(lease)
+
+
+@darwin
+async def test_real_tool_exit_inside_catch_ends_the_process(state, scripts, tmp_path):
+    marker = tmp_path / "marker"
+    body = f"catch {{exit 5}}\nclose [open {{{marker}}} w]\nexit 9\n"
+    runner = GuardedRunner(str(scripts), guard(tmp_path, body))
+    request = runner.prepare("memget", "DMEM", str(tmp_path / "dump.mif"))
+    with pytest.raises(TransportError, match=r"exit 5"):
+        await runner.run(request, Target(CABLE, 1, None), lambda text: None)
+    assert not marker.exists()
+    assert lease_is_free(state)
+
+
+def _child(tmp_path, timeout, body):
+    script = guard(tmp_path, body)
+    lease = os.open(os.devnull, os.O_RDONLY)
+    bootstrap = Path(memory.__file__).with_name("_bootstrap.py")
+    command = [sys.executable, "-I", "-S", str(bootstrap), "juart.backends._macos_memory"]
+    command += [str(lease), "--", timeout, str(script), str(script), "DMEM"]
+    command += [str(tmp_path / "x.mif"), CABLE, "1"]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        pass_fds=(lease,),
+    )
+    return process, lease
+
+
+@darwin
+def test_tool_watchdog_stops_a_busy_tcl_loop(tmp_path):
+    process, lease = _child(tmp_path, "1", "while 1 {}\n")
+    try:
+        started = time.monotonic()
+        assert process.wait(timeout=15) == 124
+        assert time.monotonic() - started < 10
+    finally:
+        process.kill()
+        process.stdin.close()
+        os.close(lease)

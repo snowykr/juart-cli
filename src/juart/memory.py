@@ -566,7 +566,7 @@ def _embedded_tcl_available() -> bool:
     if _TCL_PROBE is None:
         try:
             result = subprocess.run(
-                [sys.executable, "-I", "-S", "-c", "import _tkinter"],
+                [sys.executable, "-I", "-S", "-c", "import tkinter; tkinter.Tcl()"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

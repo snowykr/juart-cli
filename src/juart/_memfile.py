@@ -323,6 +323,11 @@ class _MifParser:
             count = last - first + 1
             if len(values) == 1:
                 memory.store(first, values[0], count, where)
+            elif len(values) > count:
+                # Not observed in Quartus; refuse rather than guess which values apply.
+                raise MemoryFileError(
+                    f"{where}: {len(values)} values for an address range of {count} words"
+                )
             else:
                 # Quartus repeats a value list cyclically over the range.
                 repeats = -(-count // len(values))

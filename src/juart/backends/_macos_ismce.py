@@ -231,6 +231,14 @@ class MemoryNodeAccess:
             address += batch
         return words
 
+    def check_write(self, instance: MemoryInstance, start: int, words: Sequence[int]) -> None:
+        """Raise MemoryNodeError if ``write`` would refuse these words; issues no scans."""
+        self._supported(instance, write=True)
+        self._range(instance, start, len(words))
+        for value in words:
+            if type(value) is not int or not 0 <= value < 1 << instance.width:
+                raise MemoryNodeError(f"Memory word does not fit {instance.width} bits")
+
     def write(
         self,
         instance: MemoryInstance,
@@ -245,13 +253,9 @@ class MemoryNodeAccess:
         A failure can leave the memory partially modified; callers report the
         returned count and never replay automatically.
         """
-        self._supported(instance, write=True)
+        self.check_write(instance, start, words)
         count = len(words)
-        self._range(instance, start, count)
         width = instance.width
-        for value in words:
-            if type(value) is not int or not 0 <= value < 1 << width:
-                raise MemoryNodeError(f"Memory word does not fit {width} bits")
         written = 0
         self._load_address(instance, start)
         self._select(instance.node, _WRITE)

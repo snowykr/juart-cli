@@ -259,7 +259,8 @@ def test_failed_write_reports_partial_progress(tmp_path, capfd):
     dmem.dr = failing
     assert Hardware(dmem).run(SCRIPTS / "memset.tcl", "DMEM", str(source), CABLE, "1") == 3
     err = capfd.readouterr().err
-    assert "stopped after" in err and "partially modified" in err
+    # Counts cover completed cable writes only, so they never overstate progress.
+    assert "Memory write stopped after 0 of 256 words" in err and "partially modified" in err
     assert dmem.words[:5] == [0, 1, 2, 3, 4] and dmem.words[5:] == [0] * 251
 
 
@@ -335,3 +336,63 @@ def test_other_hardware_cannot_replace_the_chain_during_an_edit(tmp_path):
         native.close()
     assert status == 0
     assert hardware.connects == [CABLE]
+
+
+def _edit(body):
+    return (
+        "begin_memory_edit -hardware_name $cable -device_name $device\n"
+        + body
+        + "end_memory_edit\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        (
+            "write_content_to_memory -instance_index 0 -start_address 0 -word_count 2 "
+            "-content 0x1F -content_in_hex",
+            "does not match the number of bits",
+        ),
+        (
+            "write_content_to_memory -instance_index 0 -start_address 15 -word_count 2 "
+            "-content 0000 -content_in_hex",
+            "exceed the memory size",
+        ),
+        ("read_content_from_memory -instance_index 0 -start_address 0 -word_count 0", ""),
+        (
+            "read_content_from_memory -instance_index 0 -start_address 0 -word_count 1 "
+            "-timeout " + "9" * 400,
+            "",
+        ),
+    ],
+)
+def test_refusals_are_specific_nonempty_errors_without_data_scans(
+    tmp_path, capfd, command, message
+):
+    node = SimMemory("AB", 8, 16, words=list(range(16)))
+    body = _edit(f'if {{[catch {{{command}}} m]}} {{ puts "ERR<$m>" }}\n')
+    assert Hardware(node).run(custom(tmp_path, body), "AB", "x.mif", CABLE, "1") == 0
+    line = [item for item in capfd.readouterr().out.splitlines() if item.startswith("ERR<")][0]
+    assert line != "ERR<>" and message in line
+    assert "partially modified" not in line and "JTAG communication" not in line
+    assert not [scan for scan in node.scans if scan[0] in (2, 4)]
+    assert node.words == list(range(16))
+
+
+def test_closed_cable_reconnects_on_the_next_command():
+    class Closed:
+        _opened = False
+
+        def close(self):
+            pass
+
+    hardware = Hardware(SimMemory("AB", 8, 16))
+    native = hardware.native()
+    try:
+        native.get_device_names("-hardware_name", CABLE)
+        native._transport = Closed()  # as UsbBlaster after a failed transfer
+        native.get_device_names("-hardware_name", CABLE)
+        assert hardware.connects == [CABLE, CABLE]
+    finally:
+        native.close()
