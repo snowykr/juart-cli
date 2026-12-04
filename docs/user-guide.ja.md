@@ -12,12 +12,13 @@
 
 実機接続前に以下を確認してください。
 
-- [ ] **Python 3.12 以上（64-bit）** が導入されており、使用する Quartus ネイティブライブラリのアーキテクチャ（Windows x64 または Linux x64）と一致している。
+- [ ] **Python 3.12 以上（64-bit）** が導入され、ネイティブライブラリのアーキテクチャと一致している（Quartus: Windows x64 / Linux x64、macOS: arm64 / x86_64 Homebrew）。
 - [ ] **[`uv`](https://docs.astral.sh/uv/)**（推奨）または標準の **`pip` + `venv`** が `PATH` 上で利用できる。
-- [ ] **Quartus**（または **Quartus Programmer**）、JTAG サーバー、およびケーブルに対応する OS ドライバがインストール済みである。
+- [ ] **Windows/Linux**: **Quartus**（または **Quartus Programmer**）、JTAG サーバー、およびケーブルに対応する OS ドライバがインストール済みである。
+- [ ] **macOS**: Python と同じアーキテクチャの Homebrew で `brew install libftdi libusb` を実行済みである。直接 USB にアクセスする権限があり、他の OS ドライバ・ツールがケーブルを占有していない（UART 接続に Quartus・JTAG サーバーは不要）。
 - [ ] **FPGA に JTAG UART デザインがすでに書き込まれている**。
 
-> **配布範囲の境界**: `juart-cli` はサンプル Tcl スクリプトと FPGA デザインソースを同梱しますが、Quartus ツール、ベンダーの DLL/共有ライブラリと IP 実装、ケーブル OS ドライバは別途インストールが必要です。Python パッケージにはビルド済み FPGA ビットストリームは含まれません。`juart` は設定済みの FPGA を使用し、FPGA のプログラミングやフラッシュ書き込みを自動実行しません。外部コマンド・Tcl スクリプトはユーザー権限でハードウェア状態を変更でき、サンドボックス化されていません。
+> **配布範囲の境界**: `juart-cli` はサンプル Tcl スクリプトと FPGA デザインソースを同梱しますが、Quartus ツール、ベンダーの DLL/共有ライブラリと IP 実装、ケーブル OS ドライバは別途インストールが必要です。macOS の Homebrew ライブラリも別途導入が必要です。wheel/sdist には自前の Python モジュールを含みますが、ネイティブ dylib やビルド済み FPGA ビットストリームは同梱しません。元エンジンの Python フォークパッケージや別の Python バインディングには依存せず、子ワーカー内でのみ標準の `ctypes` を使ってロードします。macOS 統合の記述は現在のソースと新しくビルドしたパッケージが対象で、今回の変更で新しいリリースは公開しません。`juart` は設定済みの FPGA を使用し、FPGA のプログラミングやフラッシュ書き込みを自動実行しません。外部コマンド・Tcl スクリプトはユーザー権限でハードウェア状態を変更でき、サンドボックス化されていません。
 
 ### 1.2 インストールとローカル疎通確認
 
@@ -48,7 +49,7 @@ python -m venv .venv
 ```
 
 ```bash
-# Bash (Linux)
+# Bash (Linux / macOS)
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 .venv/bin/juart --help
@@ -61,6 +62,8 @@ python3 -m venv .venv
 > **コマンド呼び出しの読み替え**: `juart` コマンドと `python -m juart` は同一のエントリポイントです。以降のセクションでは `uv run juart ...` で表記していますが、`pip` で構築した場合は `.venv` を有効化（PowerShell: `.venv\Scripts\Activate.ps1` / Linux: `source .venv/bin/activate`）して `juart ...` や `python -m juart ...` を直接実行するか、`.venv\Scripts\juart.exe` / `.venv/bin/juart` を指定してください。
 
 ### 1.3 任意: インシステムメモリの環境設定
+
+この節と SOP 4 は Windows/Linux の `quartus` 専用です。macOS は `:memeset` / `:memget` と別名 `:mset` / `:mget` を、UART 切断・ファイル作成・ロック状態変更の前に拒否します。既存の UART 接続と未送信バッファは維持します。明示的な `--hdl-dir` / `--quartus-root` もハードウェアアクセス前に拒否し、環境の `QUARTUS_ROOTDIR` は無視します。
 
 メモリコマンドには、別途インストールした Quartus の **`quartus_stp`** と、互換性のあるメモリ対応 FPGA デザインが必要です。デフォルトの **`memset.tcl` / `memget.tcl`** はソースツリーの `src/juart/examples/scripts/`、インストール済みパッケージの `juart/examples/scripts/` に同梱されています。過去の講義資料や別途のスクリプト入手は不要です。
 
@@ -102,9 +105,9 @@ quartus_sh -t build.tcl echo_memory
 
 ## 2. ターゲット検出と接続手順
 
-### 2.1 ベンダーファイル確認とケーブル列挙
+### 2.1 ドライバファイル確認とケーブル列挙
 
-以下のパス例は実際の Quartus インストール先に合わせて読み替えてください。
+デフォルトの `--driver auto` は Darwin では自前の `macos` ドライバ、対応する Windows/Linux では `quartus` を選びます。明示したドライバがプラットフォームと互換でなければエラーになり、代替ドライバへは切り替えません。列挙と接続は同じ選択規則を使います。以下の Windows/Linux のパス例は実際の Quartus インストール先に合わせて読み替えてください。
 
 ```powershell
 # PowerShell (Windows)
@@ -120,25 +123,49 @@ uv run juart --list-drivers
 uv run juart --list-cables
 ```
 
+```bash
+# macOS — Python とアーキテクチャが一致する Homebrew を使用
+brew install libftdi libusb
+uv run juart --list-drivers
+uv run juart --list-cables
+```
+
+macOS は以下の絶対パスのライブラリを使用します。一般の `PATH` / `DYLD` 検索やカレントディレクトリのライブラリで代用しません。
+
+| Python アーキテクチャ | libftdi1 | libusb |
+| --- | --- | --- |
+| arm64 | `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` | `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` |
+| x86_64 | `/usr/local/opt/libftdi/lib/libftdi1.dylib` | `/usr/local/opt/libusb/lib/libusb-1.0.dylib` |
+
 正常時の確認ポイント:
-1. `--list-drivers` が `quartus	available	...` を出力すること（UI プロセスへネイティブライブラリをロードせず、`bin64` / `linux64` の必須ファイルのみ検査します）。
-2. `--list-cables` が検出されたローカル JTAG ケーブルの正確な識別子を 1 行ずつ出力すること。
+1. `--list-drivers` は `quartus` と `macos` の 2 行を既存のタブ区切りフィールド（ドライバ、利用可否、詳細）で表示します。現在のプラットフォームと必須ファイルのメタデータのみを検査し、ライブラリのロードや USB スキャンは行いません。`auto` は選択規則であり独立した行ではありません。`available` はファイル上の準備状況で、実際のロード・権限・接続の成功を保証しません。macOS の子ワーカーがファイルを再確認してロードし、アーキテクチャと依存ライブラリは OS ローダーが最終検査します。
+2. `--list-cables` は共通ロックを取得した隔離ワーカーでハードウェアを検出し、正確な識別子を 1 行ずつ表示します（Windows/Linux は Quartus、macOS は直接 USB）。`--help`、`--version`、`--copy-examples` はネイティブ依存関係なしで実行できます。
 
 ### 2.2 起動とターゲット指定
 
 - **ケーブル・デバイス・UART インスタンスが一意な場合**:
   ```powershell
-  uv run juart --quartus-root $env:QUARTUS_ROOTDIR
+  uv run juart
   ```
-- **明示指定が必要な場合**（複数ケーブル/デバイス/インスタンスがある、またはノード検出が不完全な場合）:
+- **Windows/Linux の明示指定**（対応する対象から一つを選ぶ場合）:
   ```bash
   uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
   ```
   - `--cable`: `--list-cables` に表示された正確な文字列。
-  - `--device`: JTAG チェーン上の 1 始まりのデバイス番号（先頭は `1`）。
-  - `--instance`: ベンダー検出による JTAG UART インスタンス番号（`0`〜`255`）。
+  - `--device`: JTAG チェーン上の 1 始まりのデバイス番号。
+  - `--instance`: 検出で報告された JTAG UART ランタイム ID（`0`〜`255`）。
 
-検出が曖昧または不完全な場合は、同じ Quartus インストール内の `jtagconfig` でチェーンを直接確認します。
+macOS の正確なケーブル形式は `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` です。PID は 4 桁の 16 進数、bus/address は 10 進数、serial は UTF-8 バイトの 16 進数（なければ `-`）です。独自に書式を補正せず、現在の `--list-cables` の値をそのまま指定してください。抜き差しで bus/address は変わることがあります。古い識別子は失敗し、順序や serial を頼りに他のデバイスへ自動接続しません。serial がない場合や重複する場合も bus/address の異なるケーブルは区別し、識別タプル全体が重複する場合は拒否します。
+
+macOS の `--device` は正の番号で、TDO に最も近いデバイスが `1` です。`--instance` は実際のランタイム ID `0`〜`255` で、`0` や非連続の値を含みます。HDL で要求した ID・ハブアドレス・一覧の添字ではありません。次のケーブル例は必ず現在の列挙結果に置き換えてください。
+
+```bash
+uv run juart --driver macos --cable 'usbblaster:6001:1:2:-' --device 1 --instance 0
+```
+
+macOS で指定を省略した場合、一致する対応対象が一意なときだけ選択します。明示指定でも実際の検出による検証を省略しません。不完全なスキャン、曖昧な対象、入れ子の階層、重複ランタイム ID は拒否し、明示指定で回避できません。実機確認範囲は DE0-CV（5CEBA4F23C7）・USB-Blaster I（serial `91d28408`）・macOS arm64 の構成です（§7.4）。任意のハードウェア・トポロジーへの対応を意味しません。
+
+Windows/Linux で検出が曖昧または不完全な場合は、同じ Quartus インストール内の `jtagconfig` でチェーンを直接確認します。
 
 ```bash
 jtagconfig --debug
@@ -147,8 +174,10 @@ jtagconfig --debug
 ### 2.3 起動時の挙動とワーカー分離
 
 - **未接続状態での起動**: 対象デバイスが見つからない場合でも、CLI は `DISCONNECTED` 状態で開いたままになり、コマンド操作・ログ設定・`:!` 実行や後からの `:c`（`:connect`）が行えます。
-- **サブプロセス分離**: ベンダー呼び出し（`jtag_client` / `jtag_atlantic`）はすべて専用子プロセス（`_quartus_worker`）内で実行され、操作タイムアウト（デフォルト 3 秒）で上限管理されます。
-- **タイムアウト時の安全性**: 読み書きがタイムアウトするとワーカープロセスを強制終了・回収して OS リソースを解放し、配送不確定を報告します。ベンダーライブラリが受理したバイト数は `flush()` 実行**前**に親プロセスへ通知されるため、flush が詰まっても既知の受理バイト数は失われません。
+- **Quartus の分離**: Windows/Linux のベンダー呼び出し（`jtag_client` / `jtag_atlantic`）はすべて専用子プロセス（`_quartus_worker`）で実行し、操作タイムアウト（デフォルト 3 秒）を適用します。受理バイト数を `flush()` 実行**前**に親へ通知するため、flush が詰まっても確認済みの受理証拠を保ちます。
+- **macOS の分離**: 自前の専用子ワーカーでのみ `ctypes` により `libftdi1` と `libusb` をロード・保持し、ネイティブ呼び出し・USB 交換・操作に有限の期限を設けます。RX/TX を独立に処理し、キュー投入バイト数ではなくハードウェアで確認できた受理済み接頭部だけを報告します。
+- **障害と再送**: タイムアウトやワーカー障害では、確認済み受理バイト数と配送不確定を報告し、終了・回収を進めます。部分受理や不確定な残りを再接続後に自動再送しません。ワーカー再起動は FPGA FIFO のリセットではないため、デバイスの状態を別途確認してください。
+- **単一対象と所有**: 同じ OS アカウント・状態ディレクトリでは、共通ロックにより一つの `juart` のみがハードウェアを所有します。検出から接続の全期間、ワーカーの終了・回収を確認するまで保持します。macOS は共通ロックの後に元エンジン互換のケーブルロックを取得し、固定 VID と PID/bus/address をキーとします（serial は選択用メタデータのみ）。同じケーブルを使う元エンジンの利用者とも競合を検知します。他のすべてのツールや OS ドライバがこのロックに参加するわけではないため、USB の占有・権限も確認してください。兄弟 UART は同時共有せず、必ず切断・解放完了後に順番に選びます。解放確認前に `:!` シェルは開きません。不正または未整理の既存所有権記録を削除して遮断を回避しないでください。
 
 ---
 
@@ -227,8 +256,8 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 | `:h` / `:help` | ターミナル内にコマンド・キー一覧を表示します。 |
 | `:q` / `:quit`, `Ctrl+C` | UART リソースを解放し、未送信バッファを破棄（バイト数表示）、ログをフラッシュ停止して終了します。メモリ操作中の `Ctrl+C` はプログラムを終了せず、その操作のみ取り消します。 |
 | `:hex <pairs>` | 空白区切り 2 桁 HEX（1〜4096 バイト）を CR/LF なしで厳密送信（空バッファかつアイドル接続時のみ）。 |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | 既存の入力ファイルからメモリへ書き込みます。拡張子は小文字の `.mif` または `.hex`。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | メモリを新規出力ファイルへダンプ/読み戻しします。拡張子は小文字の `.mif` または `.hex`。既存の出力ファイルは拒否します。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Quartus 専用（macOS は切断前に拒否）。既存の入力ファイルからメモリへ書き込みます。拡張子は小文字の `.mif` または `.hex`。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Quartus 専用（macOS は切断前に拒否）。メモリを新規出力ファイルへダンプ/読み戻しします。拡張子は小文字の `.mif` または `.hex`。既存の出力ファイルは拒否します。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
 | `:view text`, `:view hex` | 受信表示を切り替え（`text` は非印字/制御バイトを `\xNN` へエスケープ、`hex` は大文字 16 進表示）。 |
 | `:log start <path>` | 新規 JSONL ログファイルを排他作成して記録開始（空白を含むパスは `:log start "path with spaces.jsonl"` のように引用符で囲む）。 |
 | `:log stop` | ログをフラッシュして閉じ、最終書き込みシーケンスと未書き込み件数を報告します。 |
@@ -256,7 +285,7 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 
 ### 4.4 デバイスプロトコル補足（バイトエコーと制御バイトの例）
 
-`juart-cli` は標準の Intel/Altera JTAG UART IP を備えた任意の FPGA デザインと通信でき、受信バイトの意味は FPGA 側の設計に依存します。たとえば、2 桁の 7 セグメント HEX 表示器を備えた典型的なバイトエコーデザインでは次のような挙動になります。
+`juart-cli` は選択したドライバが対応する標準 Intel/Altera JTAG UART IP 構成と通信し、受信バイトの意味は FPGA 側の設計に依存します。macOS は入れ子の階層に対応せず、すべての FPGA デザインとの互換性は保証しません。たとえば、2 桁の 7 セグメント HEX 表示器を備えた典型的なバイトエコーデザインでは次のような挙動になります。
 - `direct` モードで `Ctrl+D`（`0x04`）を送ると、FPGA 側アプリケーションが EOT/停止状態に入る場合があります（その場合はボードのリセットボタン、たとえば `KEY[1]` 等でアプリケーションと UART/FIFO をリセットします）。
 - `buffer` モードで `abc` を送信すると厳密に `61 62 63` が送られます。7 セグメント表示器が**最後に受信した 1 バイト**のみを表示する設計の場合、文字列全体ではなく `63` が表示され、続けて CR を明示送信（`:hex 0d` または `direct` の `Enter`）すると表示は `0D` に変わります。
 
@@ -320,6 +349,8 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 
 ### SOP 4: インシステムメモリのダンプ・書き込み・読み戻し
 
+**Windows/Linux の `quartus` 専用です。** macOS はメモリコマンドと別名を切断前に拒否します。以下のファイル準備・自動切断・メモリ復旧手順は macOS には適用しません。
+
 Linux のロック状態は絶対パスの `XDG_STATE_HOME/juart` に保存し、`XDG_STATE_HOME` が未設定・空・相対パスの場合は `~/.local/state/juart` を使用します。Windows では絶対パスの `LOCALAPPDATA` の `juart` サブディレクトリを使用します。既定のルートが無効なら、作業ディレクトリごとにロックを分けず、アクセスを拒否します。
 
 **更新前に旧バージョンのすべての `juart` セッションとワーカーを終了してください。** 旧クライアントや他の JTAG アプリケーションは共通ロックに参加せず、自動検出・停止されません。メモリ操作中は停止したままにしてください。
@@ -364,20 +395,30 @@ CLI が強制終了すると、OS の保護機能がメモリツールを終了�
 | --- | --- | --- |
 | **0 バイト受理確定の失敗**（`accepted=0`, `uncertain=False`） | テキストバッファを保持（`:hex` の場合は再実行用コマンドを表示）。 | 接続や機器状態を復旧（`:r`）したうえで、明示的に `Enter` または `:hex` を再実行する。 |
 | **部分受理または配送不確定**（`accepted > 0` または `uncertain=True`） | エディタをクリアし、`send_result` を記録して `accepted/requested` と復元用 `Snapshot: ...` を表示。 | 重複コマンド送信を防ぐため**自動再送は行われません**。デバイス状態を確認してから手動で再入力する。 |
-| **書き込みハング / タイムアウト** | Quartus ワーカーを強制終了・回収し、`ERROR` を経て `DISCONNECTED` へ遷移。既知の受理バイト数を報告。 | ケーブルとボード状態を確認し、`:s` / `:i` で状況を確認後 `:c` で再接続する。 |
+| **書き込みハング / タイムアウト** | 該当ドライバのワーカーを終了・回収し、`ERROR` を経て `DISCONNECTED` へ遷移。既知の受理バイト数を報告。 | ケーブルとボード状態を確認し、`:s` / `:i` で状況を確認後 `:c` で再接続する。 |
 
 ### 6.2 接続・ドライバ・検出エラー診断表
 
 | 症状 / エラーコード | 主な原因 | 復旧手順 |
 | --- | --- | --- |
-| `architecture` — Windows x64 / Linux x64 Python が必要 | 32-bit Python、ARM/macOS、またはアーキテクチャ不一致。 | Quartus ライブラリと一致するネイティブ x64 Python に切り替える。 |
-| `installation` / `library` — `bin64` / `linux64` ファイル不足 | `QUARTUS_ROOTDIR` / `--quartus-root` 未設定またはパス誤り。 | `bin64/`（Windows）または `linux64/`（Linux）を含むルートを指定し、`--list-drivers` で確認する。 |
-| `server`（エラー `-1`） / `discovery` 失敗 | JTAG サーバー未起動、OS ドライバ不足、権限不足。 | 同一 Quartus の `jtagconfig --debug` を実行し、`jtagd` / Windows ドライバ / Linux udev 権限を確認する。 |
-| `target`（`-2`, `-7`, `-8`、スキャン不完全、階層ノード） | ケーブルや UART が複数存在、ノード検出不完全、または番号誤り。 | `juart --list-cables` と `jtagconfig --debug` を確認し、`--cable`・`--device`・`--instance` を明示指定する。 |
+| `architecture` — ランタイム/ライブラリ不一致 | Quartus は Windows/Linux x64 が必要。macOS は Python と Homebrew dylib の 64-bit アーキテクチャが一致する必要がある。 | Quartus は対応するネイティブ x64 Python を使用。macOS は arm64 または x86_64 Python と同じアーキテクチャの Homebrew ライブラリを導入。 |
+| Quartus `installation` / `library` — `bin64` / `linux64` ファイル不足 | `QUARTUS_ROOTDIR` / `--quartus-root` 未設定またはパス誤り。 | `bin64/`（Windows）または `linux64/`（Linux）を含むルートを指定し、`--list-drivers` で確認する。 |
+| Quartus `server`（エラー `-1`） / `discovery` 失敗 | JTAG サーバー未起動、OS ドライバ不足、権限不足。 | 同一 Quartus の `jtagconfig --debug` を実行し、`jtagd` / Windows ドライバ / Linux udev 権限を確認する。 |
+| Quartus `target`（`-2`, `-7`, `-8`、スキャン不完全、階層ノード） | ケーブルや UART が複数存在、ノード検出不完全、または番号誤り。 | `juart --list-cables` と `jtagconfig --debug` を確認し、`--cable`・`--device`・`--instance` を明示指定する。 |
 | `driver`（`-3`, `-4`） / `connection`（`-5`） | ケーブル抜線、ボード電源オフ、USB 切断。 | 電源・ケーブル接続を確認し、`--list-cables` で再確認後に `:c`。 |
 | `contention`（エラー `-6`） | 他ツール（`nios2-terminal`、Quartus Programmer、別の `juart` 等）が UART を占有中（取得可能時は所有者名を表示）。 | 競合ツールを終了または切断してから `:c`。 |
-| `library`（エラー `-9`） | FPGA の UART IP と Quartus ライブラリバージョンの非互換。 | FPGA デザインと互換のある Quartus インストールを指定する。 |
-| `release` — ワーカー解放未確認 | Quartus 子プロセスの終了・回収がタイムアウトした。 | 外部プログラマを起動する前に、状態が `DISCONNECTED` になるまで `:d` を再試行する。 |
+| Quartus `library`（エラー `-9`） | FPGA の UART IP と Quartus ライブラリバージョンの非互換。 | FPGA デザインと互換のある Quartus インストールを指定する。 |
+| `release` — ワーカー解放未確認 | 該当ドライバの子プロセスの終了・回収を確認できない。 | 外部プログラマを起動する前に、状態が `DISCONNECTED` になるまで `:d` を再試行する。 |
+
+macOS の追加診断:
+
+| 症状 | 確認・復旧 |
+| --- | --- |
+| ライブラリ不足・ロード失敗・依存関係またはアーキテクチャのエラー | §2.1 の二つの絶対パスと Python/Homebrew のアーキテクチャを確認し、`brew install libftdi libusb` で導入します。ファイル確認の成功は OS ローダーの依存関係検査の成功ではありません。 |
+| USB 権限・ドライバ競合・所有権エラー | 直接 USB にアクセスする権限を確認し、ケーブルを占有する OS ドライバや他ツールを解放します。他の `juart` や元エンジン利用者の所有を先に終了してください。ロックファイル削除で回避しないでください。 |
+| 抜線・古いケーブル ID | 接続を復旧し、`--list-cables` の現在の識別子で起動し直します。検証構成では USB 抜線でボードの電源も失われるため、再接続だけで SRAM デザインが残るとは想定せず、識別を再確認して既知のイメージを復元します。順序や serial による自動代替や、不確定データの再送は行いません。 |
+| 曖昧な対象・不完全なスキャン・入れ子の階層・重複ランタイム ID | 対応する単一対象を確認してください。明示指定でも安全検証は回避できず、入れ子の階層は未対応です。 |
+| メモリコマンド・`--quartus-root`・`--hdl-dir` の拒否 | macOS の意図した制限です。メモリ操作は対応する Windows/Linux Quartus 環境で実行してください。 |
 
 ### 6.3 ログ関連エラー
 
@@ -403,6 +444,8 @@ ruff check .
 ```
 
 ### 7.2 オプトイン実機 FPGA エコー受け入れテスト
+
+以下は既存の Windows/Linux Quartus 経路です。macOS 統合バックエンドの別途の実機確認と制限は §7.4 を参照してください。macOS キャンペーンには別途の承認・ボードの識別確認・ハッシュを記録した復旧可能な SRAM イメージが必要で、フラッシュ書き込みと、`Ctrl+D`・HEX・ランダムバイナリを含むすべての経路での `0x04` 送信を禁止します。一般製品としての `Ctrl+D` → `0x04` の動作と上記の警告は維持します。部分送信・取り消し・ワーカー終了・抜線後には FPGA FIFO にデータが残る可能性があるため、その後の対象ノードの厳密エコー・再送防止比較前に記録済みの正常 SRAM 状態を復元する必要があります。元エンジンの過去の結果は由来の記録であり、この統合の認証ではありません。注入 USB エラーも実際の抜線・再接続の証拠とは区別します。
 
 > **前提**: 接続された FPGA に、受信バイトをそのまま返す JTAG UART バイトエコー（ループバック）デザインが**すでにロード済み**であること。本テストはボードへの書き込み・リセット・フラッシュを一切行わず、`0x04`（EOT）を停止バイトとして扱うデザインでも動作を止めないよう `0x04` は送信しません。`JUART_RUN_HARDWARE=1` を設定しない限り自動的にスキップされます。
 
@@ -431,7 +474,7 @@ uv run juart --quartus-root C:/altera/25.1std/qprogrammer
 
 ### 7.3 実機検証済みベースライン
 
-Cyclone V **`5CEBA4F23C7`** + **USB-Blaster** + **Quartus Programmer 25.1** にて以下を確認済みです。
+以下は既存 Quartus 経路の過去の基準線であり、新 macOS 統合の実機認証ではありません。Cyclone V **`5CEBA4F23C7`** + **USB-Blaster** + **Quartus Programmer 25.1** にて以下を確認済みです。
 
 - [x] `direct` モードの即時エコーおよび明示的 `Enter`（`0x0D`）エコー
 - [x] `0` / `3` / `63` / `64` / `65` / `256` / `4096` バイトの厳密な `buffer` 送信（空バッファ時は無送信、末尾制御バイトなし）
@@ -439,3 +482,14 @@ Cyclone V **`5CEBA4F23C7`** + **USB-Blaster** + **Quartus Programmer 25.1** に�
 - [x] `:d` によるリソース解放、外部トランスポートでの独立取得、未送信入力を保持した `:connect` 再接続
 - [x] 外部プログラマによる揮発性 SRAM 再書き込みをまたいだ未送信入力の保持（自動再送なし）
 - [x] Mintty 上のネイティブ Windows Python からの実機エコー通信
+
+### 7.4 macOS 統合バックエンドの実機確認範囲
+
+**DE0-CV（Cyclone V 5CEBA4F23C7）・USB-Blaster I（serial `91d28408`）・macOS arm64** で、インストール済みの自前バックエンドを確認しました。任意のボード・ケーブル・JTAG/Atlantic トポロジーの対応や、入れ子の階層の対応を意味しません。
+
+- 既知の `echo` / `echo_memory` SRAM イメージで 65,536 バイトの厳密エコーが PASS。フロー制御付きフィクスチャでは 1 MiB の厳密エコーを **実測 600.5 秒**で完了しました。これは今回の測定値であり速度保証ではありません。ストレス時の観測はホストのリング・クレジットと実際のエンジン戻り値で、FPGA 内部のテレメトリではありません。
+- 接続・解放を **105 回**（スモーク 5 回、単一ノード 50 回、兄弟 UART を解放後に順次選択する 50 回）確認しました。受信を排出しない場合のタイムアウト、取り消し、ワーカー強制終了と回収・解放も確認し、影響を受けたノードの次の厳密比較前には既知の SRAM 状態を復元しました。
+- オペレータによる実際の抜線でケーブルの列挙結果からの消失を観測しました。抜線は**プローブ間**であり、この構成では USB ケーブルがボードにも給電するため、**USB 切断とボード電源喪失の複合事象**でした。ボード通電を保った USB 単独障害や、ネイティブ write 実行中の抜線を実証したものではありません。
+- 再接続後に再列挙と IDCODE **`02b050dd`** の再確認を行い、ハッシュ記録済みの `echo_memory` を揮発性 SRAM に復元しました。新しいタグ付き **65,536 バイトの厳密エコーは PASS** でした。これは復元後の比較結果であり、障害前の不明な受理バイト数を確定するものではありません。
+
+証拠は `dist/physical-unplug-result.json`、`dist/physical-programming.jsonl`、`dist/physical-echo.jsonl`、`dist/physical-stress-attempt2.json`、`dist/physical-cycles-summary.json`、`dist/physical-faults.jsonl` に記録されています。元エンジンの過去の結果は由来の記録に留まります。**この限定された UART 実装範囲の最終アーキテクチャ・QA・受け入れレビューは合格しました。** Windows の全機能との同等性や、リリース済み・特定バージョン収録済みという主張ではありません。

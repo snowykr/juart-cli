@@ -12,9 +12,10 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
 - **Exact Binary TX & Safe RX Rendering**
   - Send arbitrary binary payloads (1–4096 bytes) via `:hex <pairs>` without implicit line endings.
   - Switch receive formatting between `:view text` (control bytes safely escaped as `\xNN`, blocking terminal escape injection) and `:view hex`.
-- **Subprocess-Isolated Quartus Backend**
-  - Vendor native libraries (`jtag_client` / `jtag_atlantic`) are never loaded in the UI process.
-  - All vendor I/O runs inside an isolated worker process with bounded timeouts; stalled operations terminate and reap the worker cleanly and track accepted bytes separately from flush completion.
+- **Subprocess-Isolated Native Backends**
+  - Windows/Linux use Quartus `jtag_client` / `jtag_atlantic`; macOS uses the first-party USB-Blaster/JTAG/Atlantic engine with Homebrew libftdi/libusb. Native libraries are never loaded in the UI process.
+  - Bounded worker operations preserve observed accepted-byte evidence on failures. Unconfirmed child release retains ownership and blocks reconnection or shell handoff.
+  - macOS reception progresses independently of pending writes through a bounded 64-KiB receive ring; native acceptance is not inferred from queued bytes.
 - **Safe External Tool & Shell Handoff**
   - Release the JTAG UART cleanly with `:d` (`:disconnect`) while keeping the CLI open and preserving pending buffer input.
   - Run external commands (such as an FPGA programmer) or an interactive shell with `:! [command]` only while disconnected, then resume with `:c` (`:connect`).
@@ -29,14 +30,17 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
 
 - **Python**: 3.12 or newer (64-bit)
 - **Package manager**: [`uv`](https://docs.astral.sh/uv/) (recommended) or standard `pip` + `venv`
-- **Vendor stack**: Intel/Altera Quartus (or Quartus Programmer) matching the Python runtime architecture:
+- **Windows/Linux native stack**: Intel/Altera Quartus (or Quartus Programmer) matching the Python runtime architecture:
   - Native Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
-- **Hardware**: Matching JTAG cable OS driver, running JTAG server, and an FPGA already configured with a JTAG UART design.
-  - Native FPGA access is supported on Windows x64 and Linux x64 with the matching vendor stack; support is not universal across platforms or hardware.
+- **macOS native stack**: `brew install libftdi libusb`, with 64-bit Python and Homebrew libraries of the same architecture (arm64 or x86_64). No `intel_jtag_uart` Python package is required; dylibs are not bundled.
+- **Hardware**: An FPGA already configured with a compatible JTAG UART design. Windows/Linux require the matching cable OS driver and JTAG server; macOS uses direct USB access and must not compete with another USB driver/programmer.
+  - The installed first-party backend has been exercised on macOS arm64 with DE0-CV 5CEBA4F23C7 and USB-Blaster I (serial `91d28408`): exact echo, flow-controlled 1-MiB duplex, sequential target cycles, and fault recovery. The observed USB unplug also powered the board off; it occurred between probes, not demonstrably during a native write. Fresh identity checks and known SRAM restoration preceded recovery. Final architecture, QA and acceptance reviews passed for this bounded UART implementation. This is configuration-specific evidence, not arbitrary-hardware certification, full Windows feature parity or a published release. Historical source-engine results remain provenance. Arbitrary TAP chains, nested/hierarchical SLD hubs, and untested USB-Blaster variants are not supported claims.
   - Example Tcl scripts and FPGA design sources are bundled, but Quartus tools, vendor libraries/IP implementations, cable drivers, and FPGA programming remain separate requirements. Prebuilt `.sof` bitstreams, when provided, are separate release assets, not wheel contents. External commands or Tcl scripts you invoke run with your authority and are not sandboxed.
 
 ## Quick Start
+
+The macOS backend described here belongs to this source revision and newly built packages, not the previously published PyPI 0.2.0. No release is implied.
 
 ### Install from PyPI
 
@@ -74,7 +78,7 @@ python3 -m venv .venv
 
 ### Connect to Hardware
 
-Set your Quartus installation root and verify cable visibility before connecting:
+`--driver auto` (the default) selects `macos` on macOS and `quartus` on Windows/Linux. An incompatible explicit driver fails without fallback. For Windows/Linux, set your Quartus installation root and verify cable visibility before connecting:
 
 ```powershell
 # PowerShell (Windows) — adjust path to your Quartus installation
@@ -102,6 +106,20 @@ uv run juart --list-cables
 uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 ```
 
+```bash
+# macOS — use architecture-matching Homebrew and Python
+brew install libftdi libusb
+uv run juart --list-drivers  # file checks only; no USB access
+uv run juart --list-cables  # physical USB enumeration
+uv run juart --driver macos
+```
+
+macOS loads only `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` and `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` on arm64, or the corresponding `/usr/local/opt/...` paths on x86_64, in the isolated worker. Missing files, architecture/dependency errors, USB permissions, and another owner's lock are errors, not alternate-library fallbacks. Explicit `--quartus-root` and `--hdl-dir` are rejected for macOS; ambient `QUARTUS_ROOTDIR` is ignored.
+
+Mac cable identifiers are `usbblaster:<pid-4hex>:<bus-decimal>:<address-decimal>:<serial-utf8-hex-or-dash>`. Copy the exact current `--list-cables` value: replugging may change it, and stale IDs never silently retarget by serial or list order. Device `1` is nearest TDO; UART instance is its actual runtime ID (`0`–`255`), not a requested HDL ID, hub address, or list index. Selection must be unique and the scan complete, including explicit selections. Only one target is active; disconnect before selecting a sibling.
+
+The global juart lease and source-compatible per-cable lock prevent overlapping ownership. After unplug, timeout, or uncertain delivery, resolve the failure and explicitly reconnect; no bytes are replayed. Worker restart is not an FPGA FIFO reset. Mac memory commands (`:mset`/`:memeset`, `:mget`/`:memget`) reject before UART suspension; use Windows/Linux Quartus for memory access.
+
 You can invoke the CLI either as `juart` or via `python -m juart`. See the [User Guide & Operations Runbook](docs/user-guide.en.md) for CMD, Git Bash, Cygwin `PATH`, and WSL details.
 
 ## Bundled Examples
@@ -127,15 +145,15 @@ Program the resulting `.sof` onto the matching board with Quartus Programmer bef
 | Option | Description |
 | --- | --- |
 | `--version` | Print version and exit. |
-| `--driver {quartus}` | Transport driver backend (default: `quartus`). |
-| `--list-drivers` | Check whether Quartus x64 files are present at `--quartus-root` / `QUARTUS_ROOTDIR`. |
-| `--list-cables` | Enumerate local JTAG cables via `jtagconfig --listhardware`. |
+| `--driver {auto,quartus,macos}` | Platform-specific backend; default `auto`. |
+| `--list-drivers` | Print both backend availability rows using file-only checks; no native loading or USB scan. |
+| `--list-cables` | Enumerate using the resolved backend (Quartus `jtagconfig` or isolated macOS USB worker). |
 | `--cable CABLE` | Exact cable identifier reported by `--list-cables`. |
 | `--device N` | 1-based JTAG chain device index. |
 | `--instance N` | JTAG UART instance index (`0`–`255`). |
-| `--quartus-root PATH` | Quartus installation directory (overrides `QUARTUS_ROOTDIR`). |
+| `--quartus-root PATH` | Windows/Linux Quartus installation directory (overrides `QUARTUS_ROOTDIR`); rejected on macOS. |
 | `--shell PATH` | Shell executable for `:!` (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
-| `--hdl-dir PATH` | Optional custom directory containing `memset.tcl` / `memget.tcl`; defaults to the bundled example scripts (use native Windows paths with Windows Python). |
+| `--hdl-dir PATH` | Windows/Linux custom `memset.tcl` / `memget.tcl` directory; defaults to bundled scripts. Rejected on macOS. |
 | `--copy-examples DIRECTORY` | Copy bundled scripts and FPGA sources into a new directory and exit; never overwrite an existing destination. |
 
 > `--list-drivers`, `--list-cables`, and `--copy-examples` are mutually exclusive and run non-interactively. Starting an interactive session requires a TTY.
@@ -158,14 +176,16 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `:view text\|hex` | Toggle RX display between sanitized ASCII text and uppercase hex bytes. |
 | `:log start <path>` | Create a new JSONL log file exclusively (quote paths containing spaces). |
 | `:log stop` | Flush and close the active JSONL log file. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file. |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Windows/Linux: write a memory instance from a `.mif` or `.hex` file. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Windows/Linux: read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
 | `:! [command]` | Run a shell command or open an interactive shell (requires `DISCONNECTED` state via `:d`). |
 | `::` | Send (`direct`) or insert (`buffer`) a literal `:`. |
 | `Esc` | Cancel command input, or clear the pending buffer in `buffer` mode. |
 | `Tab`, `Up` / `Down` | Command completion and session-local command history (in command mode). |
 
 ## Memory Read/Write
+
+Windows/Linux Quartus only. macOS memory commands reject before UART suspension and do not create memory ownership journals. A successful Mac UART connection does not imply memory support.
 
 **Before upgrading, exit every older `juart` session and let its workers stop.** Older versions and other JTAG applications do not participate in the shared lease; `juart` does not detect or stop them automatically. Do not run them alongside memory operations.
 

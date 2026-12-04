@@ -12,9 +12,9 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 - **정확한 바이너리 전송 및 안전한 수신 렌더링**
   - `:hex <pairs>`로 줄 끝 문자 없이 임의의 바이너리 페이로드(1~4096바이트)를 그대로 전송할 수 있습니다.
   - `:view text`(제어 문자를 `\xNN`으로 이스케이프해 터미널 이스케이프 시퀀스 주입 방지)와 `:view hex` 수신 표시 모드를 전환할 수 있습니다.
-- **서브프로세스로 격리된 Quartus 백엔드**
-  - 벤더 네이티브 라이브러리(`jtag_client` / `jtag_atlantic`)는 UI 프로세스에 로드되지 않습니다.
-  - 모든 벤더 I/O는 제한된 타임아웃이 적용된 별도 워커 프로세스에서 실행되며, 멈춤 발생 시 워커를 안전하게 종료·회수하고 수락된 바이트 수를 flush 완료와 분리해 기록합니다.
+- **서브프로세스로 격리된 Quartus 및 macOS 백엔드**
+  - Windows/Linux의 Quartus 라이브러리(`jtag_client` / `jtag_atlantic`)와 macOS의 `libftdi1` / `libusb`는 UI가 아닌 전용 자식 워커에서만 로드합니다.
+  - 모든 네이티브 I/O에는 유한한 타임아웃이 적용됩니다. Quartus는 수락된 바이트 수와 flush 완료를 분리하며, 직접 USB에 접근하는 자체 `macos` 드라이버는 하드웨어가 확인한 수락 접두부만 보고하고 RX/TX를 독립적으로 처리합니다.
 - **안전한 외부 명령 및 셸 전환**
   - `:d`(`:disconnect`)로 JTAG UART 점유를 해제하면서도 CLI와 미전송 버퍼를 그대로 유지할 수 있습니다.
   - 연결 해제(`DISCONNECTED`) 상태에서만 `:! [command]`로 외부 명령(예: FPGA 프로그래머)이나 대화형 셸을 실행하고, 복귀 후 `:c`(`:connect`)로 작업을 이어갈 수 있습니다.
@@ -29,14 +29,17 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 
 - **Python**: 3.12 이상 (64-bit)
 - **패키지 관리자**: [`uv`](https://docs.astral.sh/uv/) (권장) 또는 기본 `pip` + `venv`
-- **벤더 스택**: Python 런타임 아키텍처와 일치하는 Intel/Altera Quartus(또는 Quartus Programmer)
+- **Windows/Linux 벤더 스택**: Python 런타임 아키텍처와 일치하는 Intel/Altera Quartus(또는 Quartus Programmer)
   - 네이티브 Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
-- **하드웨어**: 케이블용 OS 드라이버, 실행 중인 JTAG 서버, JTAG UART 디자인이 이미 로드된 FPGA
-  - 네이티브 FPGA 접근은 일치하는 벤더 스택을 갖춘 Windows x64 및 Linux x64에서 지원합니다. 모든 플랫폼이나 하드웨어를 지원한다는 의미는 아닙니다.
+- **macOS**: Python과 아키텍처가 일치하는 Homebrew 라이브러리(`brew install libftdi libusb`). arm64는 `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib`와 `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib`, x86_64는 `/usr/local/opt/libftdi/lib/libftdi1.dylib`와 `/usr/local/opt/libusb/lib/libusb-1.0.dylib`를 사용합니다. Python 포크 패키지나 별도 Python 바인딩은 필요 없으며, 표준 `ctypes`를 자식 워커에서만 사용합니다. wheel/sdist에는 자체 Python 모듈을 포함하되 네이티브 dylib는 번들하지 않습니다. macOS UART 연결에는 Quartus 설치가 필요하지 않습니다.
+- **하드웨어**: JTAG UART 디자인이 이미 로드된 FPGA. Windows/Linux는 케이블 OS 드라이버와 실행 중인 JTAG 서버가 필요합니다. macOS는 JTAG 서버 없이 직접 USB에 접근하므로 OS 권한과 USB를 점유한 드라이버·다른 도구를 확인하세요.
+  - macOS 실장비 확인 범위는 **DE0-CV(5CEBA4F23C7)·USB-Blaster I(serial `91d28408`)·macOS arm64** 구성입니다. 임의의 하드웨어·토폴로지 지원을 뜻하지 않으며 중첩 계층은 지원하지 않습니다. 확인 내용과 한계는 [사용자 가이드 §7.4](docs/user-guide.ko.md#74-macos-통합-백엔드의-실장비-확인-범위)를 참고하세요.
   - 예제 Tcl 스크립트와 FPGA 디자인 소스는 포함하지만 Quartus 도구, 벤더 라이브러리/IP 구현, 케이블 드라이버는 별도로 설치하고 FPGA도 별도로 프로그래밍해야 합니다. 사전 빌드한 `.sof` 비트스트림을 제공하는 경우 wheel이 아닌 별도 릴리즈 자산으로 배포합니다. 사용자가 실행하는 외부 명령·Tcl 스크립트는 사용자 권한으로 동작하며 샌드박스로 제한되지 않습니다.
 
 ## 빠른 시작
+
+macOS 통합은 현재 소스와 여기서 새로 빌드한 패키지의 기능입니다. 기존 PyPI 릴리즈에 포함되었다는 뜻이 아니며 이 변경은 새 릴리즈를 게시하지 않습니다.
 
 ### PyPI에서 설치
 
@@ -64,7 +67,7 @@ python -m venv .venv
 ```
 
 ```bash
-# Linux (bash)
+# Linux / macOS (bash)
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 .venv/bin/juart --help
@@ -74,7 +77,7 @@ python3 -m venv .venv
 
 ### 하드웨어 연결
 
-Quartus 설치 경로를 지정하고 연결 전에 드라이버와 케이블을 확인합니다.
+Windows/Linux에서는 Quartus 설치 경로를 지정하고 연결 전에 드라이버와 케이블을 확인합니다. macOS 절차는 아래 별도 예제를 사용하세요.
 
 ```powershell
 # PowerShell (Windows) — 실제 Quartus 설치 경로로 변경하세요
@@ -102,6 +105,20 @@ uv run juart --list-cables
 uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 ```
 
+```bash
+# macOS — Python과 같은 아키텍처의 Homebrew 사용
+brew install libftdi libusb
+uv run juart --list-drivers
+uv run juart --list-cables
+uv run juart --driver macos
+```
+
+기본 `--driver auto`는 Darwin에서 `macos`, 지원하는 Windows/Linux에서 `quartus`를 선택합니다. 호환되지 않는 드라이버를 명시하면 오류로 종료하며 다른 드라이버로 대체하지 않습니다. `--list-drivers`는 탭으로 구분한 `quartus`와 `macos` 두 행을 출력하며, 파일·플랫폼 메타데이터만 확인하고 라이브러리를 로드하거나 USB를 스캔하지 않습니다. `auto`는 선택 규칙이지 별도 드라이버 행이 아닙니다. macOS에서 명시한 `--quartus-root`와 `--hdl-dir`는 하드웨어 접근 전에 거부하며, 환경의 `QUARTUS_ROOTDIR`는 무시합니다.
+
+macOS `--cable`에는 현재 `--list-cables`가 출력한 정확한 `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` 식별자를 사용합니다. PID는 4자리 16진수, bus/address는 10진수, serial은 UTF-8 바이트의 16진수(없으면 `-`)입니다. 재연결하면 bus/address가 달라질 수 있으며, 오래된 식별자로 다른 케이블에 자동 연결하지 않습니다. `--device`는 양수이며 TDO에 가장 가까운 디바이스가 `1`입니다. `--instance`는 실제 탐색된 런타임 ID `0`–`255`로, HDL 요청 ID·허브 주소·목록 인덱스가 아닙니다. 생략한 선택자는 지원 대상이 유일할 때만 결정하며, 불완전한 스캔·모호성·중첩 계층·중복 런타임 ID는 거부합니다.
+
+한 번에 하나의 대상만 선택합니다. 같은 OS 계정·상태 디렉터리의 전역 잠금과 원본 엔진 호환 케이블 잠금을 함께 사용하며, 워커 종료·회수가 확인될 때까지 점유를 유지합니다. 다른 UART를 선택하거나 `:!`로 셸을 열기 전에 `:d`로 해제를 완료하세요. 케이블 잠금은 고정 VID와 PID/bus/address를 기준으로 하며 serial은 선택 메타데이터일 뿐입니다.
+
 CLI는 `juart` 또는 `python -m juart`로 실행할 수 있습니다. CMD, Git Bash, Cygwin `PATH`, WSL 세부 절차는 [운영 런북 및 사용자 가이드](docs/user-guide.ko.md)를 참고하세요.
 
 ## 내장 예제
@@ -127,15 +144,15 @@ quartus_sh -t build.tcl echo_memory
 | 옵션 | 설명 |
 | --- | --- |
 | `--version` | 버전을 출력하고 종료합니다. |
-| `--driver {quartus}` | 전송 드라이버 백엔드(기본값: `quartus`). |
-| `--list-drivers` | `--quartus-root` / `QUARTUS_ROOTDIR`에 Quartus x64 파일이 있는지 확인합니다. |
-| `--list-cables` | `jtagconfig --listhardware`로 로컬 JTAG 케이블 목록을 조회합니다. |
+| `--driver {auto,quartus,macos}` | 기본값 `auto`: Darwin은 `macos`, 지원하는 Windows/Linux는 `quartus`. 호환되지 않는 명시적 선택은 거부합니다. |
+| `--list-drivers` | `quartus` / `macos` 두 행의 플랫폼·필수 파일 메타데이터 확인(네이티브 로드·USB 스캔 없음). |
+| `--list-cables` | 선택한 드라이버로 로컬 케이블 열거(Quartus: `jtagconfig --listhardware`, macOS: 격리 워커의 직접 USB 탐색). |
 | `--cable CABLE` | `--list-cables`가 출력한 정확한 케이블 식별자. |
-| `--device N` | JTAG 체인의 1부터 시작하는 디바이스 인덱스. |
-| `--instance N` | JTAG UART 인스턴스 인덱스(`0`–`255`). |
-| `--quartus-root PATH` | Quartus 설치 디렉터리(`QUARTUS_ROOTDIR`보다 우선). |
+| `--device N` | 양수 JTAG 디바이스 번호(macOS에서는 TDO에 가장 가까운 디바이스가 `1`). |
+| `--instance N` | JTAG UART 런타임 ID(`0`–`255`); macOS에서는 HDL ID·허브 주소·목록 인덱스가 아닙니다. |
+| `--quartus-root PATH` | Quartus 설치 디렉터리(`QUARTUS_ROOTDIR`보다 우선). macOS에서는 명시적 지정 거부, 환경 변수 무시. |
 | `--shell PATH` | `:!`에 사용할 셸 실행 파일(`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
-| `--hdl-dir PATH` | `memset.tcl` / `memget.tcl`이 있는 선택적 사용자 스크립트 디렉터리. 기본값은 내장 예제 스크립트입니다(Windows Python에서는 네이티브 Windows 경로 사용). |
+| `--hdl-dir PATH` | Quartus 전용(macOS에서 거부). `memset.tcl` / `memget.tcl`이 있는 선택적 사용자 스크립트 디렉터리. 기본값은 내장 예제 스크립트입니다(Windows Python에서는 네이티브 Windows 경로 사용). |
 | `--copy-examples DIRECTORY` | 내장 스크립트와 FPGA 소스를 새 디렉터리로 복사하고 종료합니다. 기존 대상은 덮어쓰지 않습니다. |
 
 > `--list-drivers`, `--list-cables`, `--copy-examples`는 상호 배타적이며 비대화형으로 실행됩니다. 대화형 세션을 시작하려면 TTY가 필요합니다.
@@ -158,14 +175,16 @@ quartus_sh -t build.tcl echo_memory
 | `:view text\|hex` | 수신 표시를 이스케이프된 텍스트와 대문자 HEX 간에 전환합니다. |
 | `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백이 포함된 경로는 따옴표로 감쌈). |
 | `:log stop` | 활성 JSONL 로그 파일을 플러시하고 닫습니다. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다. |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽습니다. 기존 대상 파일은 거부합니다. |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Quartus 전용(macOS에서는 연결 해제 전에 거부). `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Quartus 전용(macOS에서는 연결 해제 전에 거부). 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽습니다. 기존 대상 파일은 거부합니다. |
 | `:! [command]` | 셸 명령을 실행하거나 대화형 셸을 엽니다(`:d`로 `DISCONNECTED` 상태가 먼저 필요). |
 | `::` | 리터럴 `:`를 전송(`direct`)하거나 버퍼에 삽입(`buffer`)합니다. |
 | `Esc` | 명령 입력 취소 또는 `buffer` 모드에서 대기 중인 버퍼 비우기. |
 | `Tab`, `Up` / `Down` | 명령 자동 완성 및 세션 로컬 명령 이력 탐색(명령 입력 모드). |
 
 ## 메모리 읽기/쓰기
+
+이 절은 Windows/Linux의 `quartus` 전용입니다. macOS에서는 `:memeset`, `:memget` 및 별칭 `:mset`, `:mget`을 UART 연결 해제나 파일·잠금 상태 변경 전에 거부하며 기존 UART 연결과 버퍼를 유지합니다.
 
 **업그레이드 전에 이전 버전의 모든 `juart` 세션을 종료하고 워커 종료를 확인하세요.** 이전 버전과 다른 JTAG 프로그램은 공통 잠금에 참여하지 않으며 자동으로 탐지·종료되지 않습니다. 메모리 작업과 동시에 실행하지 마세요.
 
@@ -209,7 +228,11 @@ uv run ruff check .
 uv build
 ```
 
-[`tests/test_hardware.py`](tests/test_hardware.py)의 실장비 수락 테스트는 기본적으로 건너뛰며, 바이트 에코(루프백) 동작을 하는 임의의 JTAG UART 디자인이 로드된 보드에 대해 `JUART_RUN_HARDWARE=1`을 명시적으로 설정해야 실행됩니다. 지원되는 Windows/Linux 벤더 스택에서 `juart-cli`는 표준 Intel/Altera JTAG UART IP를 제공하는 호환 FPGA 디자인과 통신할 수 있습니다. 내장 예제는 위 DE0-CV 디바이스를 대상으로 합니다.
+**macOS 실장비 확인**: 위 구성에서 설치된 자체 백엔드로 65,536바이트 정확 에코, 흐름 제어를 적용한 1 MiB 에코(실측 600.5초), 연결·해제 105회와 수신을 배출하지 않을 때의 타임아웃·취소·워커 강제 종료를 확인했습니다.
+
+실제 분리는 프로브 사이에 발생했으며, 이 구성에서는 USB 케이블이 보드에도 전원을 공급하므로 **USB 연결 끊김과 보드 전원 상실의 복합 사건**입니다. 재연결 후 재열거·IDCODE `02b050dd` 재확인·정상 `echo_memory` SRAM 이미지 복원을 거쳤고, 새 태그를 사용한 65,536바이트 정확 에코는 PASS였습니다. 보드 전원을 유지한 USB 단독 장애나 네이티브 write 실행 중 분리를 입증한 것은 아닙니다. 과거 원본 엔진 결과는 출처 기록이지 이 통합의 인증이 아닙니다. 이 제한된 UART 구현 범위의 최종 아키텍처·QA·수락 리뷰는 통과했습니다. Windows의 모든 기능과의 동등성이나 릴리즈 완료·특정 버전 수록을 뜻하지 않습니다.
+
+[`tests/test_hardware.py`](tests/test_hardware.py)의 실장비 수락 테스트는 기본적으로 건너뛰며, 바이트 에코(루프백) 동작을 하는 임의의 JTAG UART 디자인이 로드된 보드에 대해 `JUART_RUN_HARDWARE=1`을 명시적으로 설정해야 실행됩니다. 지원되는 Windows/Linux 벤더 스택에서 `juart-cli`는 표준 Intel/Altera JTAG UART IP를 제공하는 호환 FPGA 디자인과 통신할 수 있습니다. 내장 예제는 위 DE0-CV 디바이스를 대상으로 합니다. 이 기존 검증은 새 macOS 백엔드의 실장비 통과를 뜻하지 않습니다. 이번 macOS 하드웨어 검증 캠페인에서는 `Ctrl+D`를 포함한 모든 경로의 `0x04` 전송과 플래시 쓰기를 금지합니다. 일반 제품의 `Ctrl+D` → `0x04` 동작은 바뀌지 않습니다.
 
 ## 릴리즈 (관리자)
 
@@ -228,7 +251,7 @@ CI는 잠금 파일 고정 설치, Ruff, Windows/Linux/macOS 테스트, 빌드�
 
 초안 생성만으로 PyPI에 게시되지는 않습니다. `GITHUB_TOKEN`을 사용하는 다른 워크플로가 릴리즈까지 게시하면 후속 게시 워크플로가 트리거되지 않으므로, 최종 게시는 직접 수행합니다. 저장소가 비공개여도 PyPI 패키지는 공개되며 게시한 버전은 덮어쓸 수 없습니다. 일부 파일만 업로드된 실패는 PyPI 상태를 확인한 뒤 처리해야 하며, 기존 파일을 자동으로 건너뛰지 않습니다. GitHub 첨부만 실패했다면 성공한 PyPI 작업이 아니라 실패한 첨부 작업만 재실행합니다.
 
-첫 게시가 성공하면 사용자는 `pip install juart-cli` 또는 `uv tool install juart-cli`로 설치하고 `juart`를 실행할 수 있습니다. Quartus와 케이블 드라이버는 별도 설치가 필요합니다.
+첫 게시가 성공하면 사용자는 `pip install juart-cli` 또는 `uv tool install juart-cli`로 설치하고 `juart`를 실행할 수 있습니다. Windows/Linux의 Quartus·케이블 드라이버와 macOS의 Homebrew 네이티브 라이브러리는 별도 설치가 필요합니다. macOS 통합은 현재 소스와 새로 빌드한 패키지 기준이며, 이 변경으로 새 릴리즈가 게시되지는 않습니다.
 
 ## 문서
 
