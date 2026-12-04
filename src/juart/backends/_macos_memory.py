@@ -224,13 +224,8 @@ class Native:
             raise ToolError("Memory operation deadline expired.")
         return number, instances
 
-    def _instance(
-        self, value: str | bool, timeout: str | bool | None = None
-    ) -> tuple[ismce.MemoryNodeAccess, ismce.MemoryInstance]:
-        """Resolve an edit's instance and prove it is still the same node.
-
-        Called once per data command, before any data scan.
-        """
+    def _instance(self, value: str | bool) -> tuple[ismce.MemoryNodeAccess, ismce.MemoryInstance]:
+        """Resolve an edit's instance; _verified() proves it again right before data scans."""
         if self._edit is None:
             raise ToolError("A memory edit sequence has not been started.")
         index = _integer(str(value), "-instance_index")
@@ -247,14 +242,6 @@ class Native:
             if len(chain.devices) < number or access.instances() != instances:
                 raise ToolError("Editable memory instances changed after reconnecting.")
         instance = instances[index]
-        if chain is previous:
-            # Re-read this node's description (one node, not a full scan): a changed SLD
-            # topology must never let a stale index reach a different memory.
-            self._command_deadline(timeout)
-            if access.describe(instance.node) != instance:
-                raise ToolError(
-                    f"Editable memory instance {index} changed during the memory edit sequence."
-                )
         try:
             # One bound, before any data scan, on every read, content string, parsed
             # file and dump a command can build from the device-reported geometry.
@@ -263,22 +250,30 @@ class Native:
             raise ToolError(f"The memory instance is too large for this tool: {exc}.") from None
         return access, instance
 
+    def _verified(self, access: ismce.MemoryNodeAccess, instance: ismce.MemoryInstance) -> None:
+        # Re-read this node's description (one node, not a full scan) immediately before
+        # its data scans, after any input processing: a changed SLD topology must never
+        # let a stale index reach a different memory.
+        if access.describe(instance.node) != instance:
+            raise ToolError(
+                f"Editable memory instance {instance.index} changed during the memory edit "
+                "sequence."
+            )
+
     def _read_words(
         self, parsed, start: int, count: int, resolved=None
     ) -> tuple[ismce.MemoryInstance, list[int]]:
-        access, instance = resolved or self._instance(
-            parsed["instance_index"], parsed.get("timeout")
-        )
+        access, instance = resolved or self._instance(parsed["instance_index"])
         deadline = self._command_deadline(parsed.get("timeout"))
+        self._verified(access, instance)
         return instance, access.read(instance, start, count, deadline=deadline)
 
     def _write_words(self, parsed, start: int, words: list[int], resolved=None) -> int:
-        access, instance = resolved or self._instance(
-            parsed["instance_index"], parsed.get("timeout")
-        )
+        access, instance = resolved or self._instance(parsed["instance_index"])
         deadline = self._command_deadline(parsed.get("timeout"))
         # Refusals before any data scan are plain errors, not partial writes.
         access.check_write(instance, start, words)
+        self._verified(access, instance)
         written = 0
 
         def progress(count: int) -> None:
@@ -384,7 +379,7 @@ class Native:
         )
         start = _integer(str(parsed["start_address"]), "-start_address")
         count = _integer(str(parsed["word_count"]), "-word_count")
-        resolved = self._instance(parsed["instance_index"], parsed.get("timeout"))
+        resolved = self._instance(parsed["instance_index"])
         instance = resolved[1]
         width = instance.width
         bits = width * count
@@ -424,7 +419,7 @@ class Native:
             {"instance_index", "mem_file_path", "mem_file_type"},
         )
         suffix = self._suffix(parsed["mem_file_type"])
-        resolved = self._instance(parsed["instance_index"], parsed.get("timeout"))
+        resolved = self._instance(parsed["instance_index"])
         instance = resolved[1]
         _, words = self._read_words(parsed, 0, instance.depth, resolved)
         data = _memfile.serialize(words, suffix, instance.width)
@@ -443,7 +438,7 @@ class Native:
             {"instance_index", "mem_file_path", "mem_file_type"},
         )
         suffix = self._suffix(parsed["mem_file_type"])
-        resolved = self._instance(parsed["instance_index"], parsed.get("timeout"))
+        resolved = self._instance(parsed["instance_index"])
         instance = resolved[1]
         try:
             with open(str(parsed["mem_file_path"]), "rb") as source:

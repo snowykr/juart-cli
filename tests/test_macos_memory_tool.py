@@ -597,3 +597,42 @@ def test_data_command_refuses_a_node_that_changed_during_the_edit(tmp_path, capf
         capfd.readouterr().out
     )
     assert not data_scans(node) and node.words == list(range(16))
+
+
+@pytest.mark.parametrize("stage", ["parse", "range"])
+def test_write_rechecks_the_node_after_processing_its_input(tmp_path, capfd, monkeypatch, stage):
+    # The design changes while the tool is still processing input, after resolution.
+    node = SimMemory("AB", 8, 16, words=list(range(16)))
+    source = tmp_path / "in.mif"
+    source.write_bytes(_memfile.serialize([9] * 16, ".mif", 8))
+
+    def change(original):
+        def wrapper(*args, **kwargs):
+            result = original(*args, **kwargs)
+            node.width = 16
+            return result
+
+        return wrapper
+
+    if stage == "parse":
+        monkeypatch.setattr(tool._memfile, "parse", change(_memfile.parse))
+        command = (
+            f"update_content_to_memory_from_file -instance_index 0 -mem_file_path {{{source}}} "
+            "-mem_file_type mif"
+        )
+    else:
+        monkeypatch.setattr(
+            tool.ismce.MemoryNodeAccess,
+            "_range",
+            staticmethod(change(tool.ismce.MemoryNodeAccess._range)),
+        )
+        command = (
+            "write_content_to_memory -instance_index 0 -start_address 0 -word_count 1 "
+            "-content 09 -content_in_hex"
+        )
+    body = _edit(f'if {{[catch {{{command}}} m]}} {{ puts "ERR<$m>" }}\n')
+    assert Hardware(node).run(custom(tmp_path, body), "AB", "x", CABLE, "1") == 0
+    assert "ERR<ERROR: Editable memory instance 0 changed during the memory edit" in (
+        capfd.readouterr().out
+    )
+    assert not data_scans(node) and node.words == list(range(16))
