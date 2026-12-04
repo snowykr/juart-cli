@@ -13,7 +13,8 @@ if sys.platform == "win32":
     # embedded interpreter fails to load init.tcl once an earlier one in the same
     # process has run the guard, so these in-process tests cannot run there.
     pytest.skip("macOS memory tool tests run on Darwin and Linux", allow_module_level=True)
-tkinter = pytest.importorskip("tkinter")
+# A Python built without Tk libraries raises ImportError, not ModuleNotFoundError.
+tkinter = pytest.importorskip("tkinter", exc_type=ImportError)
 
 from test_macos_ismce import SimHubChain, SimMemory, node_word, pattern  # noqa: E402
 

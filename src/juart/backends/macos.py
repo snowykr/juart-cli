@@ -102,6 +102,17 @@ def _timeout(value):
     return value
 
 
+async def _wait_uncancelled(future):
+    """Wait for ``future`` without cancelling it when the caller is cancelled.
+
+    Unlike asyncio.shield this creates no outer future, so CPython 3.14.0-3.14.8
+    do not report a later failure of ``future`` as unhandled after the caller was
+    cancelled; the owner still retrieves that outcome itself.
+    """
+    await asyncio.wait((future,))
+    return future.result()
+
+
 @dataclass
 class _Pending:
     operation: str
@@ -184,7 +195,7 @@ class MacOSTransport:
             )
         )
         async with asyncio.timeout(self._remaining(deadline)):
-            await asyncio.shield(self._worker_spawn)
+            await _wait_uncancelled(self._worker_spawn)
         self._adopt_spawn()
 
     def _adopt_spawn(self):
@@ -255,7 +266,7 @@ class MacOSTransport:
                 fields["timeout"] = min(3.0, self._remaining(deadline))
             request_id = await self._send(operation, deadline, pending=pending, **fields)
             async with asyncio.timeout(self._remaining(deadline)):
-                result = await asyncio.shield(pending.future)
+                result = await _wait_uncancelled(pending.future)
             return result
         except BaseException as exc:
             # Keep the receiver and Pending alive through stop: buffered valid
@@ -595,7 +606,7 @@ class MacOSTransport:
         cancellation = None
         while not task.done():
             try:
-                await asyncio.shield(task)
+                await _wait_uncancelled(task)
             except asyncio.CancelledError as exc:
                 # Repeated caller cancellation must not interrupt evidence
                 # drain or hide a retained release failure from this task.
@@ -619,7 +630,7 @@ class MacOSTransport:
             if task is not None:
                 try:
                     await asyncio.wait_for(
-                        asyncio.shield(task), min(1.0, self._remaining(deadline))
+                        _wait_uncancelled(task), min(1.0, self._remaining(deadline))
                     )
                 except BaseException as exc:
                     if not task.done():
@@ -639,7 +650,7 @@ class MacOSTransport:
                         )
                         await self._send("close", grace, pending=close_pending)
                         async with asyncio.timeout(self._remaining(grace)):
-                            await asyncio.shield(process.wait())
+                            await _wait_uncancelled(asyncio.ensure_future(process.wait()))
                     except (Exception, asyncio.CancelledError):
                         pass
                 if process.returncode is None:
@@ -661,7 +672,7 @@ class MacOSTransport:
                 if receiver is not None and receiver is not asyncio.current_task():
                     try:
                         await asyncio.wait_for(
-                            asyncio.shield(receiver), min(0.5, self._remaining(deadline))
+                            _wait_uncancelled(receiver), min(0.5, self._remaining(deadline))
                         )
                     except TimeoutError:
                         receiver.cancel()
