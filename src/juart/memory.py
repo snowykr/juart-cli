@@ -153,6 +153,7 @@ class QuartusMemory:
     # Quartus never reads stdin; the macOS tool treats stdin EOF as owner loss.
     _STDIN = asyncio.subprocess.DEVNULL
     _LABEL = "Quartus memory"
+    TOOL_NAME = "Quartus memory tool"
     # Largest dump published, in bytes; None leaves the vendor tool's output unbounded.
     _PUBLISH_LIMIT: int | None = None
 
@@ -519,7 +520,7 @@ class QuartusMemory:
                 await asyncio.shield(self._reader)
                 if self._process.returncode != 0:
                     raise TransportError(
-                        f"Memory tool failed (exit {self._process.returncode}).",
+                        f"{self._LABEL} operation failed (exit {self._process.returncode}).",
                         code="memory",
                     )
                 self._process = None
@@ -607,9 +608,14 @@ class MacOSMemory(QuartusMemory):
     _MODULE = "juart.backends._macos_memory"
     _STDIN = asyncio.subprocess.PIPE
     _LABEL = "Memory tool"
+    TOOL_NAME = "memory tool"
+    # The tool child accepts at most one hour; refuse longer values up front.
+    MAX_TIMEOUT = 3600.0
     _PUBLISH_LIMIT = _memfile.MAX_FILE_BYTES
 
     def __init__(self, hdl_dir: str | None = None, *, timeout: float = 120.0) -> None:
+        if math.isfinite(timeout) and timeout > self.MAX_TIMEOUT:
+            raise ValueError(f"timeout must be at most {self.MAX_TIMEOUT:g} seconds on macOS")
         super().__init__(None, hdl_dir, timeout=timeout)
 
     def _tool(self) -> tuple[Path, Installation | None]:

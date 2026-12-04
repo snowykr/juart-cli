@@ -26,6 +26,8 @@ from juart import _memfile
 from . import _macos_ismce as ismce
 
 _FILE_LIMIT = 64 * 1024 * 1024
+# Longest tool lifetime in seconds; MacOSMemory refuses longer timeouts up front.
+MAX_TIMEOUT = 3600.0
 _HEX_DIGITS = re.compile(r"[0-9A-Fa-f]+")
 # Quartus 25.1 device names for qualified parts; other parts use a generic label.
 _DEVICE_NAMES = {0x02B050DD: "5CE(BA4|FA4)"}
@@ -536,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         timeout = float(args[0])
-        if not 0 < timeout <= 3600:
+        if not 0 < timeout <= MAX_TIMEOUT:
             raise ValueError
     except ValueError:
         print("Invalid memory tool timeout.")

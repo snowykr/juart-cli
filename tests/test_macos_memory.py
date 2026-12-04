@@ -70,6 +70,22 @@ def test_missing_embedded_tcl_rejects_during_preflight(scripts, monkeypatch, tmp
     assert runner._prepared is None and runner._snapshot is None and not runner.busy
 
 
+def test_timeout_contract_matches_the_tool_child(scripts):
+    from juart.backends import _macos_memory as tool
+
+    assert memory.MacOSMemory.MAX_TIMEOUT == tool.MAX_TIMEOUT
+    assert memory.MacOSMemory(str(scripts), timeout=tool.MAX_TIMEOUT).timeout == 3600.0
+    with pytest.raises(ValueError, match="at most 3600 seconds on macOS"):
+        memory.MacOSMemory(str(scripts), timeout=3600.5)
+    with pytest.raises(ValueError, match="finite and positive"):
+        memory.MacOSMemory(str(scripts), timeout=float("inf"))
+
+
+def test_runner_names_keep_the_quartus_wording():
+    assert memory.QuartusMemory.TOOL_NAME == "Quartus memory tool"
+    assert memory.MacOSMemory.TOOL_NAME == "memory tool"
+
+
 def test_native_runner_requires_macos(scripts, monkeypatch):
     monkeypatch.setattr(memory.platform, "system", lambda: "Linux")
     with pytest.raises(TransportError, match="requires macOS"):

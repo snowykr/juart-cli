@@ -1013,6 +1013,7 @@ async def test_memory_connected_order_pinned_target_and_exact_editor_retention(
     assert session.history == history
     assert "fake memory output" in messages
     assert any("restoring the original UART target" in message for message in messages)
+    assert f"Memory {operation}: running memory tool." in messages
 
 
 async def test_memory_initially_disconnected_never_connects(memory_env):
@@ -1543,3 +1544,15 @@ async def test_memory_help_lists_canonical_commands_and_aliases(memory_env):
     assert (await session.execute("help")).ok
     for name in (":mset", ":memeset", ":mget", ":memget"):
         assert name in messages[-1]
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected"), [("Quartus memory tool", "Quartus memory tool"), (None, "memory tool")]
+)
+async def test_memory_notice_names_the_runner_tool(memory_env, tool, expected):
+    session, _, memory, messages = memory_env
+    if tool is not None:
+        memory.TOOL_NAME = tool  # QuartusMemory keeps the Windows/Linux wording
+    await session.connect()
+    assert (await session.execute(':memget ram "dump.mif"')).ok
+    assert f"Memory memget: running {expected}." in messages
