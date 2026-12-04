@@ -55,6 +55,14 @@ unset ::juart_native::command
 proc ::exit {{status 0}} {
     ::juart_native::exit $status
 }
+# quartus_stp exits 0 for "qexit -success" and 3 for "qexit -error".
+proc ::qexit {{option -success}} {
+    switch -- $option {
+        -success { ::juart_native::exit 0 }
+        -error { ::juart_native::exit 3 }
+        default { return -code error "qexit: unsupported option $option" }
+    }
+}
 fconfigure stdout -buffering line
 fconfigure stderr -buffering line
 """

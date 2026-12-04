@@ -111,7 +111,7 @@ def test_guard_rejections_never_touch_memory_data(
     dmem = SimMemory("DMEM", 32, 256)
     hardware = Hardware(dmem, cables=cables)
     status = hardware.run(SCRIPTS / "memset.tcl", instance, str(source), cable, device)
-    assert status == 1
+    assert status == 3
     assert message in capfd.readouterr().err
     assert not data_scans(dmem)
     assert dmem.words == [0] * 256
@@ -121,7 +121,7 @@ def test_duplicate_names_are_rejected_by_the_guard(tmp_path, capfd):
     first, second = SimMemory("DMEM", 32, 8), SimMemory("DMEM", 32, 8, instance=1)
     hardware = Hardware(first, second)
     output = tmp_path / "dump.mif"
-    assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", str(output), CABLE, "1") == 1
+    assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", str(output), CABLE, "1") == 3
     assert not output.exists()
     assert not data_scans(first) and not data_scans(second)
 
@@ -130,7 +130,7 @@ def test_memset_rejects_geometry_mismatch_before_writing(tmp_path, capfd):
     source = tmp_path / "input.mif"
     source.write_bytes(_memfile.serialize([1] * 256, ".mif", 16))
     dmem = SimMemory("DMEM", 32, 256)
-    assert Hardware(dmem).run(SCRIPTS / "memset.tcl", "DMEM", str(source), CABLE, "1") == 1
+    assert Hardware(dmem).run(SCRIPTS / "memset.tcl", "DMEM", str(source), CABLE, "1") == 3
     assert "configuration does not match" in capfd.readouterr().err
     assert not data_scans(dmem)
 
@@ -231,6 +231,15 @@ def test_command_errors_are_tcl_errors_with_quartus_wording(tmp_path, body, mess
     assert not [scan for scan in node.scans if scan[0] == 4]
 
 
+@pytest.mark.parametrize(("option", "status"), [("-success", 0), ("-error", 3), ("", 0)])
+def test_qexit_matches_quartus_exit_codes(tmp_path, capfd, option, status):
+    script = custom(tmp_path, f"puts before\nqexit {option}\nputs unreachable\n")
+    hardware = Hardware(SimMemory("DMEM", 32, 8))
+    assert hardware.run(script, "DMEM", "x.mif", CABLE, "1") == status
+    out = capfd.readouterr().out
+    assert "before" in out and "unreachable" not in out
+
+
 def test_script_exit_status_is_the_tool_status(tmp_path):
     script = custom(tmp_path, "exit 7\nputs unreachable\n")
     assert Hardware(SimMemory("DMEM", 32, 8)).run(script, "DMEM", "x.mif", CABLE, "1") == 7
@@ -248,7 +257,7 @@ def test_failed_write_reports_partial_progress(tmp_path, capfd):
         return original(bits, value)
 
     dmem.dr = failing
-    assert Hardware(dmem).run(SCRIPTS / "memset.tcl", "DMEM", str(source), CABLE, "1") == 1
+    assert Hardware(dmem).run(SCRIPTS / "memset.tcl", "DMEM", str(source), CABLE, "1") == 3
     err = capfd.readouterr().err
     assert "stopped after" in err and "partially modified" in err
     assert dmem.words[:5] == [0, 1, 2, 3, 4] and dmem.words[5:] == [0] * 251
@@ -260,7 +269,7 @@ def test_expired_tool_deadline_stops_before_data_scans(tmp_path, capfd):
     status = hardware.run(
         SCRIPTS / "memget.tcl", "DMEM", str(tmp_path / "d.mif"), CABLE, "1", timeout=1e-9
     )
-    assert status == 1
+    assert status == 3
     assert not data_scans(dmem)
 
 
