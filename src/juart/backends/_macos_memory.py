@@ -334,13 +334,12 @@ class Native:
         start = _integer(str(parsed["start_address"]), "-start_address")
         count = _integer(str(parsed["word_count"]), "-word_count")
         instance, words = self._read_words(parsed, start, count)
-        value = 0
-        for word in reversed(words):
-            value = (value << instance.width) | word
-        bits = instance.width * count
+        width = instance.width
+        # Highest address first, MSB first; joined in linear time (no big-integer shifts).
+        content = "".join(format(word, f"0{width}b") for word in reversed(words))
         if parsed.get("content_in_hex"):
-            return format(value, "0{}X".format((bits + 3) // 4))
-        return format(value, "0{}b".format(bits))
+            return format(int(content, 2), "0{}X".format((len(content) + 3) // 4))
+        return content
 
     def write_content_to_memory(self, *arguments: str):
         parsed = _options(
@@ -353,27 +352,33 @@ class Native:
         start = _integer(str(parsed["start_address"]), "-start_address")
         count = _integer(str(parsed["word_count"]), "-word_count")
         _, instance = self._instance(parsed["instance_index"])
-        bits = instance.width * count
+        width = instance.width
+        bits = width * count
         content = str(parsed["content"])
         mismatch = ToolError(
             "Data specified in the string does not match the number of bits to update the "
             "memory of the specified number of words."
         )
-        try:
-            if parsed.get("content_in_hex"):
-                if len(content) != (bits + 3) // 4 or not _HEX_DIGITS.fullmatch(content):
-                    raise mismatch
-                value = int(content, 16)
-            else:
-                if len(content) != bits or set(content) - {"0", "1"}:
-                    raise mismatch
-                value = int(content, 2)
-        except ValueError:
-            raise mismatch from None
-        if count == 0 or value >> bits:
+        hexadecimal = parsed.get("content_in_hex")
+        if hexadecimal:
+            if len(content) != (bits + 3) // 4 or not _HEX_DIGITS.fullmatch(content):
+                raise mismatch
+        elif len(content) != bits or set(content) - {"0", "1"}:
             raise mismatch
-        mask = (1 << instance.width) - 1
-        words = [(value >> (instance.width * index)) & mask for index in range(count)]
+        if count == 0:
+            raise mismatch
+        # Refuse an out-of-range request before building any word list from it.
+        ismce.MemoryNodeAccess._range(instance, start, count)
+        if hexadecimal:
+            value = int(content, 16)
+            if value >> bits:
+                raise mismatch
+            content = format(value, f"0{bits}b")
+        # Address start + index holds the index-th width-bit group from the right.
+        words = [
+            int(content[bits - width * (index + 1) : bits - width * index], 2)
+            for index in range(count)
+        ]
         return self._write_words(parsed, start, words)
 
     def save_content_from_memory_to_file(self, *arguments: str):

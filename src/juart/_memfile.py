@@ -356,7 +356,12 @@ class _MifParser:
             first = last = self._address(first_text, address_radix, line)
             is_range = False
         self._expect(":", "after the address")
+        # Every value is validated and counted, but only values that can land in the
+        # instance are kept: a list longer than the rest of the instance never wraps
+        # within it, so the kept prefix decides every word that is used.
         values: list[int] = []
+        total = 0
+        keep = max(0, len(memory.words) - first)
         while True:
             kind, text, value_line = self._next()
             if kind == "punct" and text == ";":
@@ -366,28 +371,31 @@ class _MifParser:
                 raise MemoryFileError(
                     f"MIF line {value_line}: expected a value or ';', got {found}"
                 )
-            values.append(self._value(text, data_radix, value_line))
-            if len(values) > self._depth:
+            value = self._value(text, data_radix, value_line)
+            total += 1
+            if total <= keep:
+                values.append(value)
+            if total > self._depth:
                 raise MemoryFileError(f"MIF line {line}: more values than the memory depth")
-        if not values:
+        if not total:
             raise MemoryFileError(f"MIF line {line}: address {first_text} has no value")
         where = f"MIF line {line}"
         if is_range:
             count = last - first + 1
-            if len(values) > count:
+            if total > count:
                 # Not observed in Quartus; refuse rather than guess which values apply.
                 raise MemoryFileError(
-                    f"{where}: {len(values)} values for an address range of {count} words"
+                    f"{where}: {total} values for an address range of {count} words"
                 )
             # Quartus repeats a value list cyclically over the range.
             memory.store(first, values, count, where)
             return
-        if first + len(values) > self._depth:
+        if first + total > self._depth:
             raise MemoryFileError(
-                f"{where}: {len(values)} values from address {first_text} run past "
+                f"{where}: {total} values from address {first_text} run past "
                 f"the memory depth {self._depth}"
             )
-        memory.store(first, values, len(values), where)
+        memory.store(first, values, total, where)
 
     def _address(self, text: str, radix: str, line: int) -> int:
         if radix == "DEC" and text.startswith("-"):

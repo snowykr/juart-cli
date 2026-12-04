@@ -486,3 +486,49 @@ def test_geometry_limit_admits_the_largest_dump_that_fits(monkeypatch, tmp_path,
     larger = SimMemory("AB", 8, 17, words=[0] * 17)
     assert Hardware(larger).run(SCRIPTS / "memget.tcl", "AB", str(output), CABLE, "1") == 3
     assert not data_scans(larger)
+
+
+def test_write_range_is_refused_before_converting_the_content(tmp_path, capfd):
+    import tracemalloc
+
+    node = SimMemory("AB", 32, 16, words=list(range(16)))
+    count = 1 << 18
+    body = _edit(
+        f"set c [string repeat 0123ABCD {count}]\n"
+        f"if {{[catch {{write_content_to_memory -instance_index 0 -start_address 0 "
+        f'-word_count {count} -content $c -content_in_hex}} m]}} {{ puts "ERR<$m>" }}\n'
+    )
+    script = custom(tmp_path, body)
+    tracemalloc.start()
+    try:
+        assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 0
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert "ERR<ERROR: The specified word count and the starting address exceed" in (
+        capfd.readouterr().out
+    )
+    # Only the script's own content string reaches Python; no word list is built.
+    assert peak < 3 * 8 * count
+    assert not data_scans(node) and node.words == list(range(16))
+
+
+def test_content_strings_round_trip_in_both_radixes(tmp_path, capfd):
+    words = [(index * 0x9E3779B1) & 0x7F for index in range(48)]
+    node = SimMemory("AB", 7, 48, words=words)
+    body = _edit(
+        "set b [read_content_from_memory -instance_index 0 -start_address 0 -word_count 48]\n"
+        "set h [read_content_from_memory -instance_index 0 -start_address 0 -word_count 48 "
+        "-content_in_hex]\n"
+        "write_content_to_memory -instance_index 0 -start_address 0 -word_count 48 "
+        "-content $h -content_in_hex\n"
+        "write_content_to_memory -instance_index 0 -start_address 0 -word_count 48 -content $b\n"
+        'puts "B<$b>"\nputs "H<$h>"\n'
+    )
+    assert Hardware(node).run(custom(tmp_path, body), "AB", "x.mif", CABLE, "1") == 0
+    out = capfd.readouterr().out
+    binary = out.split("B<", 1)[1].split(">", 1)[0]
+    expected = "".join(format(word, "07b") for word in reversed(words))
+    assert binary == expected
+    assert out.split("H<", 1)[1].split(">", 1)[0] == format(int(expected, 2), "084X")
+    assert node.words == words
