@@ -119,6 +119,29 @@ async def test_real_tool_publishes_memget_output_and_streams_text(state, scripts
 
 
 @darwin
+async def test_real_tool_dump_over_the_publication_limit_is_not_published(
+    state, scripts, tmp_path, monkeypatch
+):
+    # A custom script can write any file through Tcl; publication still bounds it.
+    monkeypatch.setattr(memory.MacOSMemory, "_PUBLISH_LIMIT", 4)
+    body = "set f [open $filename w]\nputs -nonewline $f DATA+\nclose $f\n"
+    runner = GuardedRunner(str(scripts), guard(tmp_path, body))
+    destination = tmp_path / "dump.mif"
+    request = runner.prepare("memget", "DMEM", str(destination))
+    with pytest.raises(TransportError, match="exceeds the 4-byte limit; nothing was published"):
+        await runner.run(request, Target(CABLE, 1, None), lambda text: None)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".juart-memory-*"))
+    assert not runner.busy
+    assert lease_is_free(state)
+
+
+def test_publication_limit_applies_only_to_the_macos_tool():
+    assert memory.MacOSMemory._PUBLISH_LIMIT == 64 * 1024 * 1024
+    assert memory.QuartusMemory._PUBLISH_LIMIT is None
+
+
+@darwin
 async def test_real_tool_exit_status_is_a_memory_failure(state, scripts, tmp_path):
     runner = GuardedRunner(str(scripts), guard(tmp_path, 'puts stderr "refused"\nexit 3\n'))
     request = runner.prepare("memget", "DMEM", str(tmp_path / "dump.mif"))
@@ -250,3 +273,72 @@ def test_tool_watchdog_stops_a_busy_tcl_loop(tmp_path):
         process.kill()
         process.stdin.close()
         os.close(lease)
+
+
+_KILLED_OWNER = r"""
+import asyncio, sys
+from juart import memory
+from juart.backends.base import Target
+
+scripts, guard, destination, cable = sys.argv[1:]
+
+
+class Runner(memory.MacOSMemory):
+    def _command(self, request, filename, target):
+        argv, env = super()._command(request, filename, target)
+        argv[2] = guard
+        return argv, env
+
+
+async def main():
+    runner = Runner(scripts)
+    request = runner.prepare("memget", "DMEM", destination)
+    await runner.run(request, Target(cable, 1, None), lambda text: print(text, flush=True))
+
+
+asyncio.run(main())
+"""
+
+
+@darwin
+def test_killed_owner_leaves_a_record_that_blocks_until_recovery(monkeypatch, scripts, tmp_path):
+    # A real CLI-side owner is killed while its tool runs, so nothing in-process can
+    # report the outcome; the next juart must learn that memory state is unknown.
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg))
+    monkeypatch.setattr(ownership, "state_directory", lambda: xdg / "juart")
+    script = guard(tmp_path, 'puts "tool running"\nflush stdout\nafter 60000\n')
+    owner = subprocess.Popen(
+        [sys.executable, "-c", _KILLED_OWNER, str(scripts), str(script)]
+        + [str(tmp_path / "dump.mif"), CABLE],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "XDG_STATE_HOME": str(xdg)},
+    )
+    try:
+        assert b"tool running" in owner.stdout.readline()
+        assert (xdg / "juart" / "memory.json").exists()
+        owner.kill()
+        owner.wait(timeout=5)
+        deadline = time.monotonic() + 10
+        while True:
+            # The orphaned tool sees EOF on stdin, exits and releases the lease.
+            try:
+                ownership.HardwareLease().acquire()
+            except TransportError as exc:
+                if "unreconciled memory journal" in str(exc):
+                    break
+                assert "in use" in str(exc) and time.monotonic() < deadline
+                time.sleep(0.05)
+            else:
+                pytest.fail("hardware access proceeded past an interrupted memory operation")
+        assert ownership.reconcile() == (
+            "Recovered an interrupted memory operation; its hardware result is unknown."
+        )
+        assert lease_is_free(xdg / "juart")
+        assert not (tmp_path / "dump.mif").exists()
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait(timeout=5)
+        owner.stdout.close()

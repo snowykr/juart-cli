@@ -3,6 +3,9 @@
 Only this process loads native libraries. Pipes and native USB buffers are finite
 additional storage, not part of the explicit application queue bounds below.
 Untimed enumeration/configuration/close calls require parent process containment.
+While the parent lives, its timeout-and-kill path provides it; once the parent is
+gone, a watcher thread ends this process (releasing the inherited hardware lease)
+even when a native call never returns.
 """
 
 import collections
@@ -12,6 +15,7 @@ import os
 import re
 import selectors
 import sys
+import threading
 import time
 from dataclasses import asdict
 
@@ -24,6 +28,11 @@ TX_LIMIT = 4096
 OUTPUT_LIMIT = 32768
 CONTROL_RESERVE = 4096
 CONTROL_LIMIT = 16
+# Environment variable naming the PID that launched this worker.
+PARENT_ENV = "JUART_WORKER_PARENT"
+# After the parent dies, time left for the orderly EOF path and native close.
+ORPHAN_GRACE = 5.0
+ORPHANED_STATUS = 126
 _HEX = re.compile(r"(?:[0-9a-f]{2})*\Z")
 _CABLE = re.compile(r"usbblaster:([0-9a-f]{4}):([0-9]+):([0-9]+):(-|(?:[0-9a-f]{2})+)\Z")
 
@@ -513,7 +522,28 @@ class Worker:
                 self.engine.close()
 
 
+def _expected_parent():
+    try:
+        return int(os.environ[PARENT_ENV])
+    except (KeyError, ValueError):
+        return os.getppid()
+
+
+def _watch_parent(parent, grace=ORPHAN_GRACE, interval=0.2):
+    """End the process soon after its parent is gone, whatever the main thread does.
+
+    A thread, not a signal handler, so it runs while the main thread is blocked in a
+    native call. A parent that died before this check started is detected too, since
+    the expected parent comes from the launcher rather than from getppid().
+    """
+    while os.getppid() == parent:
+        time.sleep(interval)
+    time.sleep(grace)
+    os._exit(ORPHANED_STATUS)
+
+
 def main():
+    threading.Thread(target=_watch_parent, args=(_expected_parent(),), daemon=True).start()
     # Reserve a protocol-only descriptor before any native code can print.
     output = os.dup(sys.stdout.fileno())
     os.set_inheritable(output, False)

@@ -15,6 +15,7 @@ from ._macos_worker import (
     _HEX,
     CONTROL_LIMIT,
     LINE_LIMIT,
+    PARENT_ENV,
     TX_LIMIT,
     VERSION,
     WINDOW,
@@ -183,6 +184,7 @@ class MacOSTransport:
         self._lease.acquire()
         env = os.environ.copy()
         env["JUART_RUN_HARDWARE"] = "0"
+        env[PARENT_ENV] = str(os.getpid())
         argv, kwargs = self._lease.launch_worker(env, module="juart.backends._macos_worker")
         self._worker_spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(

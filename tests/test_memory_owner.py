@@ -319,6 +319,95 @@ def test_unsupported_platform_preserves_native_recovery_record(journal, monkeypa
     owner.finish()
 
 
+def test_macos_tool_owner_records_the_operation_until_finish(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    record = ownership._read(path)
+    assert (record["platform"], record["owner"], record["child"], record["phase"]) == (
+        "darwin",
+        None,
+        None,
+        "acquired",
+    )
+    # The record precedes any launch, so a child can never write without it.
+    owner.launch(["juart.backends._macos_memory", "1"], {})
+    process = SimpleNamespace(returncode=None, pid=1, kill=lambda: None)
+    owner.spawned(process)
+    with pytest.raises(TransportError, match="waited/reaped"):
+        owner.finish()
+    assert ownership._read(path) == record and locked
+    process.returncode = 0
+    owner.finish()
+    assert not path.exists() and not locked
+
+
+def test_macos_owner_death_blocks_hardware_until_recovery_reports_unknown(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    with pytest.raises(TransportError, match="in use"):
+        ownership.reconcile()  # the live owner still holds the lease
+    assert path.exists()
+    owner._lease._lease.close()  # the owner dies: its descriptor closes without finish()
+    with pytest.raises(TransportError, match="unreconciled memory journal"):
+        ownership.HardwareLease().acquire()
+    with pytest.raises(TransportError, match="unreconciled memory journal"):
+        ownership.LeasedToolOwner().acquire()
+    assert ownership.reconcile() == (
+        "Recovered an interrupted memory operation; its hardware result is unknown."
+    )
+    assert not path.exists() and not locked
+    assert ownership.reconcile() is None
+    lease = ownership.HardwareLease()
+    lease.acquire()
+    lease.close()
+
+
+def test_macos_record_is_not_recovered_on_another_platform(journal, monkeypatch):
+    path, _, _ = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    owner._lease._lease.close()
+    record = path.read_bytes()
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    with pytest.raises(TransportError, match="another platform"):
+        ownership.reconcile()
+    with pytest.raises(TransportError, match="unreconciled memory journal"):
+        ownership.MemoryOwner().acquire()
+    assert path.read_bytes() == record
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"owner": {"pid": 123, "start": "456", "boot": ""}},
+        {"child": {"pid": 123, "start": "456", "boot": ""}},
+        {"phase": "running"},
+        {"job": "Global\\juart-memory-x"},
+    ],
+)
+def test_macos_record_with_process_evidence_is_invalid(journal, change):
+    path, _, _ = journal
+    record = {
+        "version": 1,
+        "platform": "darwin",
+        "operation": "8d6f2f7e-4a36-4c1e-9f55-0d8f6b0a7a11",
+        "owner": None,
+        "child": None,
+        "phase": "acquired",
+        "job": None,
+    }
+    ownership._validate(record)
+    path.write_text(json.dumps({**record, **change}))
+    with pytest.raises(TransportError, match="journal is invalid"):
+        ownership.reconcile()
+    assert path.exists()
+
+
 def test_acquire_journals_before_launch_and_serializes_hardware(journal):
     path, _, locked = journal
     owner = ownership.MemoryOwner()

@@ -381,3 +381,112 @@ def test_darwin_dirty_journal_blocks_hardware_without_recovery(tmp_path, monkeyp
         with pytest.raises(TransportError, match="journal"):
             action()
         assert path.read_bytes() == contents
+
+
+# Appended to a disposable copy of the real worker: the production main() and its
+# parent watcher run, but the scheduler blocks in a native call that never returns.
+_BLOCKED_RUN = r"""
+
+def _blocked_run(self):
+    import ctypes
+    Path_ = __import__("pathlib").Path
+    Path_(os.environ["JUART_TEST_MARKER"]).write_text(str(os.getpid()))
+    ctypes.CDLL(None).sleep(3600)  # releases the GIL, like a stuck libusb call
+
+
+Worker.run = _blocked_run
+"""
+
+_BLOCKED_OWNER = r"""
+import json, os, subprocess, sys
+from pathlib import Path
+from juart._memory_owner import HardwareLease
+from juart.backends._macos_worker import PARENT_ENV
+state, bootstrap = sys.argv[1:]
+lease = HardwareLease(Path(state))
+lease.acquire()
+env = dict(os.environ)
+env[PARENT_ENV] = str(os.getpid())
+argv, kwargs = lease.launch_worker(env, module="juart.backends._macos_worker")
+argv[3] = bootstrap
+process = subprocess.Popen(
+    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs
+)
+lease.spawned(process)
+print(json.dumps({"owner": os.getpid(), "worker": process.pid}), flush=True)
+process.wait(timeout=60)
+lease.close()
+"""
+
+
+def test_darwin_orphaned_worker_blocked_in_native_code_releases_the_lease(tmp_path):
+    from juart.backends import _macos_worker as worker
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    path = state / "memory.json"
+    installed = tmp_path / "installed package" / "juart"
+    shutil.copytree(
+        Path(ownership.__file__).resolve().parent,
+        installed,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    module = installed / "backends" / "_macos_worker.py"
+    source = module.read_text()
+    marker_line = 'if __name__ == "__main__":'
+    assert source.count(marker_line) == 1
+    module.write_text(source.replace(marker_line, _BLOCKED_RUN + "\n\n" + marker_line))
+    marker = tmp_path / "blocked"
+    environment = {
+        **os.environ,
+        "JUART_RUN_HARDWARE": "0",
+        "JUART_TEST_MARKER": str(marker),
+        "PYTHONPATH": str(installed.parent),
+    }
+    owner = subprocess.Popen(
+        [sys.executable, "-c", _BLOCKED_OWNER, str(path), str(installed / "_bootstrap.py")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+    )
+    worker_pid = None
+    try:
+        started = json.loads(owner.stdout.readline())
+        worker_pid = started["worker"]
+        deadline = time.monotonic() + 10
+        while not marker.exists():
+            assert time.monotonic() < deadline, "worker never reached the native call"
+            time.sleep(0.01)
+        assert int(marker.read_text()) == worker_pid
+        assert not _global_available(path)
+        owner.kill()  # the CLI dies; its worker is stuck inside native code
+        owner.wait(timeout=5)
+        killed = time.monotonic()
+        while not _global_available(path):
+            # Without the watcher the worker would hold the lease for an hour.
+            assert time.monotonic() - killed < worker.ORPHAN_GRACE + 5, "lease stranded"
+            time.sleep(0.05)
+        assert time.monotonic() - killed >= worker.ORPHAN_GRACE - 0.5
+        with pytest.raises(ProcessLookupError):
+            for _ in range(100):
+                os.kill(worker_pid, 0)  # orphan reaped by launchd once it exits
+                time.sleep(0.05)
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait(timeout=5)
+        _close_streams(owner)
+        if worker_pid is not None:
+            try:
+                os.kill(worker_pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+def test_worker_expected_parent_comes_from_the_launcher(monkeypatch):
+    from juart.backends import _macos_worker as worker
+
+    monkeypatch.setenv(worker.PARENT_ENV, "4242")
+    assert worker._expected_parent() == 4242
+    monkeypatch.delenv(worker.PARENT_ENV)
+    assert worker._expected_parent() == os.getppid()
