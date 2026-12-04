@@ -1426,3 +1426,75 @@ def test_invalid_exchange_arguments_do_not_scan(data, capacity, error):
     with pytest.raises(error):
         link.exchange(data, capacity)
     assert not chain.calls
+
+
+@pytest.mark.parametrize("width", [1, 2, 7, 8, 32, 40, 505])
+def test_batched_write_scans_equal_individual_scans_in_one_cable_write(width):
+    ids = [0x02B050DD, 0x031820DD, 0x020F40DD]
+    transport = TapTransport(ids)
+    chain = jtag.JtagChain(transport)
+    chain.ir_scan(2, 0x0C)
+    values = [(0x5A5A5A5A * (index + 3)) & ((1 << width) - 1) for index in range(40)]
+    before_calls, before_scans = len(transport.calls), len(transport.scans)
+    reports = []
+    assert chain.dr_write_many(2, width, values, reports.append) == len(values)
+    calls = transport.calls[before_calls:]
+    assert len(calls) <= 1 + 40 * (width + 8) // jtag.JtagChain._BATCH_BYTES
+    assert all(read_count == 0 for _, read_count in calls)
+    scans = transport.scans[before_scans:]
+    assert [TapTransport.pack(scan["in"]) for scan in scans] == [value << 1 for value in values]
+    assert all(scan["tms"] == [0] * (width + 1) + [1] for scan in scans)
+    assert reports[-1] == len(values) and reports == sorted(reports)
+    assert transport.state == "idle" and transport.tck == 0
+    # Later reads are unaffected by the batching state.
+    transport.data[1] = (9, 0x155)
+    assert chain.dr_scan(2, 9, 0) == 0x155
+
+
+def test_batched_write_flushes_in_bounded_writes_with_progress(monkeypatch):
+    monkeypatch.setattr(jtag.JtagChain, "_BATCH_BYTES", 64)
+    transport = TapTransport()
+    chain = jtag.JtagChain(transport)
+    chain.ir_scan(1, 0x0C)
+    before = len(transport.calls)
+    reports = []
+    assert chain.dr_write_many(1, 32, list(range(50)), reports.append) == 50
+    writes = transport.calls[before:]
+    assert len(writes) == len(reports) > 3
+    assert reports == sorted(reports) and reports[-1] == 50
+    assert all(len(commands) < 64 + 64 for commands, _ in writes)
+
+
+def test_batched_write_failure_reports_only_completed_cable_writes(monkeypatch):
+    monkeypatch.setattr(jtag.JtagChain, "_BATCH_BYTES", 64)
+    transport = TapTransport()
+    chain = jtag.JtagChain(transport)
+    chain.ir_scan(1, 0x0C)
+    original = transport.exchange
+    writes = []
+
+    def failing(commands, read_count):
+        writes.append(read_count)
+        if len(writes) == 3:
+            raise OSError("cable unplugged")
+        return original(commands, read_count)
+
+    transport.exchange = failing
+    reports = []
+    with pytest.raises(OSError, match="unplugged"):
+        chain.dr_write_many(1, 32, list(range(50)), reports.append)
+    assert len(reports) == 2 and reports[-1] < 50
+    assert chain._queue is None
+
+
+def test_batched_write_validates_before_any_command():
+    transport = TapTransport()
+    chain = jtag.JtagChain(transport)
+    count = len(transport.calls)
+    with pytest.raises(jtag.JtagError, match="requires ir_scan"):
+        chain.dr_write_many(1, 8, [1])
+    chain.ir_scan(1, 0x0C)
+    count = len(transport.calls)
+    with pytest.raises(ValueError):
+        chain.dr_write_many(1, 8, [1, 256])
+    assert len(transport.calls) == count

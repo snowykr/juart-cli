@@ -32,9 +32,12 @@ class JtagChain:
     _BASE = 0x2C  # Output enable, nCE, nCS; never assert programming pins.
     _MAX_DEVICES = 16
     _IR_BITS = 10
+    # Queued command bytes per cable write in dr_write_many.
+    _BATCH_BYTES = 16384
 
     def __init__(self, transport):
         self.transport = transport
+        self._queue = None
         self.devices = []
         self.ir_lengths = []
         self._selected = None
@@ -59,6 +62,12 @@ class JtagChain:
         self.ir_lengths = [self._IR_BITS] * len(self.devices)
 
     def _exchange(self, commands, read_count):
+        if self._queue is not None:
+            # Write-only batching (dr_write_many): no reply is expected or read.
+            if read_count:
+                raise JtagError("Internal error: TDO read requested during a batched write")
+            self._queue.extend(commands)
+            return b""
         result = self.transport.exchange(bytes(commands), read_count)
         if not isinstance(result, bytes) or len(result) != read_count:
             raise JtagError("USB-Blaster returned an incomplete scan response")
@@ -180,6 +189,46 @@ class JtagChain:
         self._tms((1, 1, 0, 0))
         self._shift(total, instruction)
         self._selected = device_nr
+
+    def dr_write_many(self, device_nr, bits, values, progress=None):
+        """Scan each value through the selected data register without sampling TDO.
+
+        The TMS/TDI command stream is identical to one ``dr_scan`` per value; it is
+        queued and handed to the cable in large writes instead of one round trip per
+        scan. ``progress(count)`` receives the number of values whose commands were
+        fully written; the return value is that count after the last write.
+        """
+        index = self._device(device_nr)
+        values = list(values)
+        for value in values:
+            self._value(bits, value)
+        if self._selected != device_nr:
+            raise JtagError("dr_write_many requires ir_scan for the same device after reset")
+        queue = bytearray()
+        queued = sent = 0
+
+        def flush():
+            nonlocal sent
+            self._queue = None
+            self.transport.exchange(bytes(queue), 0)
+            queue.clear()
+            sent = queued
+            if progress is not None:
+                progress(sent)
+
+        try:
+            for value in values:
+                self._queue = queue
+                self._tms((1, 0, 0))
+                self._shift(bits + len(self.devices) - 1, value << index)
+                queued += 1
+                if len(queue) >= self._BATCH_BYTES:
+                    flush()
+            if queue:
+                flush()
+        finally:
+            self._queue = None
+        return sent
 
     def dr_scan(self, device_nr, bits, value):
         """Scan selected data register with one BYPASS bit per other TAP.
