@@ -406,6 +406,7 @@ def test_macos_record_with_process_evidence_is_invalid(journal, change):
     }
     ownership._validate(record)
     path.write_text(json.dumps({**record, **change}))
+    path.chmod(0o600)  # independent of the umask: only the contents are invalid
     with pytest.raises(TransportError, match="journal is invalid"):
         ownership.reconcile()
     assert path.exists()
