@@ -794,12 +794,94 @@ def test_rejects_oversized_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _memfile.MAX_DEPTH == 1 << 24
     assert _memfile.MAX_WIDTH == 4096
     assert _memfile.MAX_WORD_WRITES == 67_108_864  # documented in the user guides
+    # Beyond the instance, assignments still count against the write ceiling.
+    with pytest.raises(MemoryFileError, match="more than 67108864 words"):
+        parse(
+            mif("\n".join(["[0..FFFFFF] : 0;"] * 5), 1, 1 << 24),
+            ".mif",
+            1,
+            4,
+        )
 
 
 def test_word_write_budget_bounds_repeated_range_fills(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_memfile, "MAX_WORD_WRITES", 20)
     parse(mif("[0..7] : 1;\n[0..7] : 2;"), ".mif", 32, 8)
     mif_error(mif("[0..7] : 1;\n[0..7] : 2;\n[0..7] : 3;"), "line 8: .*more than 20 words")
+
+
+@pytest.mark.parametrize("suffix", [".mif", ".hex"])
+@pytest.mark.parametrize(
+    ("width", "depth"),
+    [(1, 1), (1, 17), (2, 256), (7, 100), (8, 0x10000), (8, 0x10001), (32, 300), (40, 3)],
+)
+def test_dump_bound_is_the_exact_worst_case(suffix: str, width: int, depth: int) -> None:
+    # Alternating words never collapse into ranges: the longest dump of this geometry.
+    words = [index % 2 for index in range(depth)]
+    assert len(serialize(words, suffix, width)) == _memfile.dump_bound(width, depth, suffix)
+    collapsed = serialize([0] * depth, suffix, width)
+    assert len(collapsed) <= _memfile.dump_bound(width, depth, suffix)
+
+
+def test_serialize_refuses_a_geometry_that_could_exceed_the_file_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound = _memfile.dump_bound(32, 64, ".mif")
+    monkeypatch.setattr(_memfile, "MAX_FILE_BYTES", bound)
+    assert parse(serialize([1] * 64, ".mif", 32), ".mif", 32, 64) == [1] * 64
+    with pytest.raises(MemoryFileError, match=r"\.mif dump of 65 words of 32 bits can reach"):
+        serialize([1] * 65, ".mif", 32)
+    # Refused from the geometry alone, even for contents that would collapse to a few lines.
+    with pytest.raises(MemoryFileError, match="limit is"):
+        _memfile.check_dump_size(32, 65, ".mif")
+    _memfile.check_dump_size(32, 64, ".mif")
+
+
+def test_largest_supported_geometries_fit_or_are_refused_by_size() -> None:
+    _memfile.check_dump_size(32, 1 << 20, ".mif")
+    _memfile.check_dump_size(32, 1 << 20, ".hex")
+    with pytest.raises(MemoryFileError, match="limit is 67108864 bytes"):
+        _memfile.check_dump_size(1, 1 << 24, ".mif")
+
+
+def _peak_bytes(function, *args) -> int:
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        function(*args)
+    except MemoryFileError:
+        pass
+    finally:
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    return peak
+
+
+def test_hex_lines_are_not_collected_into_a_list() -> None:
+    data = b"\n" * (1024 * 1024)
+    with pytest.raises(MemoryFileError, match="no end-of-file record"):
+        parse(data, ".hex", 8, 4)
+    # The decoded text is the only allocation that grows with the input; a list of
+    # every line would add at least 8 bytes per line.
+    assert _peak_bytes(parse, data, ".hex", 8, 4) < 2 * len(data)
+
+
+def test_mif_allocates_only_words_that_reach_the_instance() -> None:
+    text = (
+        "WIDTH=8;\nDEPTH=16777216;\nCONTENT BEGIN\n"
+        "[0..FFFFFF] : 5;\n[3..FFFFFF] : 1 2;\nFFFFF0 : 7;\nEND;\n"
+    ).encode("ascii")
+    assert parse(text, ".mif", 8, 6) == [5, 5, 5, 1, 2, 1]
+    # A list of 2**24 words alone would take 128 MiB.
+    assert _peak_bytes(parse, text, ".mif", 8, 6) < 1024 * 1024
+
+
+def test_cyclic_range_is_clipped_at_the_instance_depth() -> None:
+    text = mif("[2..9] : 1 2 3;", 8, 10)
+    assert parse(text, ".mif", 8, 10) == [0, 0, 1, 2, 3, 1, 2, 3, 1, 2]
+    assert parse(text, ".mif", 8, 4) == [0, 0, 1, 2]
+    assert parse(text, ".mif", 8, 12) == [0, 0, 1, 2, 3, 1, 2, 3, 1, 2, 0, 0]
 
 
 @pytest.mark.parametrize(("width", "depth"), [(0, 1), (4097, 1), (8, 0), (8, (1 << 24) + 1)])

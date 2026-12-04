@@ -31,8 +31,9 @@ counts each word it writes, so a file that rewrites the same addresses many time
 refused at that total even when its later assignments repeat earlier values.
 
 Intel HEX cannot carry words wider than :data:`MAX_HEX_WIDTH` bits (a record holds at
-most 255 data bytes), so ``.hex`` is refused for wider memories. ``serialize`` does not
-enforce :data:`MAX_FILE_BYTES`; a very large dump may exceed what ``parse`` accepts.
+most 255 data bytes), so ``.hex`` is refused for wider memories. ``serialize`` refuses a
+geometry whose dump could exceed :data:`MAX_FILE_BYTES` (see :func:`dump_bound`), so
+every dump it writes is one that ``parse`` accepts.
 """
 
 from __future__ import annotations
@@ -108,11 +109,51 @@ def parse(data: bytes, suffix: str, width: int, depth: int) -> list[int]:
     return _parse_hex(text, width, depth)
 
 
-def serialize(words: Sequence[int], suffix: str, width: int) -> bytes:
-    """Encode ``words`` (address 0 first) as a Quartus-style ``.mif`` or ``.hex`` dump."""
-    depth = len(words)
+def dump_bound(width: int, depth: int, suffix: str) -> int:
+    """Largest ``serialize`` output in bytes for any contents of this geometry."""
     _check_geometry(width, depth)
     kind = _check_suffix(suffix)
+    eol = len(_EOL)
+    if kind == ".mif":
+        # One line per word is the longest layout: a collapsed [a..b] line is shorter
+        # than the two or more single-word lines it replaces.
+        header = sum(len(line) + eol for line in _mif_header(width, depth))
+        line = len("\t") + _address_digits(depth) + len("  :   ") + width + len(";") + eol
+        return header + depth * line + len("END;") + eol
+    word_bytes = _check_hex_width(width)
+    records = depth * (1 + 2 * (word_bytes + 5) + eol)
+    extended = ((depth - 1) >> 16) * (1 + 2 * 7 + eol)
+    return records + extended + len(_HEX_EOF_RECORD) + eol
+
+
+def check_dump_size(width: int, depth: int, suffix: str | None = None) -> None:
+    """Refuse a geometry whose dump could exceed :data:`MAX_FILE_BYTES`.
+
+    ``suffix=None`` checks every format this width can use. The limit keeps every dump
+    readable by :func:`parse` and bounds the memory used to read and encode it, whatever
+    geometry a device reports.
+    """
+    if suffix is None:
+        suffixes = _SUFFIXES if width <= MAX_HEX_WIDTH else (".mif",)
+    else:
+        suffixes = (suffix,)
+    for kind in suffixes:
+        bound = dump_bound(width, depth, kind)
+        if bound > MAX_FILE_BYTES:
+            raise MemoryFileError(
+                f"a {kind} dump of {depth} words of {width} bits can reach {bound} bytes; "
+                f"the limit is {MAX_FILE_BYTES} bytes"
+            )
+
+
+def serialize(words: Sequence[int], suffix: str, width: int) -> bytes:
+    """Encode ``words`` (address 0 first) as a Quartus-style ``.mif`` or ``.hex`` dump.
+
+    Geometries whose dump could exceed :data:`MAX_FILE_BYTES` are refused up front.
+    """
+    depth = len(words)
+    kind = _check_suffix(suffix)
+    check_dump_size(width, depth, kind)
     limit = 1 << width
     for address, word in enumerate(words):
         if not isinstance(word, int) or isinstance(word, bool) or not 0 <= word < limit:
@@ -139,29 +180,33 @@ def _check_suffix(suffix: str) -> str:
 
 
 class _Memory:
-    """Destination words plus the single place that defines overlap semantics."""
+    """Destination words plus the single place that defines overlap semantics.
 
-    def __init__(self, depth: int) -> None:
-        self.words = [UNSPECIFIED_FILL] * depth
+    Only the first ``size`` words are kept (the words that reach the instance); an
+    assignment beyond them still counts against :data:`MAX_WORD_WRITES`.
+    """
+
+    def __init__(self, size: int) -> None:
+        self.words = [UNSPECIFIED_FILL] * size
         self._writes = 0
 
-    def store(self, first: int, values: Sequence[int] | int, count: int, where: str) -> None:
-        """Write ``count`` words from ``first``: a list, or one value repeated."""
+    def store(self, first: int, values: Sequence[int], count: int, where: str) -> None:
+        """Write ``count`` words from ``first``, repeating ``values`` cyclically."""
         self._writes += count
         if self._writes > MAX_WORD_WRITES:
             raise MemoryFileError(
                 f"{where}: the file's assignments write more than {MAX_WORD_WRITES} words "
                 "in total (overlapping assignments count every time)"
             )
-        _store(self.words, first, values, count)
-
-
-def _store(words: list[int], first: int, values: Sequence[int] | int, count: int) -> None:
-    # A later assignment to an address replaces an earlier one, as in Quartus.
-    if isinstance(values, int):
-        words[first : first + count] = [values] * count
-    else:
-        words[first : first + count] = values
+        kept = min(count, len(self.words) - first)
+        if kept <= 0:
+            return
+        # A later assignment to an address replaces an earlier one, as in Quartus.
+        if len(values) == 1:
+            self.words[first : first + kept] = [values[0]] * kept
+        else:
+            repeats = -(-kept // len(values))
+            self.words[first : first + kept] = (list(values) * repeats)[:kept]
 
 
 # ------------------------------------------------------------------------------ MIF
@@ -225,7 +270,8 @@ class _MifParser:
         address_radix = header["ADDRESS_RADIX"]
         data_radix = header["DATA_RADIX"]
         self._depth = int(header["DEPTH"])
-        memory = _Memory(self._depth)
+        # Words past the instance depth are never used, so they are never allocated.
+        memory = _Memory(min(self._depth, self._instance_depth))
         while True:
             kind, text, line = self._peek()
             if kind == "word" and text.upper() == "END":
@@ -328,17 +374,13 @@ class _MifParser:
         where = f"MIF line {line}"
         if is_range:
             count = last - first + 1
-            if len(values) == 1:
-                memory.store(first, values[0], count, where)
-            elif len(values) > count:
+            if len(values) > count:
                 # Not observed in Quartus; refuse rather than guess which values apply.
                 raise MemoryFileError(
                     f"{where}: {len(values)} values for an address range of {count} words"
                 )
-            else:
-                # Quartus repeats a value list cyclically over the range.
-                repeats = -(-count // len(values))
-                memory.store(first, (values * repeats)[:count], count, where)
+            # Quartus repeats a value list cyclically over the range.
+            memory.store(first, values, count, where)
             return
         if first + len(values) > self._depth:
             raise MemoryFileError(
@@ -388,10 +430,8 @@ def _address_digits(depth: int) -> int:
     return len(f"{depth:X}")
 
 
-def _serialize_mif(words: Sequence[int], width: int) -> bytes:
-    depth = len(words)
-    digits = _address_digits(depth)
-    lines = [
+def _mif_header(width: int, depth: int) -> list[str]:
+    return [
         DUMP_COMMENT,
         "",
         f"WIDTH={width};",
@@ -402,6 +442,16 @@ def _serialize_mif(words: Sequence[int], width: int) -> bytes:
         "",
         "CONTENT BEGIN",
     ]
+
+
+def _serialize_mif(words: Sequence[int], width: int) -> bytes:
+    depth = len(words)
+    digits = _address_digits(depth)
+    eol = _EOL.encode("ascii")
+    # One growing buffer; no list of lines or joined copy is kept alongside it.
+    output = bytearray()
+    for line in _mif_header(width, depth):
+        output += line.encode("ascii") + eol
     start = 0
     while start < depth:
         value = words[start]
@@ -413,10 +463,10 @@ def _serialize_mif(words: Sequence[int], width: int) -> bytes:
         else:
             address = f"{start:0{digits}X}"
             end = start
-        lines.append(f"\t{address}  :   {value:0{width}b};")
+        output += f"\t{address}  :   {value:0{width}b};".encode("ascii") + eol
         start = end + 1
-    lines.append("END;")
-    return (_EOL.join(lines) + _EOL).encode("ascii")
+    output += b"END;" + eol
+    return bytes(output)
 
 
 # ------------------------------------------------------------------------ Intel HEX
@@ -430,12 +480,20 @@ def _check_hex_width(width: int) -> int:
     return (width + 7) // 8
 
 
+def _lines(text: str) -> Iterator[str]:
+    """Yield lines one at a time, so no list of every line is ever built."""
+    start = 0
+    while (end := text.find("\n", start)) >= 0:
+        yield text[start:end]
+        start = end + 1
+    yield text[start:]
+
+
 def _parse_hex(text: str, width: int, depth: int) -> list[int]:
     word_bytes = _check_hex_width(width)
     memory = _Memory(depth)
     base = 0
-    lines = text.split("\n")
-    for number, raw in enumerate(lines, start=1):
+    for number, raw in enumerate(_lines(text), start=1):
         record = raw.strip(" \t\r")
         if not record:
             continue
@@ -493,12 +551,14 @@ def _hex_record(record_type: int, offset: int, body: bytes) -> str:
 
 def _serialize_hex(words: Sequence[int], width: int) -> bytes:
     word_bytes = _check_hex_width(width)
-    lines: list[str] = []
+    eol = _EOL.encode("ascii")
+    output = bytearray()
     upper = 0
     for address, word in enumerate(words):
         if address >> 16 != upper:
             upper = address >> 16
-            lines.append(_hex_record(0x04, 0, upper.to_bytes(2, "big")))
-        lines.append(_hex_record(0x00, address & 0xFFFF, word.to_bytes(word_bytes, "big")))
-    lines.append(_HEX_EOF_RECORD)
-    return (_EOL.join(lines) + _EOL).encode("ascii")
+            output += _hex_record(0x04, 0, upper.to_bytes(2, "big")).encode("ascii") + eol
+        record = _hex_record(0x00, address & 0xFFFF, word.to_bytes(word_bytes, "big"))
+        output += record.encode("ascii") + eol
+    output += _HEX_EOF_RECORD.encode("ascii") + eol
+    return bytes(output)
