@@ -214,7 +214,7 @@ macOS에서는 POSIX 경로를 지정합니다.
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다.
+macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다. macOS에서 `begin_memory_edit`는 해당 장치에서 가장 최근에 `get_editable_mem_instances`가 돌려준 목록과 다른 인스턴스를 거부합니다. 또 각 데이터 명령은 실행 전에 해당 메모리 노드의 정보를 다시 읽고(확인한 보드에서 약 50 ms), 편집 중에 인스턴스가 바뀌었으면 실행하지 않습니다.
 
 와일드카드 없이 유일하게 식별되는 메모리 인스턴스의 정확한 이름과 소문자 `.mif` 또는 `.hex` 확장자를 사용합니다. 상대 메모리 파일 경로는 현재 작업 디렉터리를 기준으로 해석하며 공백이 있는 경로는 따옴표로 감쌉니다. Windows 프로세스에 절대 경로를 전달할 때는 `/cygdrive/...`가 아닌 네이티브 Windows 경로(예: `"C:/work/memory files/input.mif"`)를 사용합니다.
 

@@ -97,7 +97,7 @@ macOS에서는 POSIX 경로를 지정합니다.
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다. 사용자 스크립트가 사용자 권한으로 실행되는 신뢰 대상 코드라는 점도 같습니다(SOP 4).
+macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다. macOS에서 `begin_memory_edit`는 해당 장치에서 가장 최근에 `get_editable_mem_instances`가 돌려준 목록과 다른 인스턴스를 거부합니다. 또 각 데이터 명령은 실행 전에 해당 메모리 노드의 정보를 다시 읽고(확인한 보드에서 약 50 ms), 편집 중에 인스턴스가 바뀌었으면 실행하지 않습니다. 사용자 스크립트가 사용자 권한으로 실행되는 신뢰 대상 코드라는 점도 같습니다(SOP 4).
 
 메모리 파일 인수는 **Python을 실행하는 OS의 네이티브 경로** 또는 해당 프로세스의 현재 작업 디렉터리 기준 상대 경로여야 합니다. Windows Python은 `/cygdrive/...` 파일 경로를 직접 사용할 수 없으므로 명령에 입력하기 전에 변환하세요. 공백이 있는 파일명이나 경로는 따옴표로 감싸세요. `--shell` 설정은 이 경로 규칙을 바꾸지 않습니다.
 

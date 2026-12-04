@@ -532,3 +532,68 @@ def test_content_strings_round_trip_in_both_radixes(tmp_path, capfd):
     assert binary == expected
     assert out.split("H<", 1)[1].split(">", 1)[0] == format(int(expected, 2), "084X")
     assert node.words == words
+
+
+def _run_with_hook(hardware, script, hook, *arguments):
+    # A Tcl command the script calls to change the simulated SLD topology mid-script.
+    native = hardware.native()
+    try:
+        runner = tool.Tool(native)
+        runner.tcl.createcommand("change_topology", hook)
+        return runner.run(str(GUARD), [str(script), *arguments])
+    finally:
+        native.close()
+
+
+def test_edit_refuses_instances_that_changed_since_they_were_listed(tmp_path, capfd):
+    first = SimMemory("AB", 8, 16, words=list(range(16)))
+    second = SimMemory("CD", 8, 16, instance=1, words=[7] * 16)
+    hardware = Hardware(first, second)
+
+    def swap():
+        # Another design: the two nodes now report each other's identity.
+        first.name, second.name = "CD", "AB"
+
+    body = (
+        "set listed [get_editable_mem_instances -hardware_name $cable -device_name $device]\n"
+        "change_topology\n"
+        "if {[catch {begin_memory_edit -hardware_name $cable -device_name $device} m]} "
+        '{ puts "ERR<$m>" }\n'
+    )
+    status = _run_with_hook(hardware, custom(tmp_path, body), swap, "AB", "x.mif", CABLE, "1")
+    assert status == 0
+    assert "ERR<ERROR: Editable memory instances changed since they were listed" in (
+        capfd.readouterr().out
+    )
+    assert not data_scans(first) and not data_scans(second)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "read_content_from_memory -instance_index 0 -start_address 0 -word_count 1",
+        "write_content_to_memory -instance_index 0 -start_address 0 -word_count 1 -content 00 "
+        "-content_in_hex",
+        "save_content_from_memory_to_file -instance_index 0 -mem_file_path $f -mem_file_type mif",
+        "update_content_to_memory_from_file -instance_index 0 -mem_file_path $f -mem_file_type mif",
+    ],
+)
+def test_data_command_refuses_a_node_that_changed_during_the_edit(tmp_path, capfd, command):
+    node = SimMemory("AB", 8, 16, words=list(range(16)))
+    source = tmp_path / "in.mif"
+    source.write_bytes(_memfile.serialize([0] * 16, ".mif", 8))
+
+    def change():
+        node.width = 16  # a different design at the same hub address
+
+    body = _edit(
+        f"set f {{{source}}}\n"
+        "change_topology\n"
+        f'if {{[catch {{{command}}} m]}} {{ puts "ERR<$m>" }}\n'
+    )
+    status = _run_with_hook(Hardware(node), custom(tmp_path, body), change, "AB", "x", CABLE, "1")
+    assert status == 0
+    assert "ERR<ERROR: Editable memory instance 0 changed during the memory edit sequence" in (
+        capfd.readouterr().out
+    )
+    assert not data_scans(node) and node.words == list(range(16))

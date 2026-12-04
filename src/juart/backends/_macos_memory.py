@@ -131,6 +131,9 @@ class Native:
         self._chain = None
         self._hardware: str | None = None
         self._edit: tuple[str, int, list[ismce.MemoryInstance]] | None = None
+        # The latest list get_editable_mem_instances returned per (hardware, device):
+        # an edit started on that device must see exactly the instances listed.
+        self._listed: dict[tuple[str, int], list[ismce.MemoryInstance]] = {}
 
     # Production hardware hooks -------------------------------------------------
     def _native_enumerate(self, deadline: float) -> list[str]:
@@ -221,7 +224,13 @@ class Native:
             raise ToolError("Memory operation deadline expired.")
         return number, instances
 
-    def _instance(self, value: str | bool) -> tuple[ismce.MemoryNodeAccess, ismce.MemoryInstance]:
+    def _instance(
+        self, value: str | bool, timeout: str | bool | None = None
+    ) -> tuple[ismce.MemoryNodeAccess, ismce.MemoryInstance]:
+        """Resolve an edit's instance and prove it is still the same node.
+
+        Called once per data command, before any data scan.
+        """
         if self._edit is None:
             raise ToolError("A memory edit sequence has not been started.")
         index = _integer(str(value), "-instance_index")
@@ -238,6 +247,14 @@ class Native:
             if len(chain.devices) < number or access.instances() != instances:
                 raise ToolError("Editable memory instances changed after reconnecting.")
         instance = instances[index]
+        if chain is previous:
+            # Re-read this node's description (one node, not a full scan): a changed SLD
+            # topology must never let a stale index reach a different memory.
+            self._command_deadline(timeout)
+            if access.describe(instance.node) != instance:
+                raise ToolError(
+                    f"Editable memory instance {index} changed during the memory edit sequence."
+                )
         try:
             # One bound, before any data scan, on every read, content string, parsed
             # file and dump a command can build from the device-reported geometry.
@@ -246,13 +263,19 @@ class Native:
             raise ToolError(f"The memory instance is too large for this tool: {exc}.") from None
         return access, instance
 
-    def _read_words(self, parsed, start: int, count: int) -> tuple[ismce.MemoryInstance, list[int]]:
-        access, instance = self._instance(parsed["instance_index"])
+    def _read_words(
+        self, parsed, start: int, count: int, resolved=None
+    ) -> tuple[ismce.MemoryInstance, list[int]]:
+        access, instance = resolved or self._instance(
+            parsed["instance_index"], parsed.get("timeout")
+        )
         deadline = self._command_deadline(parsed.get("timeout"))
         return instance, access.read(instance, start, count, deadline=deadline)
 
-    def _write_words(self, parsed, start: int, words: list[int]) -> int:
-        access, instance = self._instance(parsed["instance_index"])
+    def _write_words(self, parsed, start: int, words: list[int], resolved=None) -> int:
+        access, instance = resolved or self._instance(
+            parsed["instance_index"], parsed.get("timeout")
+        )
         deadline = self._command_deadline(parsed.get("timeout"))
         # Refusals before any data scan are plain errors, not partial writes.
         access.check_write(instance, start, words)
@@ -298,7 +321,8 @@ class Native:
                 "get_editable_mem_instances is called within a memory edit sequence for a "
                 "different device. End the memory edit first."
             )
-        _, instances = self._scan(hardware, device)
+        number, instances = self._scan(hardware, device)
+        self._listed[(hardware, number)] = instances
         return tuple(tuple(item.record()) for item in instances)
 
     def begin_memory_edit(self, *arguments: str):
@@ -315,6 +339,13 @@ class Native:
             )
         hardware = str(parsed["hardware_name"])
         number, instances = self._scan(hardware, str(parsed["device_name"]))
+        listed = self._listed.get((hardware, number))
+        if listed is not None and listed != instances:
+            # Indexes come from the listing (and the guard approved that listing).
+            raise ToolError(
+                "Editable memory instances changed since they were listed. List them again "
+                "before starting a memory edit."
+            )
         self._edit = (hardware, number, instances)
         return ""
 
@@ -353,7 +384,8 @@ class Native:
         )
         start = _integer(str(parsed["start_address"]), "-start_address")
         count = _integer(str(parsed["word_count"]), "-word_count")
-        _, instance = self._instance(parsed["instance_index"])
+        resolved = self._instance(parsed["instance_index"], parsed.get("timeout"))
+        instance = resolved[1]
         width = instance.width
         bits = width * count
         content = str(parsed["content"])
@@ -381,7 +413,7 @@ class Native:
             int(content[bits - width * (index + 1) : bits - width * index], 2)
             for index in range(count)
         ]
-        return self._write_words(parsed, start, words)
+        return self._write_words(parsed, start, words, resolved)
 
     def save_content_from_memory_to_file(self, *arguments: str):
         parsed = _options(
@@ -392,8 +424,9 @@ class Native:
             {"instance_index", "mem_file_path", "mem_file_type"},
         )
         suffix = self._suffix(parsed["mem_file_type"])
-        _, instance = self._instance(parsed["instance_index"])
-        _, words = self._read_words(parsed, 0, instance.depth)
+        resolved = self._instance(parsed["instance_index"], parsed.get("timeout"))
+        instance = resolved[1]
+        _, words = self._read_words(parsed, 0, instance.depth, resolved)
         data = _memfile.serialize(words, suffix, instance.width)
         try:
             Path(str(parsed["mem_file_path"])).write_bytes(data)
@@ -410,7 +443,8 @@ class Native:
             {"instance_index", "mem_file_path", "mem_file_type"},
         )
         suffix = self._suffix(parsed["mem_file_type"])
-        _, instance = self._instance(parsed["instance_index"])
+        resolved = self._instance(parsed["instance_index"], parsed.get("timeout"))
+        instance = resolved[1]
         try:
             with open(str(parsed["mem_file_path"]), "rb") as source:
                 data = source.read(_FILE_LIMIT + 1)
@@ -425,7 +459,7 @@ class Native:
                 "The specified memory file cannot be read because the content is corrupt or the "
                 f"configuration does not match the memory to be updated: {exc}"
             ) from exc
-        self._write_words(parsed, 0, words)
+        self._write_words(parsed, 0, words, resolved)
         return ""
 
     @staticmethod

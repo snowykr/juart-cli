@@ -97,7 +97,7 @@ macOS では POSIX パスを指定します。
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS のカスタムスクリプトでも、Quartus のインシステムメモリ用 Tcl コマンド `get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file`（`-timeout` オプションを含む）と `qexit -success` / `qexit -error`（`quartus_stp` と同じく終了ステータス 0 / 3）を同じように使えます。macOS で使えるのはこれらのコマンドだけで、その他の Quartus Tcl パッケージやコマンドはありません。カスタムスクリプトはユーザー権限で動作する信頼対象のコードである点も変わりません（SOP 4）。
+macOS のカスタムスクリプトでも、Quartus のインシステムメモリ用 Tcl コマンド `get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file`（`-timeout` オプションを含む）と `qexit -success` / `qexit -error`（`quartus_stp` と同じく終了ステータス 0 / 3）を同じように使えます。macOS で使えるのはこれらのコマンドだけで、その他の Quartus Tcl パッケージやコマンドはありません。macOS では、`begin_memory_edit` はそのデバイスで直近に `get_editable_mem_instances` が返した一覧と異なるインスタンスを拒否します。また各データコマンドは、実行前にそのメモリノードの記述を読み直し（確認したボードで約 50 ms）、編集中にインスタンスが変わっていれば実行しません。カスタムスクリプトはユーザー権限で動作する信頼対象のコードである点も変わりません（SOP 4）。
 
 メモリファイルの引数には、**Python を実行する OS のネイティブパス**またはそのプロセスのカレントディレクトリからの相対パスを使用します。Windows Python は `/cygdrive/...` のファイルパスを直接扱えないため、コマンドに入力する前に変換してください。空白を含むファイル名やパスは引用符で囲みます。`--shell` の設定でこのパス規則は変わりません。
 
