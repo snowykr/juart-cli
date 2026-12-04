@@ -223,10 +223,19 @@ class Native:
         if self._edit is None:
             raise ToolError("A memory edit sequence has not been started.")
         index = _integer(str(value), "-instance_index")
-        _, number, instances = self._edit
+        hardware, number, instances = self._edit
         if index >= len(instances):
             raise ToolError("The specified editable memory instance index is invalid.")
-        return ismce.MemoryNodeAccess(self._chain, number), instances[index]
+        previous = self._chain
+        chain = self._chain_for(hardware)
+        access = ismce.MemoryNodeAccess(chain, number)
+        if chain is not previous:
+            # Reconnected after a failed transfer: the edit stays valid only for the
+            # same device and memory instances.
+            self._command_deadline()
+            if len(chain.devices) < number or access.instances() != instances:
+                raise ToolError("Editable memory instances changed after reconnecting.")
+        return access, instances[index]
 
     def _read_words(self, parsed, start: int, count: int) -> tuple[ismce.MemoryInstance, list[int]]:
         access, instance = self._instance(parsed["instance_index"])

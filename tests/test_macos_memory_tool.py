@@ -396,3 +396,50 @@ def test_closed_cable_reconnects_on_the_next_command():
         assert hardware.connects == [CABLE, CABLE]
     finally:
         native.close()
+
+
+def test_closed_cable_reconnects_inside_an_edit_sequence(tmp_path):
+    class Closed:
+        _opened = False
+
+        def close(self):
+            pass
+
+    words = pattern(8, 16, 5)
+    hardware = Hardware(SimMemory("AB", 8, 16, words=words))
+    native = hardware.native()
+    try:
+        native.get_hardware_names()
+        device = native.get_device_names("-hardware_name", CABLE)[0]
+        native.begin_memory_edit("-hardware_name", CABLE, "-device_name", device)
+        native._transport = Closed()  # a -timeout expired mid-transfer
+        value = native.read_content_from_memory(
+            "-instance_index", "0", "-start_address", "0", "-word_count", "1", "-content_in_hex"
+        )
+        assert value == f"{words[0]:02X}"
+        assert hardware.connects == [CABLE, CABLE]
+        native.end_memory_edit()
+    finally:
+        native.close()
+
+
+def test_reconnect_refuses_changed_instances(tmp_path):
+    class Closed:
+        _opened = False
+
+        def close(self):
+            pass
+
+    hardware = Hardware(SimMemory("AB", 8, 16))
+    native = hardware.native()
+    try:
+        device = native.get_device_names("-hardware_name", CABLE)[0]
+        native.begin_memory_edit("-hardware_name", CABLE, "-device_name", device)
+        native._transport = Closed()
+        hardware.chain = SimHubChain([SimMemory("AB", 8, 32)])  # a different design
+        with pytest.raises(tool.ToolError, match="changed after reconnecting"):
+            native.read_content_from_memory(
+                "-instance_index", "0", "-start_address", "0", "-word_count", "1"
+            )
+    finally:
+        native.close()
