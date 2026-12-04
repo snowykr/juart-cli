@@ -16,9 +16,11 @@ on:
 permissions:
   contents: read
 
+# Only a PR's first attempt joins the per-PR group: a rerun keeps its original
+# SHA, so it must never cancel CI for a newer head.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
 
 env:
   JUART_RUN_HARDWARE: "0"
