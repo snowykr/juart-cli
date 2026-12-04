@@ -793,6 +793,7 @@ def test_rejects_oversized_file(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _memfile.MAX_FILE_BYTES == 64 * 1024 * 1024
     assert _memfile.MAX_DEPTH == 1 << 24
     assert _memfile.MAX_WIDTH == 4096
+    assert _memfile.MAX_WORD_WRITES == 67_108_864  # documented in the user guides
 
 
 def test_word_write_budget_bounds_repeated_range_fills(monkeypatch: pytest.MonkeyPatch) -> None:

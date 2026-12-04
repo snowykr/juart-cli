@@ -24,6 +24,12 @@ Quartus decodes in a way that matches neither byte order). A leading UTF-8
 byte-order mark is ignored. Dumps use CRLF line endings, collapse runs of two or more
 equal words into ``[a..b]`` ranges, and write type 04 records above word 0xFFFF.
 
+Parsing has fixed resource limits: at most :data:`MAX_FILE_BYTES` of input, instances
+of up to :data:`MAX_DEPTH` words and :data:`MAX_WIDTH` bits, and at most
+:data:`MAX_WORD_WRITES` words written by all assignments together. Every assignment
+counts each word it writes, so a file that rewrites the same addresses many times is
+refused at that total even when its later assignments repeat earlier values.
+
 Intel HEX cannot carry words wider than :data:`MAX_HEX_WIDTH` bits (a record holds at
 most 255 data bytes), so ``.hex`` is refused for wider memories. ``serialize`` does not
 enforce :data:`MAX_FILE_BYTES`; a very large dump may exceed what ``parse`` accepts.
@@ -144,7 +150,8 @@ class _Memory:
         self._writes += count
         if self._writes > MAX_WORD_WRITES:
             raise MemoryFileError(
-                f"{where}: file writes more than {MAX_WORD_WRITES} words in total"
+                f"{where}: the file's assignments write more than {MAX_WORD_WRITES} words "
+                "in total (overlapping assignments count every time)"
             )
         _store(self.words, first, values, count)
 

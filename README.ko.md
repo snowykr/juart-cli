@@ -188,7 +188,7 @@ Windows/Linux에서는 Quartus `quartus_stp`로 메모리 명령을 실행합니
 
 macOS에서는 `juart`를 실행하는 Python에 tkinter를 통한 Tcl이 포함되어 있어야 합니다. uv가 관리하는 Python(예: 소스 체크아웃에서 `uv run juart`)에는 포함되어 있습니다. Homebrew Python을 쓴다면 대응하는 `python-tk` formula를 설치하는 방법도 있습니다. `python -c "import tkinter; tkinter.Tcl()"`로 확인할 수 있습니다. Tcl이 없으면 메모리 명령은 사전 검사에서 `this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python`를 출력하고 실패하며, UART 연결은 그대로 유지됩니다.
 
-macOS 메모리 접근은 USB-Blaster로 연결한 DE0-CV Cyclone V 5CEBA4F23C7(IDCODE `0x02B050DD`)에서 실장비로 확인했습니다. 확인 범위는 2·7·8·32·40비트 폭의 RAM 인스턴스, `.mif`와 `.hex`, Quartus 25.1std 덤프와 대조한 전체·부분·오프셋 읽기/쓰기, 사용자 `--hdl-dir` 스크립트, 타임아웃·취소 후 복구입니다. 이 보드에서 측정한 속도는 32비트 워드 기준 읽기 약 5,000워드/초, 쓰기 약 8,500워드/초입니다. 버전 0 SLD 메모리 노드가 포함된 디자인은 받지 않으므로 최신 Quartus로 다시 빌드하세요. 파일 해석은 Quartus의 MIF / Intel HEX 동작에 맞췄으며, 규칙은 [사용자 가이드](docs/user-guide.ko.md)에 정리되어 있습니다.
+macOS 메모리 접근은 USB-Blaster로 연결한 DE0-CV Cyclone V 5CEBA4F23C7(IDCODE `0x02B050DD`)에서 실장비로 확인했습니다. 확인 범위는 2·7·8·32·40비트 폭의 RAM 인스턴스, `.mif`와 `.hex`, Quartus 25.1std 덤프와 대조한 전체·부분·오프셋 읽기/쓰기, 사용자 `--hdl-dir` 스크립트, 타임아웃·취소 후 복구입니다. 이 보드에서 측정한 속도는 32비트 워드 기준 읽기 약 5,000워드/초, 쓰기 약 8,500워드/초입니다. 버전 0 SLD 메모리 노드가 포함된 디자인은 받지 않으므로 최신 Quartus로 다시 빌드하세요. 파일 해석은 정해진 크기 제한 안에서 Quartus의 MIF / Intel HEX 동작에 맞췄으며, 규칙과 제한은 [사용자 가이드](docs/user-guide.ko.md)에 정리되어 있습니다.
 
 **업그레이드 전에 이전 버전의 모든 `juart` 세션을 종료하고 워커 종료를 확인하세요.** 이전 버전과 다른 JTAG 프로그램은 공통 잠금에 참여하지 않으며 자동으로 탐지·종료되지 않습니다. 메모리 작업과 동시에 실행하지 마세요.
 

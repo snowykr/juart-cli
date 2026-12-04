@@ -407,6 +407,7 @@ Tool output is streamed live with terminal control characters safely rendered, w
 - Unmentioned addresses are 0, later assignments win, and `[a..b] : v0 v1;` repeats the list across the range.
 - Intel HEX keeps the low `WIDTH` bits of each word, ignores words beyond the depth, and accepts several words per record for widths that are multiples of 8.
 - For widths that are not a multiple of 8, macOS refuses a HEX data record holding more than one word, because Quartus decodes such records inconsistently.
+- macOS parses input files of up to 64 MiB, for instances of up to 16,777,216 words and 4,096 bits. Every assignment counts each word it writes, overlapping assignments included. A file whose assignments write more than 67,108,864 words in total is refused, even when later assignments repeat earlier values. A MIF range with more values than addresses is also refused.
 
 ---
 
