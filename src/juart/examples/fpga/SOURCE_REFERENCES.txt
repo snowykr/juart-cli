@@ -1,0 +1,7 @@
+Reference links retained from the supplied UART echo archive's MEMO.txt:
+
+http://makonde.blog69.fc2.com/blog-entry-14.html
+https://tom01h.exblog.jp/24948557/
+https://github.com/tomverbeure/intel_jtag_uart
+
+These references are provenance information, not bundled vendor implementations.
