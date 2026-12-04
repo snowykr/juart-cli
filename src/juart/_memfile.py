@@ -276,7 +276,12 @@ class _MifParser:
             kind, text, line = self._peek()
             if kind == "word" and text.upper() == "END":
                 self._next()
-                self._expect(";", "after END")
+                # Check the terminator without advancing: nothing after 'END;' is lexed.
+                kind, text, line = self._peek()
+                if kind == "eof":
+                    raise MemoryFileError(f"MIF line {line}: file ends before ';' after END")
+                if text != ";":
+                    raise MemoryFileError(f"MIF line {line}: expected ';' after END, got {text!r}")
                 break
             if kind == "eof":
                 raise MemoryFileError(f"MIF line {line}: missing 'END;' after CONTENT BEGIN")

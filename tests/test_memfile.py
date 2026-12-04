@@ -891,6 +891,20 @@ def test_mif_keeps_only_values_that_land_in_the_instance() -> None:
     mif_error(mif("6 : 1 2 3;", 8, 8), "run past the memory depth", 8, 2)
 
 
+@pytest.mark.parametrize(
+    "suffix", [b"% unterminated comment", b"\x01\xff binary", b"@#!", b"[0..1] : ;"]
+)
+def test_nothing_after_end_is_lexed(suffix: bytes) -> None:
+    assert parse(mif("0 : 5;") + suffix, ".mif", 32, 8) == [5] + [0] * 7
+    assert parse(mif("0 : 5;").rstrip(b"\n") + suffix, ".mif", 32, 8) == [5] + [0] * 7
+
+
+def test_end_still_needs_its_terminator() -> None:
+    head = b"WIDTH=8;\nDEPTH=2;\nCONTENT BEGIN\n0 : 1;\n"
+    mif_error(head + b"END", "file ends before ';' after END", 8, 2)
+    mif_error(head + b"END 1;", "expected ';' after END, got '1'", 8, 2)
+
+
 def test_cyclic_range_is_clipped_at_the_instance_depth() -> None:
     text = mif("[2..9] : 1 2 3;", 8, 10)
     assert parse(text, ".mif", 8, 10) == [0, 0, 1, 2, 3, 1, 2, 3, 1, 2]
