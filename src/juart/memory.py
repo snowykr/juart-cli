@@ -599,8 +599,8 @@ class MacOSMemory(QuartusMemory):
             raise ValueError("native macOS memory access requires macOS")
         if not _embedded_tcl_available():
             raise ValueError(
-                "this Python has no Tcl (tkinter) for memory scripts; install juart with "
-                "'uv tool install juart-cli' or use a Python that includes tkinter"
+                "this Python has no Tcl (tkinter) for memory scripts; run juart with a "
+                "Python that includes tkinter, such as a uv-managed Python"
             )
         return Path(sys.executable), None
 
