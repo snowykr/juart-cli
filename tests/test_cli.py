@@ -91,6 +91,7 @@ async def test_interactive_cli_preserves_bundled_default_and_custom_script_direc
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
     monkeypatch.setattr(quartus, "QuartusTransport", lambda root: object())
     observed = []
 
@@ -137,6 +138,7 @@ async def test_cable_discovery_preserves_identifiers(monkeypatch, capsys):
         assert root == "installation with spaces"
         return ["USB-Blaster [USB-0]", "Other [USB-1]"]
 
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
     monkeypatch.setattr(quartus, "list_cables", discover)
     args = parser().parse_args(["--list-cables", "--quartus-root", "installation with spaces"])
     assert await run(args) == 0
@@ -150,9 +152,68 @@ async def test_discovery_error_is_visible(monkeypatch, capsys):
     async def fail(root):
         raise TransportError("JTAG server unavailable", code="server_unavailable")
 
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
     monkeypatch.setattr(quartus, "list_cables", fail)
     assert await run(parser().parse_args(["--list-cables"])) == 1
     assert "JTAG server unavailable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "system,expected", [("Darwin", "macos"), ("Linux", "quartus"), ("Windows", "quartus")]
+)
+def test_driver_routing_is_platform_explicit(system, expected):
+    assert cli.resolve_driver("auto", system) == expected
+    assert cli.resolve_driver(expected, system) == expected
+    incompatible = "quartus" if expected == "macos" else "macos"
+    with pytest.raises(ValueError, match="unsupported"):
+        cli.resolve_driver(incompatible, system)
+
+
+@pytest.mark.parametrize("argument", ["--quartus-root", "--hdl-dir"])
+async def test_macos_rejects_vendor_arguments_before_discovery(monkeypatch, argument):
+    from juart.backends import macos
+
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+
+    async def forbidden():
+        pytest.fail("invalid configuration reached discovery")
+
+    monkeypatch.setattr(macos, "list_cables", forbidden)
+    with pytest.raises(ValueError, match="unsupported"):
+        await run(parser().parse_args(["--list-cables", argument, "not used"]))
+
+
+async def test_macos_discovery_and_connect_share_routing(monkeypatch, capsys):
+    from juart import terminal
+    from juart.backends import macos
+
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setenv("QUARTUS_ROOTDIR", "ignored ambient root")
+    cable = "usbblaster:6001:1:2:616263"
+    calls = []
+
+    async def discover():
+        calls.append("discover")
+        return [cable]
+
+    transport = object()
+    monkeypatch.setattr(macos, "list_cables", discover)
+    monkeypatch.setattr(macos, "MacOSTransport", lambda: transport)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    async def capture(session, *, shell):
+        assert session.transport is transport
+        assert session.concurrent_io is True
+        assert session.target.cable == cable
+        calls.append("connect")
+        return 0
+
+    monkeypatch.setattr(terminal, "run_terminal", capture)
+    assert await run(parser().parse_args(["--list-cables"])) == 0
+    assert capsys.readouterr().out.splitlines() == [cable]
+    assert await run(parser().parse_args(["--cable", cable])) == 0
+    assert calls == ["discover", "connect"]
 
 
 def test_module_entry_point_rejects_noninteractive_input():

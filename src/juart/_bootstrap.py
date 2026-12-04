@@ -5,7 +5,11 @@ import runpy
 import sys
 from pathlib import Path
 
-_MODULES = {"juart._memory_child", "juart.backends._quartus_worker"}
+_MODULES = {
+    "juart._memory_child",
+    "juart.backends._quartus_worker",
+    "juart.backends._macos_worker",
+}
 
 
 def main() -> None:

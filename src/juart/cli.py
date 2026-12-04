@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import platform
 import shutil
 import sys
 from pathlib import Path
@@ -24,13 +25,13 @@ def parser() -> argparse.ArgumentParser:
         prog="juart",
         description="JTAG UART terminal: :direct, :buffer, :help, :disconnect, :quit",
         epilog=(
-            "Use native Windows Python or a Linux Python/Quartus runtime in WSL. "
+            "macOS uses Homebrew libftdi/libusb; Windows and Linux use Quartus. "
             "Install the matching cable OS driver separately. "
             "Buffer Enter submits only edited bytes (empty is a no-op); direct Enter sends CR. Use :hex 0d for an explicit CR. Direct Ctrl+D sends 0x04."
         ),
     )
     result.add_argument("--version", action="version", version=f"juart {__version__}")
-    result.add_argument("--driver", choices=["quartus"], default="quartus")
+    result.add_argument("--driver", choices=["auto", "quartus", "macos"], default="auto")
     discovery = result.add_mutually_exclusive_group()
     discovery.add_argument("--list-drivers", action="store_true")
     discovery.add_argument("--list-cables", action="store_true")
@@ -54,6 +55,16 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def resolve_driver(driver: str, system: str | None = None) -> str:
+    system = platform.system() if system is None else system
+    expected = {"Darwin": "macos", "Windows": "quartus", "Linux": "quartus"}.get(system)
+    if expected is None:
+        raise ValueError(f"Unsupported platform: {system}; use macOS, Windows, or Linux.")
+    if driver not in {"auto", expected}:
+        raise ValueError(f"Driver {driver} is unsupported on {system}; use --driver {expected}.")
+    return expected
+
+
 async def run(args: argparse.Namespace) -> int:
     if args.copy_examples is not None:
         source = (Path(__file__).resolve().parent / "examples").resolve()
@@ -65,17 +76,27 @@ async def run(args: argparse.Namespace) -> int:
         return 0
 
     # Vendor loading occurs only in an isolated backend child, never at CLI import.
+    from juart.backends import macos, quartus
     from juart.backends.base import Target, TransportError
-    from juart.backends.quartus import QuartusTransport, availability, list_cables
 
     if args.list_drivers:
-        status = availability(args.quartus_root)
-        label = "available" if status["available"] else "unavailable"
-        print(f"quartus\t{label}\t{status['detail']}")
+        for driver, status in (
+            ("quartus", quartus.availability(args.quartus_root)),
+            ("macos", macos.availability()),
+        ):
+            label = "available" if status["available"] else "unavailable"
+            print(f"{driver}\t{label}\t{status['detail']}")
         return 0
+    driver = resolve_driver(args.driver)
+    if driver == "macos" and (args.quartus_root is not None or args.hdl_dir is not None):
+        raise ValueError("--quartus-root and --hdl-dir are unsupported with the macos driver.")
     if args.list_cables:
         try:
-            cables = await list_cables(args.quartus_root)
+            cables = (
+                await macos.list_cables()
+                if driver == "macos"
+                else await quartus.list_cables(args.quartus_root)
+            )
         except (TransportError, OSError, ValueError) as exc:
             print(f"juart: {exc}", file=sys.stderr)
             return 1
@@ -97,7 +118,9 @@ async def run(args: argparse.Namespace) -> int:
     from juart.session import Session
     from juart.terminal import run_terminal
 
-    transport = QuartusTransport(args.quartus_root)
+    transport = (
+        macos.MacOSTransport() if driver == "macos" else quartus.QuartusTransport(args.quartus_root)
+    )
 
     def log_error(message: str) -> None:
         if session.notify is not None:
@@ -112,6 +135,7 @@ async def run(args: argparse.Namespace) -> int:
         Target(args.cable, args.device, args.instance),
         logger=JsonLogger(on_error=log_error),
         memory=QuartusMemory(args.quartus_root, args.hdl_dir),
+        concurrent_io=driver == "macos",
     )
     return await run_terminal(session, shell=args.shell)
 

@@ -1,4 +1,4 @@
-"""Fail-closed hardware leases and memory ownership (native Linux and Windows).
+"""Fail-closed hardware leases and native Linux/Windows memory ownership.
 
 The memory journal is evidence, not a PID kill list. Linux binds the directly
 exec'd native tool, not descendants which deliberately escape its lifetime.
@@ -242,7 +242,7 @@ class _Lease:
         self.handle: int | None = None
         if sys.platform == "win32":
             self.handle = _windows().lease(path)
-        elif sys.platform == "linux":
+        elif sys.platform in {"linux", "darwin"}:
             import fcntl
 
             self.fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -376,10 +376,14 @@ class HardwareLease:
         self._spawn_pending = True
         return lease, kwargs
 
-    def launch_worker(self, env: dict) -> tuple[list[str], dict]:
+    def launch_worker(
+        self, env: dict, *, module: str = "juart.backends._quartus_worker"
+    ) -> tuple[list[str], dict]:
+        if module not in {"juart.backends._quartus_worker", "juart.backends._macos_worker"}:
+            raise ValueError("unsupported hardware worker module")
         lease, kwargs = self._launch(env)
         try:
-            return _helper_argv("juart.backends._quartus_worker", lease), kwargs
+            return _helper_argv(module, lease), kwargs
         except BaseException:
             self.spawned(None)
             raise
@@ -429,6 +433,8 @@ class MemoryOwner:
         self._spawn_pending = False
 
     def acquire(self) -> None:
+        if sys.platform not in {"linux", "win32"}:
+            raise _error("Native memory containment supports only Windows and Linux.")
         if self._lease is not None or self._finished:
             raise _error("Memory owner cannot be reused.")
         if sys.platform == "linux":
@@ -462,6 +468,8 @@ class MemoryOwner:
             raise
 
     def launch(self, argv: list[str], env: dict) -> tuple[list[str], dict]:
+        if sys.platform not in {"linux", "win32"}:
+            raise _error("Native memory containment supports only Windows and Linux.")
         if self._lease is None or self._attempted or self._operation is None:
             raise _error("Memory owner is not ready to launch.")
         if not argv or not all(isinstance(arg, str) and "\x00" not in arg for arg in argv):

@@ -6,6 +6,7 @@ import asyncio
 import codecs
 import math
 import os
+import platform
 import stat
 import tempfile
 from collections.abc import Callable
@@ -111,6 +112,12 @@ class QuartusMemory:
 
     def prepare(self, operation: str, instance: str, filename: str) -> MemoryRequest:
         """Capture input before UART disconnect; never overwrite a memget destination."""
+        if platform.system() == "Darwin":
+            raise TransportError(
+                "Memory operations are unsupported on macOS; UART remains connected. "
+                "Use native Windows or Linux with Quartus for memory access.",
+                code="unsupported",
+            )
         if self.busy:
             raise TransportError(
                 "Memory child is still owned; retry disconnect first.", code="release"
