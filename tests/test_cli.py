@@ -37,19 +37,22 @@ def test_invalid_configuration_is_rejected(args):
     assert result.value.code == 2
 
 
-def test_copy_examples_needs_neither_backend_imports_nor_tty(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("term", ["dumb", "xterm-256color"])
+def test_copy_examples_needs_neither_backend_imports_nor_tty(monkeypatch, tmp_path, capsys, term):
+    monkeypatch.setenv("TERM", term)
+    for variable in ("NO_COLOR", "FORCE_COLOR", "PYTHON_COLORS"):
+        monkeypatch.delenv(variable, raising=False)
     original_import = builtins.__import__
 
     def checked_import(name, *args, **kwargs):
         assert not name.startswith("juart.backends"), "example export must not import a backend"
         return original_import(name, *args, **kwargs)
 
-    def forbidden_tty():
-        pytest.fail("example export must not inspect TTY availability")
-
     monkeypatch.setattr(builtins, "__import__", checked_import)
-    monkeypatch.setattr(sys.stdin, "isatty", forbidden_tty)
-    monkeypatch.setattr(sys.stdout, "isatty", forbidden_tty)
+    # Python 3.14 argparse probes stdout for optional color; export must work
+    # without a TTY, not prohibit the standard library from checking for one.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     destination = tmp_path / "exported examples"
     assert main(["--copy-examples", str(destination)]) == 0
     assert capsys.readouterr().out == f"Copied examples to {destination}\n"
