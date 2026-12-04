@@ -86,6 +86,34 @@ def test_runner_names_keep_the_quartus_wording():
     assert memory.MacOSMemory.TOOL_NAME == "memory tool"
 
 
+def test_oversized_memeset_input_is_refused_before_any_copy(scripts, monkeypatch, tmp_path):
+    monkeypatch.setattr(memory.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(memory, "_embedded_tcl_available", lambda: True)
+    source = tmp_path / "huge.mif"
+    with source.open("wb") as handle:
+        handle.truncate(64 * 1024 * 1024 + 1)  # sparse: no real data is written
+    created = []
+    real = memory.private_temporary_directory
+    monkeypatch.setattr(
+        memory,
+        "private_temporary_directory",
+        lambda **kwargs: created.append(kwargs) or real(**kwargs),
+    )
+    runner = memory.MacOSMemory(str(scripts))
+    with pytest.raises(TransportError, match="67108865 bytes; the limit is 67108864 bytes"):
+        runner.prepare("memeset", "DMEM", str(source))
+    assert not created and runner._snapshot is None and runner._prepared is None
+    exact = tmp_path / "exact.mif"
+    with exact.open("wb") as handle:
+        handle.truncate(64 * 1024 * 1024)
+    request = runner.prepare("memeset", "DMEM", str(exact))
+    try:
+        assert request.input_filename.stat().st_size == 64 * 1024 * 1024
+    finally:
+        runner.discard(request)
+    assert memory.QuartusMemory._INPUT_LIMIT is None
+
+
 def test_native_runner_requires_macos(scripts, monkeypatch):
     monkeypatch.setattr(memory.platform, "system", lambda: "Linux")
     with pytest.raises(TransportError, match="requires macOS"):

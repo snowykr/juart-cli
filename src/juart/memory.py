@@ -154,8 +154,10 @@ class QuartusMemory:
     _STDIN = asyncio.subprocess.DEVNULL
     _LABEL = "Quartus memory"
     TOOL_NAME = "Quartus memory tool"
-    # Largest dump published, in bytes; None leaves the vendor tool's output unbounded.
+    # Largest dump published and largest memeset input snapshotted, in bytes; None
+    # leaves the vendor tool's files unbounded.
     _PUBLISH_LIMIT: int | None = None
+    _INPUT_LIMIT: int | None = None
 
     def prepare(self, operation: str, instance: str, filename: str) -> MemoryRequest:
         """Capture input before UART disconnect; never overwrite a memget destination."""
@@ -226,6 +228,12 @@ class QuartusMemory:
             before = os.fstat(source.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("memory source must be an existing readable regular file")
+            limit = self._INPUT_LIMIT
+            if limit is not None and before.st_size > limit:
+                # Refused before any copy; the copy below never exceeds st_size.
+                raise ValueError(
+                    f"memory source is {before.st_size} bytes; the limit is {limit} bytes"
+                )
             # GC/atexit cannot prove native release; only explicit cleanup may delete input.
             self._snapshot = private_temporary_directory(prefix="juart-memory-input-")
             descriptor, name = tempfile.mkstemp(dir=self._snapshot.name, suffix=path.suffix)
@@ -612,6 +620,7 @@ class MacOSMemory(QuartusMemory):
     # The tool child accepts at most one hour; refuse longer values up front.
     MAX_TIMEOUT = 3600.0
     _PUBLISH_LIMIT = _memfile.MAX_FILE_BYTES
+    _INPUT_LIMIT = _memfile.MAX_FILE_BYTES
 
     def __init__(self, hdl_dir: str | None = None, *, timeout: float = 120.0) -> None:
         if math.isfinite(timeout) and timeout > self.MAX_TIMEOUT:
