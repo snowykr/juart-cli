@@ -35,7 +35,7 @@ An interactive JTAG UART terminal for Intel/Altera Quartus FPGA setups, featurin
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
 - **macOS native stack**: `brew install libftdi libusb`, with 64-bit Python and Homebrew libraries of the same architecture (arm64 or x86_64). No `intel_jtag_uart` Python package is required; dylibs are not bundled.
 - **Hardware**: An FPGA already configured with a compatible JTAG UART design. Windows/Linux require the matching cable OS driver and JTAG server; macOS uses direct USB access and must not compete with another USB driver/programmer.
-  - The installed first-party backend has been exercised on macOS arm64 with DE0-CV 5CEBA4F23C7 and USB-Blaster I (serial `91d28408`): exact echo, flow-controlled 1-MiB duplex, sequential target cycles, and fault recovery. The observed USB unplug also powered the board off; it occurred between probes, not demonstrably during a native write. Fresh identity checks and known SRAM restoration preceded recovery. Final architecture, QA and acceptance reviews passed for this bounded UART implementation. This is configuration-specific evidence, not arbitrary-hardware certification, full Windows feature parity or a published release. Historical source-engine results remain provenance. Arbitrary TAP chains, nested/hierarchical SLD hubs, and untested USB-Blaster variants are not supported claims.
+  - The installed first-party backend has been exercised on macOS arm64 with DE0-CV 5CEBA4F23C7 and USB-Blaster I (serial `91d28408`): exact echo, flow-controlled 1-MiB duplex, sequential target cycles, and fault recovery. The observed USB unplug also powered the board off; it occurred between probes, not demonstrably during a native write. Fresh identity checks and known SRAM restoration preceded recovery. Final architecture, QA and acceptance reviews passed for this bounded UART implementation. This is configuration-specific evidence, not arbitrary-hardware certification or a published release. Historical source-engine results remain provenance. Arbitrary TAP chains, nested/hierarchical SLD hubs, and untested USB-Blaster variants are not supported claims.
   - Example Tcl scripts and FPGA design sources are bundled, but Quartus tools, vendor libraries/IP implementations, cable drivers, and FPGA programming remain separate requirements. Prebuilt `.sof` bitstreams, when provided, are separate release assets, not wheel contents. External commands or Tcl scripts you invoke run with your authority and are not sandboxed.
 
 ## Quick Start
@@ -114,11 +114,11 @@ uv run juart --list-cables  # physical USB enumeration
 uv run juart --driver macos
 ```
 
-macOS loads only `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` and `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` on arm64, or the corresponding `/usr/local/opt/...` paths on x86_64, in the isolated worker. Missing files, architecture/dependency errors, USB permissions, and another owner's lock are errors, not alternate-library fallbacks. Explicit `--quartus-root` and `--hdl-dir` are rejected for macOS; ambient `QUARTUS_ROOTDIR` is ignored.
+macOS loads only `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` and `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` on arm64, or the corresponding `/usr/local/opt/...` paths on x86_64, in the isolated worker. Missing files, architecture/dependency errors, USB permissions, and another owner's lock are errors, not alternate-library fallbacks. Explicit `--quartus-root` is rejected for macOS; ambient `QUARTUS_ROOTDIR` is ignored.
 
 Mac cable identifiers are `usbblaster:<pid-4hex>:<bus-decimal>:<address-decimal>:<serial-utf8-hex-or-dash>`. Copy the exact current `--list-cables` value: replugging may change it, and stale IDs never silently retarget by serial or list order. Device `1` is nearest TDO; UART instance is its actual runtime ID (`0`–`255`), not a requested HDL ID, hub address, or list index. Selection must be unique and the scan complete, including explicit selections. Only one target is active; disconnect before selecting a sibling.
 
-The global juart lease and source-compatible per-cable lock prevent overlapping ownership. After unplug, timeout, or uncertain delivery, resolve the failure and explicitly reconnect; no bytes are replayed. Worker restart is not an FPGA FIFO reset. Mac memory commands (`:mset`/`:memeset`, `:mget`/`:memget`) reject before UART suspension; use Windows/Linux Quartus for memory access.
+The global juart lease and source-compatible per-cable lock prevent overlapping ownership. After unplug, timeout, or uncertain delivery, resolve the failure and explicitly reconnect; no bytes are replayed. Worker restart is not an FPGA FIFO reset. Memory commands (`:mset`/`:memeset`, `:mget`/`:memget`) run natively on macOS without Quartus; see [Memory Read/Write](#memory-readwrite).
 
 You can invoke the CLI either as `juart` or via `python -m juart`. See the [User Guide & Operations Runbook](docs/user-guide.en.md) for CMD, Git Bash, Cygwin `PATH`, and WSL details.
 
@@ -153,7 +153,7 @@ Program the resulting `.sof` onto the matching board with Quartus Programmer bef
 | `--instance N` | JTAG UART instance index (`0`–`255`). |
 | `--quartus-root PATH` | Windows/Linux Quartus installation directory (overrides `QUARTUS_ROOTDIR`); rejected on macOS. |
 | `--shell PATH` | Shell executable for `:!` (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
-| `--hdl-dir PATH` | Windows/Linux custom `memset.tcl` / `memget.tcl` directory; defaults to bundled scripts. Rejected on macOS. |
+| `--hdl-dir PATH` | Custom `memset.tcl` / `memget.tcl` directory; defaults to bundled scripts. |
 | `--copy-examples DIRECTORY` | Copy bundled scripts and FPGA sources into a new directory and exit; never overwrite an existing destination. |
 
 > `--list-drivers`, `--list-cables`, and `--copy-examples` are mutually exclusive and run non-interactively. Starting an interactive session requires a TTY.
@@ -176,8 +176,8 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `:view text\|hex` | Toggle RX display between sanitized ASCII text and uppercase hex bytes. |
 | `:log start <path>` | Create a new JSONL log file exclusively (quote paths containing spaces). |
 | `:log stop` | Flush and close the active JSONL log file. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Windows/Linux: write a memory instance from a `.mif` or `.hex` file. |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Windows/Linux: read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
 | `:! [command]` | Run a shell command or open an interactive shell (requires `DISCONNECTED` state via `:d`). |
 | `::` | Send (`direct`) or insert (`buffer`) a literal `:`. |
 | `Esc` | Cancel command input, or clear the pending buffer in `buffer` mode. |
@@ -185,7 +185,11 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 
 ## Memory Read/Write
 
-Windows/Linux Quartus only. macOS memory commands reject before UART suspension and do not create memory ownership journals. A successful Mac UART connection does not imply memory support.
+Windows/Linux run memory commands through Quartus `quartus_stp`. On macOS, `--driver macos` (the default there) runs them natively without Quartus, with the same bundled scripts, safety guard, and UART lifecycle. The macOS memory tool runs in an isolated child process that holds the shared juart hardware lease, the same exclusion as UART.
+
+On macOS, the Python running `juart` must include Tcl via tkinter. uv-managed Python (for example, `uv run juart` from a source checkout) includes it; Homebrew Python users can alternatively install the matching `python-tk` formula. Check with `python -c "import tkinter; tkinter.Tcl()"`. Without Tcl, the memory command fails in preflight with `this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python`, and the UART stays connected.
+
+macOS memory access is physically verified on DE0-CV Cyclone V 5CEBA4F23C7 (IDCODE `0x02B050DD`) over USB-Blaster: RAM instances of 2, 7, 8, 32, and 40 bits, `.mif` and `.hex`, full/partial/offset reads and writes cross-checked against Quartus 25.1std dumps, custom `--hdl-dir` scripts, and timeout/cancel recovery. Measured speed on that board is about 5,000 32-bit words/s read and 8,500 words/s write. A design containing a version-0 SLD memory node is refused; rebuild it with a current Quartus. File parsing follows Quartus MIF/Intel HEX semantics; the [User Guide](docs/user-guide.en.md) lists the rules.
 
 **Before upgrading, exit every older `juart` session and let its workers stop.** Older versions and other JTAG applications do not participate in the shared lease; `juart` does not detect or stop them automatically. Do not run them alongside memory operations.
 
@@ -193,7 +197,7 @@ Windows/Linux Quartus only. macOS memory commands reject before UART suspension 
 
 Linux memory operations require kernel **5.3 or newer** and working `pidfd_open` / `pidfd_send_signal` support; this capability is checked before launching a tool. Only one `juart` process may own hardware per OS account and state directory: a connected UART holds the shared lease until its worker is closed and reaped. Disconnect it before another process accesses memory.
 
-Memory commands require separately installed Quartus `quartus_stp` and a compatible memory-enabled FPGA design. The bundled `memset.tcl` / `memget.tcl` example scripts are used by default: start with `juart`, with no script-directory setup. To use reviewed custom scripts instead, override `--hdl-dir`; for Windows Python, pass a native Windows path:
+Memory commands require a compatible memory-enabled FPGA design and, on Windows/Linux, separately installed Quartus `quartus_stp`. The bundled `memset.tcl` / `memget.tcl` example scripts are used by default: start with `juart`, with no script-directory setup. To use reviewed custom scripts instead, override `--hdl-dir`; for Windows Python, pass a native Windows path:
 
 ```powershell
 juart --hdl-dir "C:/my-scripts"
@@ -204,6 +208,14 @@ From Cygwin, convert a custom script directory before launching Windows Python (
 ```bash
 juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
+
+On macOS, pass a POSIX path:
+
+```bash
+juart --hdl-dir ~/my-scripts
+```
+
+Custom scripts on macOS use the same Quartus in-system memory Tcl commands: `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, and `update_content_to_memory_from_file`, including their `-timeout` option, and `qexit -success` / `qexit -error` (exit status 0 / 3, as with `quartus_stp`). On macOS only these commands are available; other Quartus Tcl packages and commands are absent.
 
 Use an exact, uniquely named memory instance, never wildcards, and a lowercase `.mif` or `.hex` extension. Relative memory file paths resolve from the current working directory; quote paths containing spaces. For absolute paths in a Windows process, use native Windows paths (for example, `"C:/work/memory files/input.mif"`), not `/cygdrive/...` paths.
 
@@ -230,6 +242,8 @@ uv build
 ```
 
 Hardware acceptance tests in [`tests/test_hardware.py`](tests/test_hardware.py) are skipped by default and require explicit opt-in (`JUART_RUN_HARDWARE=1`) against a board loaded with any JTAG UART byte-echo (loopback) design. On supported Windows/Linux vendor stacks, `juart-cli` can communicate with compatible FPGA designs exposing standard Intel/Altera JTAG UART IP; the bundled examples specifically target the DE0-CV device above.
+
+On macOS, `JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py` is a separate opt-in memory round trip: through Session with the real UART, it reads the instance to `.mif` and `.hex`, writes the same contents back, reads again, and compares. Memory contents are unchanged afterwards, and the test never programs the FPGA.
 
 ## Releases (maintainers)
 

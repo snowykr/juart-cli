@@ -32,7 +32,7 @@ Intel/Altera Quartus FPGA 환경을 위한 대화형 JTAG UART 터미널입니�
 - **Windows/Linux 벤더 스택**: Python 런타임 아키텍처와 일치하는 Intel/Altera Quartus(또는 Quartus Programmer)
   - 네이티브 Windows x64 Python + Quartus `bin64` (`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`)
   - Linux x64 Python + Quartus `linux64` (`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`)
-- **macOS**: Python과 아키텍처가 일치하는 Homebrew 라이브러리(`brew install libftdi libusb`). arm64는 `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib`와 `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib`, x86_64는 `/usr/local/opt/libftdi/lib/libftdi1.dylib`와 `/usr/local/opt/libusb/lib/libusb-1.0.dylib`를 사용합니다. Python 포크 패키지나 별도 Python 바인딩은 필요 없으며, 표준 `ctypes`를 자식 워커에서만 사용합니다. wheel/sdist에는 자체 Python 모듈을 포함하되 네이티브 dylib는 번들하지 않습니다. macOS UART 연결에는 Quartus 설치가 필요하지 않습니다.
+- **macOS**: Python과 아키텍처가 일치하는 Homebrew 라이브러리(`brew install libftdi libusb`). arm64는 `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib`와 `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib`, x86_64는 `/usr/local/opt/libftdi/lib/libftdi1.dylib`와 `/usr/local/opt/libusb/lib/libusb-1.0.dylib`를 사용합니다. Python 포크 패키지나 별도 Python 바인딩은 필요 없으며, 표준 `ctypes`를 자식 워커에서만 사용합니다. wheel/sdist에는 자체 Python 모듈을 포함하되 네이티브 dylib는 번들하지 않습니다. macOS UART 연결과 메모리 작업에는 Quartus 설치가 필요하지 않습니다.
 - **하드웨어**: JTAG UART 디자인이 이미 로드된 FPGA. Windows/Linux는 케이블 OS 드라이버와 실행 중인 JTAG 서버가 필요합니다. macOS는 JTAG 서버 없이 직접 USB에 접근하므로 OS 권한과 USB를 점유한 드라이버·다른 도구를 확인하세요.
   - macOS 실장비 확인 범위는 **DE0-CV(5CEBA4F23C7)·USB-Blaster I(serial `91d28408`)·macOS arm64** 구성입니다. 임의의 하드웨어·토폴로지 지원을 뜻하지 않으며 중첩 계층은 지원하지 않습니다. 확인 내용과 한계는 [사용자 가이드 §7.4](docs/user-guide.ko.md#74-macos-통합-백엔드의-실장비-확인-범위)를 참고하세요.
   - 예제 Tcl 스크립트와 FPGA 디자인 소스는 포함하지만 Quartus 도구, 벤더 라이브러리/IP 구현, 케이블 드라이버는 별도로 설치하고 FPGA도 별도로 프로그래밍해야 합니다. 사전 빌드한 `.sof` 비트스트림을 제공하는 경우 wheel이 아닌 별도 릴리즈 자산으로 배포합니다. 사용자가 실행하는 외부 명령·Tcl 스크립트는 사용자 권한으로 동작하며 샌드박스로 제한되지 않습니다.
@@ -113,7 +113,7 @@ uv run juart --list-cables
 uv run juart --driver macos
 ```
 
-기본 `--driver auto`는 Darwin에서 `macos`, 지원하는 Windows/Linux에서 `quartus`를 선택합니다. 호환되지 않는 드라이버를 명시하면 오류로 종료하며 다른 드라이버로 대체하지 않습니다. `--list-drivers`는 탭으로 구분한 `quartus`와 `macos` 두 행을 출력하며, 파일·플랫폼 메타데이터만 확인하고 라이브러리를 로드하거나 USB를 스캔하지 않습니다. `auto`는 선택 규칙이지 별도 드라이버 행이 아닙니다. macOS에서 명시한 `--quartus-root`와 `--hdl-dir`는 하드웨어 접근 전에 거부하며, 환경의 `QUARTUS_ROOTDIR`는 무시합니다.
+기본 `--driver auto`는 Darwin에서 `macos`, 지원하는 Windows/Linux에서 `quartus`를 선택합니다. 호환되지 않는 드라이버를 명시하면 오류로 종료하며 다른 드라이버로 대체하지 않습니다. `--list-drivers`는 탭으로 구분한 `quartus`와 `macos` 두 행을 출력하며, 파일·플랫폼 메타데이터만 확인하고 라이브러리를 로드하거나 USB를 스캔하지 않습니다. `auto`는 선택 규칙이지 별도 드라이버 행이 아닙니다. macOS에서 명시한 `--quartus-root`는 하드웨어 접근 전에 거부하며, 환경의 `QUARTUS_ROOTDIR`는 무시합니다. 메모리 명령(`:mset`/`:memeset`, `:mget`/`:memget`)은 macOS에서도 Quartus 없이 네이티브로 동작합니다([메모리 읽기/쓰기](#메모리-읽기쓰기) 참고).
 
 macOS `--cable`에는 현재 `--list-cables`가 출력한 정확한 `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` 식별자를 사용합니다. PID는 4자리 16진수, bus/address는 10진수, serial은 UTF-8 바이트의 16진수(없으면 `-`)입니다. 재연결하면 bus/address가 달라질 수 있으며, 오래된 식별자로 다른 케이블에 자동 연결하지 않습니다. `--device`는 양수이며 TDO에 가장 가까운 디바이스가 `1`입니다. `--instance`는 실제 탐색된 런타임 ID `0`–`255`로, HDL 요청 ID·허브 주소·목록 인덱스가 아닙니다. 생략한 선택자는 지원 대상이 유일할 때만 결정하며, 불완전한 스캔·모호성·중첩 계층·중복 런타임 ID는 거부합니다.
 
@@ -152,7 +152,7 @@ quartus_sh -t build.tcl echo_memory
 | `--instance N` | JTAG UART 런타임 ID(`0`–`255`); macOS에서는 HDL ID·허브 주소·목록 인덱스가 아닙니다. |
 | `--quartus-root PATH` | Quartus 설치 디렉터리(`QUARTUS_ROOTDIR`보다 우선). macOS에서는 명시적 지정 거부, 환경 변수 무시. |
 | `--shell PATH` | `:!`에 사용할 셸 실행 파일(`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
-| `--hdl-dir PATH` | Quartus 전용(macOS에서 거부). `memset.tcl` / `memget.tcl`이 있는 선택적 사용자 스크립트 디렉터리. 기본값은 내장 예제 스크립트입니다(Windows Python에서는 네이티브 Windows 경로 사용). |
+| `--hdl-dir PATH` | `memset.tcl` / `memget.tcl`이 있는 사용자 스크립트 디렉터리. 기본값은 내장 스크립트입니다. |
 | `--copy-examples DIRECTORY` | 내장 스크립트와 FPGA 소스를 새 디렉터리로 복사하고 종료합니다. 기존 대상은 덮어쓰지 않습니다. |
 
 > `--list-drivers`, `--list-cables`, `--copy-examples`는 상호 배타적이며 비대화형으로 실행됩니다. 대화형 세션을 시작하려면 TTY가 필요합니다.
@@ -175,8 +175,8 @@ quartus_sh -t build.tcl echo_memory
 | `:view text\|hex` | 수신 표시를 이스케이프된 텍스트와 대문자 HEX 간에 전환합니다. |
 | `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백이 포함된 경로는 따옴표로 감쌈). |
 | `:log stop` | 활성 JSONL 로그 파일을 플러시하고 닫습니다. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Quartus 전용(macOS에서는 연결 해제 전에 거부). `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다. |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Quartus 전용(macOS에서는 연결 해제 전에 거부). 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽습니다. 기존 대상 파일은 거부합니다. |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다. |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽습니다. 기존 대상 파일은 거부합니다. |
 | `:! [command]` | 셸 명령을 실행하거나 대화형 셸을 엽니다(`:d`로 `DISCONNECTED` 상태가 먼저 필요). |
 | `::` | 리터럴 `:`를 전송(`direct`)하거나 버퍼에 삽입(`buffer`)합니다. |
 | `Esc` | 명령 입력 취소 또는 `buffer` 모드에서 대기 중인 버퍼 비우기. |
@@ -184,7 +184,11 @@ quartus_sh -t build.tcl echo_memory
 
 ## 메모리 읽기/쓰기
 
-이 절은 Windows/Linux의 `quartus` 전용입니다. macOS에서는 `:memeset`, `:memget` 및 별칭 `:mset`, `:mget`을 UART 연결 해제나 파일·잠금 상태 변경 전에 거부하며 기존 UART 연결과 버퍼를 유지합니다.
+Windows/Linux에서는 Quartus `quartus_stp`로 메모리 명령을 실행합니다. macOS에서는 `--driver macos`(macOS 기본값)가 Quartus 없이 네이티브로 실행하며, 내장 스크립트·안전 검사·UART 처리 방식은 Windows/Linux와 같습니다. macOS 메모리 도구는 격리된 자식 프로세스에서 실행되고, UART와 같은 juart 공통 하드웨어 잠금을 보유합니다.
+
+macOS에서는 `juart`를 실행하는 Python에 tkinter를 통한 Tcl이 포함되어 있어야 합니다. uv가 관리하는 Python(예: 소스 체크아웃에서 `uv run juart`)에는 포함되어 있습니다. Homebrew Python을 쓴다면 대응하는 `python-tk` formula를 설치하는 방법도 있습니다. `python -c "import tkinter; tkinter.Tcl()"`로 확인할 수 있습니다. Tcl이 없으면 메모리 명령은 사전 검사에서 `this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python`를 출력하고 실패하며, UART 연결은 그대로 유지됩니다.
+
+macOS 메모리 접근은 USB-Blaster로 연결한 DE0-CV Cyclone V 5CEBA4F23C7(IDCODE `0x02B050DD`)에서 실장비로 확인했습니다. 확인 범위는 2·7·8·32·40비트 폭의 RAM 인스턴스, `.mif`와 `.hex`, Quartus 25.1std 덤프와 대조한 전체·부분·오프셋 읽기/쓰기, 사용자 `--hdl-dir` 스크립트, 타임아웃·취소 후 복구입니다. 이 보드에서 측정한 속도는 32비트 워드 기준 읽기 약 5,000워드/초, 쓰기 약 8,500워드/초입니다. 버전 0 SLD 메모리 노드가 포함된 디자인은 받지 않으므로 최신 Quartus로 다시 빌드하세요. 파일 해석은 Quartus의 MIF / Intel HEX 동작에 맞췄으며, 규칙은 [사용자 가이드](docs/user-guide.ko.md)에 정리되어 있습니다.
 
 **업그레이드 전에 이전 버전의 모든 `juart` 세션을 종료하고 워커 종료를 확인하세요.** 이전 버전과 다른 JTAG 프로그램은 공통 잠금에 참여하지 않으며 자동으로 탐지·종료되지 않습니다. 메모리 작업과 동시에 실행하지 마세요.
 
@@ -192,7 +196,7 @@ quartus_sh -t build.tcl echo_memory
 
 Linux 메모리 작업은 **커널 5.3 이상**과 정상 동작하는 `pidfd_open` / `pidfd_send_signal`이 필요하며, 도구 실행 전에 지원 여부를 검사합니다. 같은 OS 계정·상태 디렉터리에서는 한 `juart` 프로세스만 하드웨어를 소유할 수 있습니다. UART 연결은 워커 종료·회수가 확인될 때까지 공통 잠금을 유지하므로, 다른 프로세스에서 메모리에 접근하려면 먼저 연결을 해제하세요.
 
-메모리 명령에는 별도로 설치한 Quartus `quartus_stp`와 호환되는 메모리 지원 FPGA 디자인이 필요합니다. 기본값으로 내장 `memset.tcl` / `memget.tcl` 예제 스크립트를 사용하므로 스크립트 디렉터리를 설정하지 않고 `juart`로 시작합니다. 검토한 사용자 스크립트로 대체할 때만 `--hdl-dir`을 지정하며, Windows Python에는 네이티브 Windows 경로를 전달합니다.
+메모리 명령에는 호환되는 메모리 지원 FPGA 디자인이 필요하며, Windows/Linux에서는 별도로 설치한 Quartus `quartus_stp`도 필요합니다. 기본값으로 내장 `memset.tcl` / `memget.tcl` 예제 스크립트를 사용하므로 스크립트 디렉터리를 설정하지 않고 `juart`로 시작합니다. 검토한 사용자 스크립트로 대체할 때만 `--hdl-dir`을 지정하며, Windows Python에는 네이티브 Windows 경로를 전달합니다.
 
 ```powershell
 juart --hdl-dir "C:/my-scripts"
@@ -203,6 +207,14 @@ Cygwin에서 Windows Python을 실행하며 사용자 스크립트를 지정할 
 ```bash
 juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
+
+macOS에서는 POSIX 경로를 지정합니다.
+
+```bash
+juart --hdl-dir ~/my-scripts
+```
+
+macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다.
 
 와일드카드 없이 유일하게 식별되는 메모리 인스턴스의 정확한 이름과 소문자 `.mif` 또는 `.hex` 확장자를 사용합니다. 상대 메모리 파일 경로는 현재 작업 디렉터리를 기준으로 해석하며 공백이 있는 경로는 따옴표로 감쌉니다. Windows 프로세스에 절대 경로를 전달할 때는 `/cygdrive/...`가 아닌 네이티브 Windows 경로(예: `"C:/work/memory files/input.mif"`)를 사용합니다.
 
@@ -230,9 +242,11 @@ uv build
 
 **macOS 실장비 확인**: 위 구성에서 설치된 자체 백엔드로 65,536바이트 정확 에코, 흐름 제어를 적용한 1 MiB 에코(실측 600.5초), 연결·해제 105회와 수신을 배출하지 않을 때의 타임아웃·취소·워커 강제 종료를 확인했습니다.
 
-실제 분리는 프로브 사이에 발생했으며, 이 구성에서는 USB 케이블이 보드에도 전원을 공급하므로 **USB 연결 끊김과 보드 전원 상실의 복합 사건**입니다. 재연결 후 재열거·IDCODE `02b050dd` 재확인·정상 `echo_memory` SRAM 이미지 복원을 거쳤고, 새 태그를 사용한 65,536바이트 정확 에코는 PASS였습니다. 보드 전원을 유지한 USB 단독 장애나 네이티브 write 실행 중 분리를 입증한 것은 아닙니다. 과거 원본 엔진 결과는 출처 기록이지 이 통합의 인증이 아닙니다. 이 제한된 UART 구현 범위의 최종 아키텍처·QA·수락 리뷰는 통과했습니다. Windows의 모든 기능과의 동등성이나 릴리즈 완료·특정 버전 수록을 뜻하지 않습니다.
+실제 분리는 프로브 사이에 발생했으며, 이 구성에서는 USB 케이블이 보드에도 전원을 공급하므로 **USB 연결 끊김과 보드 전원 상실의 복합 사건**입니다. 재연결 후 재열거·IDCODE `02b050dd` 재확인·정상 `echo_memory` SRAM 이미지 복원을 거쳤고, 새 태그를 사용한 65,536바이트 정확 에코는 PASS였습니다. 보드 전원을 유지한 USB 단독 장애나 네이티브 write 실행 중 분리를 입증한 것은 아닙니다. 과거 원본 엔진 결과는 출처 기록이지 이 통합의 인증이 아닙니다. 이 제한된 UART 구현 범위의 최종 아키텍처·QA·수락 리뷰는 통과했습니다. 릴리즈 완료·특정 버전 수록을 뜻하지 않습니다.
 
 [`tests/test_hardware.py`](tests/test_hardware.py)의 실장비 수락 테스트는 기본적으로 건너뛰며, 바이트 에코(루프백) 동작을 하는 임의의 JTAG UART 디자인이 로드된 보드에 대해 `JUART_RUN_HARDWARE=1`을 명시적으로 설정해야 실행됩니다. 지원되는 Windows/Linux 벤더 스택에서 `juart-cli`는 표준 Intel/Altera JTAG UART IP를 제공하는 호환 FPGA 디자인과 통신할 수 있습니다. 내장 예제는 위 DE0-CV 디바이스를 대상으로 합니다. 이 기존 검증은 새 macOS 백엔드의 실장비 통과를 뜻하지 않습니다. 이번 macOS 하드웨어 검증 캠페인에서는 `Ctrl+D`를 포함한 모든 경로의 `0x04` 전송과 플래시 쓰기를 금지합니다. 일반 제품의 `Ctrl+D` → `0x04` 동작은 바뀌지 않습니다.
+
+macOS에서는 `JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py`가 별도의 선택적 메모리 왕복 테스트입니다. 실제 UART를 쓰는 Session을 통해 인스턴스를 `.mif`와 `.hex`로 읽고, 같은 내용을 다시 쓴 뒤 한 번 더 읽어 비교합니다. 테스트 후 메모리 내용은 그대로이며 FPGA를 프로그래밍하지 않습니다.
 
 ## 릴리즈 (관리자)
 

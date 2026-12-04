@@ -15,7 +15,7 @@
 - [ ] **Python 3.12 이상(64-bit)** 이 설치되어 있으며 네이티브 라이브러리 아키텍처와 일치함(Quartus: Windows x64 / Linux x64, macOS: arm64 / x86_64 Homebrew).
 - [ ] **[`uv`](https://docs.astral.sh/uv/)**(권장) 또는 기본 **`pip` + `venv`** 가 `PATH`에서 실행 가능함.
 - [ ] **Windows/Linux**: **Quartus**(또는 **Quartus Programmer**), JTAG 서버 및 케이블에 맞는 OS 드라이버가 설치되어 있음.
-- [ ] **macOS**: Python과 같은 아키텍처의 Homebrew로 `brew install libftdi libusb`를 실행함. 직접 USB 접근 권한이 있으며 다른 OS 드라이버·도구가 케이블을 점유하지 않음(UART 연결에 Quartus·JTAG 서버 불필요).
+- [ ] **macOS**: Python과 같은 아키텍처의 Homebrew로 `brew install libftdi libusb`를 실행함. 직접 USB 접근 권한이 있으며 다른 OS 드라이버·도구가 케이블을 점유하지 않음(UART 연결에 Quartus·JTAG 서버 불필요). macOS에서 메모리 명령을 쓰려면 tkinter를 통한 Tcl이 포함된 Python도 필요함(§1.3).
 - [ ] **FPGA에 JTAG UART 디자인이 이미 로드되어 있음**.
 
 > **범위 경계**: `juart-cli`에는 예제 Tcl 스크립트와 FPGA 디자인 소스가 포함되지만, Quartus 도구, 벤더 DLL/공유 라이브러리와 IP 구현, 케이블 OS 드라이버는 별도로 설치해야 합니다. macOS의 Homebrew 라이브러리도 별도 설치해야 하며, wheel/sdist에는 자체 Python 모듈은 포함하지만 네이티브 dylib나 미리 빌드한 FPGA 비트스트림은 포함하지 않습니다. Python 포크 패키지나 별도 Python 바인딩에 의존하지 않고 자식 워커에서만 표준 `ctypes`로 라이브러리를 로드합니다. macOS 통합은 현재 소스와 새로 빌드한 패키지 기준이며 이번 변경으로 새 릴리즈를 게시하지 않습니다. `juart`는 이미 구성된 FPGA를 사용하며 FPGA 프로그래밍이나 플래시 쓰기를 자동으로 수행하지 않습니다. 외부 명령·Tcl 스크립트는 사용자 권한으로 하드웨어 상태를 변경할 수 있으며 샌드박스로 제한되지 않습니다.
@@ -63,9 +63,17 @@ python3 -m venv .venv
 
 ### 1.3 선택 사항: 인시스템 메모리 환경 구성
 
-이 절과 SOP 4는 Windows/Linux의 `quartus` 전용입니다. macOS에서는 `:memeset` / `:memget`과 별칭 `:mset` / `:mget`을 UART 연결 해제, 파일 생성 또는 잠금 상태 변경 전에 거부합니다. 기존 UART 연결과 미전송 버퍼는 유지합니다. `--hdl-dir`와 `--quartus-root`의 명시적 지정도 하드웨어 접근 전에 거부하며, 환경의 `QUARTUS_ROOTDIR`는 무시합니다.
+Windows/Linux에서는 Quartus로 메모리 명령을 실행합니다. macOS에서는 `--driver macos`(macOS 기본값)가 `:memeset` / `:memget`과 별칭 `:mset` / `:mget`을 Quartus 없이 네이티브로 실행하며, 내장 `memset.tcl` / `memget.tcl`, 안전 검사, UART 처리 방식은 Windows/Linux와 같습니다(SOP 4). `macos` 드라이버에서는 `--quartus-root`를 쓸 수 없으며, 환경의 `QUARTUS_ROOTDIR`는 무시합니다.
 
-메모리 명령에는 별도로 설치한 Quartus **`quartus_stp`**와 호환되는 메모리 지원 FPGA 디자인이 필요합니다. 기본 **`memset.tcl` / `memget.tcl`** 스크립트는 소스 트리의 `src/juart/examples/scripts/`, 설치된 패키지의 `juart/examples/scripts/`에 포함됩니다. 기존 강의 자료나 별도 스크립트 다운로드 없이 실행할 수 있습니다.
+**macOS Tcl 요구 사항**: `juart`를 실행하는 Python에 tkinter를 통한 Tcl이 포함되어 있어야 합니다. uv가 관리하는 Python(예: 소스 체크아웃에서 `uv run juart`)에는 포함되어 있습니다. Homebrew Python을 쓴다면 대응하는 `python-tk` formula를 설치하는 방법도 있습니다. 간단히 확인하는 방법:
+
+```bash
+python -c "import tkinter; tkinter.Tcl()"
+```
+
+Tcl이 없으면 메모리 명령은 사전 검사에서 `this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python`를 출력하고 실패하며, UART 연결은 그대로 유지됩니다.
+
+메모리 명령에는 호환되는 메모리 지원 FPGA 디자인이 필요하며, Windows/Linux에서는 별도로 설치한 Quartus **`quartus_stp`**도 필요합니다. 기본 **`memset.tcl` / `memget.tcl`** 스크립트는 소스 트리의 `src/juart/examples/scripts/`, 설치된 패키지의 `juart/examples/scripts/`에 포함됩니다. 기존 강의 자료나 별도 스크립트 다운로드 없이 실행할 수 있습니다.
 
 ```bash
 juart
@@ -82,6 +90,14 @@ Cygwin에서는 Cygwin Python이 아닌 **네이티브 Windows Python** 환경�
 ```bash
 juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
+
+macOS에서는 POSIX 경로를 지정합니다.
+
+```bash
+juart --hdl-dir ~/my-scripts
+```
+
+macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다. 사용자 스크립트가 사용자 권한으로 실행되는 신뢰 대상 코드라는 점도 같습니다(SOP 4).
 
 메모리 파일 인수는 **Python을 실행하는 OS의 네이티브 경로** 또는 해당 프로세스의 현재 작업 디렉터리 기준 상대 경로여야 합니다. Windows Python은 `/cygdrive/...` 파일 경로를 직접 사용할 수 없으므로 명령에 입력하기 전에 변환하세요. 공백이 있는 파일명이나 경로는 따옴표로 감싸세요. `--shell` 설정은 이 경로 규칙을 바꾸지 않습니다.
 
@@ -256,8 +272,8 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 | `:h` / `:help` | 터미널 내 명령·키 도움말을 표시합니다. |
 | `:q` / `:quit`, `Ctrl+C` | UART 리소스를 해제하고 대기 버퍼를 폐기(바이트 수 안내)하며 로그를 플러시·종료한 뒤 나갑니다. 메모리 작업 중 `Ctrl+C`는 프로그램 종료 없이 작업만 취소합니다. |
 | `:hex <pairs>` | 공백 구분 2자리 HEX(1~4096바이트)를 CR/LF 없이 그대로 전송(빈 버퍼 및 유휴 연결 필요). |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Quartus 전용(macOS에서는 연결 해제 전에 거부). 기존 입력 파일에서 메모리에 기록합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Quartus 전용(macOS에서는 연결 해제 전에 거부). 메모리를 새 출력 파일로 덤프/읽기합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 기존 출력 파일은 거부합니다. 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | 기존 입력 파일에서 메모리에 기록합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | 메모리를 새 출력 파일로 덤프/읽기합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 기존 출력 파일은 거부합니다. 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). |
 | `:view text`, `:view hex` | 수신 표시 전환(`text`는 비출력/제어 바이트를 `\xNN`으로 이스케이프, `hex`는 대문자 16진 출력). |
 | `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백 포함 경로는 `:log start "path with spaces.jsonl"`처럼 따옴표 사용). |
 | `:log stop` | 로그를 플러시하고 닫으며 마지막 기록 시퀀스 및 미기록 건수를 보고합니다. |
@@ -349,7 +365,9 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 
 ### SOP 4: 인시스템 메모리 덤프, 기록 및 읽기 확인
 
-**Windows/Linux의 `quartus` 전용입니다.** macOS는 메모리 명령과 별칭을 연결 해제 전에 거부합니다. 아래 파일 준비·자동 연결 해제·메모리 복구 절차는 macOS에 적용하지 않습니다.
+이 절차는 Windows/Linux Quartus와 네이티브 macOS 드라이버에 똑같이 적용됩니다. macOS 메모리 도구는 격리된 자식 프로세스에서 실행되고, UART와 같은 juart 공통 하드웨어 잠금을 보유합니다.
+
+**macOS 확인 범위**: USB-Blaster로 연결한 DE0-CV Cyclone V 5CEBA4F23C7(IDCODE `0x02B050DD`)에서 실장비로 확인했습니다. 대상은 런타임에 수정 가능한 2·7·8·32·40비트 폭의 RAM 인스턴스, `.mif`와 `.hex`, Quartus 25.1std 덤프 및 디자인 자체의 UART 읽기 결과와 대조한 전체·부분·오프셋 읽기/쓰기, 사용자 `--hdl-dir` 스크립트, 타임아웃·취소 후 복구입니다. SLD 노드 버전 1과 2의 메모리 노드를 지원합니다(최신 Quartus는 버전 2를 생성). 버전 0 메모리 노드가 포함된 디자인은 최신 Quartus로 다시 빌드하라는 메시지와 함께 받지 않습니다. 이 보드에서 측정한 속도는 32비트 워드 기준 읽기 약 5,000워드/초, 쓰기 약 8,500워드/초입니다.
 
 Linux 잠금 상태는 절대 경로인 `XDG_STATE_HOME/juart`에 저장하며, `XDG_STATE_HOME`이 없거나 비어 있거나 상대 경로이면 `~/.local/state/juart`를 사용합니다. Windows는 절대 경로인 `LOCALAPPDATA`의 `juart` 하위 디렉터리를 사용합니다. 기본 경로가 유효하지 않으면 작업 디렉터리에 따라 잠금을 나누지 않고 접근을 거부합니다.
 
@@ -381,9 +399,17 @@ Linux 메모리 작업에는 **커널 5.3 이상**과 사용 가능한 `pidfd_op
 
 각 작업에서 UART가 연결되어 있으면 `juart`가 자동으로 연결을 해제합니다. **작업 전에 연결되어 있었고 자식 프로세스의 종료·회수가 확인된 경우에만** 연결을 복원하며, 메모리 작업이 실패한 경우에도 이 규칙이 적용됩니다. 처음부터 연결 해제 상태였다면 그대로 유지됩니다. 프로세스 정리를 확인할 수 없으면 자동 재연결하지 않습니다. 재연결 실패는 메모리 작업 결과와 **별도로** 보고합니다. `:s`로 상태를 확인하고 원인을 해결한 뒤 `:c`로 복구하세요. 전송 모드, 대기 버퍼, 커서는 보존되며 **UART 데이터를 자동으로 전송하지 않습니다**.
 
-CLI를 강제 종료하면 OS 보호 기능이 메모리 도구를 종료합니다(Windows는 Job 프로세스 트리, Linux는 직접 실행한 네이티브 도구). 중단된 작업 기록이 있으면 같은 OS 계정에서 새 `juart`의 장치 검색과 연결을 차단합니다. `:d`로 프로세스 해제가 확인된 기록을 정리한 뒤 `:c`로 재연결하세요. 해제를 확인할 수 없으면 계속 차단하며, 소유권 파일을 삭제해서 우회하지 마세요. 기록 정리는 메모리 내용의 무결성을 보장하지 않으며 작업을 재실행하지 않습니다. 별도의 벤더 프로그램이나 다른 사용자 계정까지 제어하는 기능은 아닙니다.
+Windows/Linux에서는 CLI를 강제 종료하면 OS 보호 기능이 메모리 도구를 종료합니다(Windows는 Job 프로세스 트리, Linux는 직접 실행한 네이티브 도구). 중단된 작업 기록이 있으면 같은 OS 계정에서 새 `juart`의 장치 검색과 연결을 차단합니다. `:d`로 프로세스 해제가 확인된 기록을 정리한 뒤 `:c`로 재연결하세요. 해제를 확인할 수 없으면 계속 차단하며, 소유권 파일을 삭제해서 우회하지 마세요. 기록 정리는 메모리 내용의 무결성을 보장하지 않으며 작업을 재실행하지 않습니다. 별도의 벤더 프로그램이나 다른 사용자 계정까지 제어하는 기능은 아닙니다. macOS에서는 메모리 작업 중 점유를 메모리 도구의 자식 프로세스가 보유한 juart 공통 하드웨어 잠금이 맡습니다.
 
-도구 출력은 터미널 제어 문자를 안전하게 표시하며 실시간으로 출력합니다. **stdout/stderr 합계 1 MiB 제한**과 **120초 타임아웃**이 적용되며 한도 초과나 타임아웃은 작업 실패 및 프로세스 정리로 이어집니다. 작업 중 `Ctrl+C`는 프로그램을 종료하지 않고 메모리 작업을 취소합니다. 그동안 다른 키 입력과 붙여넣기는 버리고 나중에 재생하지 않습니다. 쓰기 실패·취소 시 메모리가 일부 변경됐을 수 있으므로 다시 읽어 확인한 후 재시도하세요. 쓰기는 자동 재시도하지 않습니다. 네이티브 덤프 도구에는 요청한 공유 출력 디렉터리의 임시 경로 대신 비공개 임시 공간을 전달합니다. 도구 해제 확인 후 대상 파일시스템의 열린 임시 파일 디스크립터로 복사하고 기존 파일을 교체하지 않고 게시합니다. 디렉터리 쓰기 권한이 있는 다른 사용자가 게시 후 파일 항목을 바꾸는 것까지 막지는 않습니다. 덤프 저장에는 NTFS·ext4처럼 하드 링크를 지원하는 파일시스템이 필요하며, 미지원 파일시스템에서는 대상을 덮어쓰지 않고 실패합니다. 범용 `:!` 셸 전환도 기존의 연결 해제 상태 전용 규칙에 따라 계속 사용할 수 있습니다.
+도구 출력은 터미널 제어 문자를 안전하게 표시하며 실시간으로 출력합니다. **stdout/stderr 합계 1 MiB 제한**과 **120초 타임아웃**이 적용되며 한도 초과나 타임아웃은 작업 실패 및 프로세스 정리로 이어집니다. 작업 중 `Ctrl+C`는 프로그램을 종료하지 않고 메모리 작업을 취소합니다. 그동안 다른 키 입력과 붙여넣기는 버리고 나중에 재생하지 않습니다. 쓰기 실패·취소 시 메모리가 일부 변경됐을 수 있으므로 다시 읽어 확인한 후 재시도하세요. 쓰기는 자동 재시도하지 않습니다. macOS에서는 타임아웃이나 취소 시 메모리 도구의 자식 프로세스를 중지하고, 위 규칙에 따라 UART 대상을 복원합니다. 네이티브 덤프 도구에는 요청한 공유 출력 디렉터리의 임시 경로 대신 비공개 임시 공간을 전달합니다. 도구 해제 확인 후 대상 파일시스템의 열린 임시 파일 디스크립터로 복사하고 기존 파일을 교체하지 않고 게시합니다. 디렉터리 쓰기 권한이 있는 다른 사용자가 게시 후 파일 항목을 바꾸는 것까지 막지는 않습니다. 덤프 저장에는 NTFS·ext4처럼 하드 링크를 지원하는 파일시스템이 필요하며, 미지원 파일시스템에서는 대상을 덮어쓰지 않고 실패합니다. 범용 `:!` 셸 전환도 기존의 연결 해제 상태 전용 규칙에 따라 계속 사용할 수 있습니다.
+
+**메모리 파일 처리**: `juart`가 쓰는 덤프는 모든 플랫폼에서 Quartus와 같은 레이아웃을 따릅니다. macOS에서는 `juart`가 입력 파일을 직접 해석하며, Quartus의 동작에 맞춥니다.
+
+- MIF `ADDRESS_RADIX` / `DATA_RADIX`의 기본값은 `HEX`입니다. `DEC`는 부호 있는 값으로 해석합니다.
+- MIF `WIDTH`와 `DEPTH`는 필수이며 `WIDTH`는 인스턴스와 일치해야 합니다. 파일의 `DEPTH`가 작으면 나머지 워드는 0이 되고, 크면 앞쪽 워드만 사용합니다.
+- 언급되지 않은 주소는 0이며, 같은 주소에 대한 대입은 나중 것이 우선합니다. `[a..b] : v0 v1;`은 값 목록을 범위 안에서 반복합니다.
+- Intel HEX는 각 워드의 하위 `WIDTH`비트를 사용하고 깊이를 넘는 워드는 무시합니다. 폭이 8의 배수이면 한 레코드에 여러 워드를 담을 수 있습니다.
+- 폭이 8의 배수가 아니면 macOS는 워드가 둘 이상 담긴 HEX 데이터 레코드를 받지 않습니다. Quartus가 이런 레코드를 일관되게 해석하지 않기 때문입니다.
 
 ---
 
@@ -418,7 +444,9 @@ macOS 추가 진단:
 | USB 권한·드라이버 충돌·소유권 오류 | 직접 USB 접근 권한을 확인하고 케이블을 점유한 OS 드라이버나 다른 도구를 해제하세요. 다른 `juart` 또는 원본 엔진 소비자의 점유는 먼저 종료하세요. 잠금 파일 삭제로 우회하지 마세요. |
 | 분리·오래된 케이블 ID | 연결을 복구한 뒤 `--list-cables`의 현재 식별자로 다시 시작하세요. 검증 구성에서는 USB 분리 시 보드 전원도 상실하므로 재연결만으로 SRAM 디자인이 남아 있다고 가정하지 말고 신원을 재확인해 정상 이미지를 복원하세요. 순서나 serial에 의존해 자동 대체하지 않으며 불확실한 데이터를 재전송하지 않습니다. |
 | 대상 모호성·불완전 스캔·중첩 계층·중복 런타임 ID | 지원되는 단일 대상을 확인하세요. 명시적 선택자도 안전 검증을 우회하지 않으며 중첩 계층은 지원하지 않습니다. |
-| 메모리 명령·`--quartus-root`·`--hdl-dir` 거부 | macOS의 의도된 제한입니다. 메모리 작업은 지원하는 Windows/Linux Quartus 환경에서 수행하세요. |
+| `--quartus-root` 거부 | `macos` 드라이버는 Quartus를 사용하지 않습니다. 옵션을 빼고 실행하세요. 환경의 `QUARTUS_ROOTDIR`는 무시합니다. |
+| 메모리 사전 검사에서 `this Python has no Tcl (tkinter) for memory scripts; …` | `juart`를 실행하는 Python에 Tcl(tkinter)이 없습니다. UART 연결은 유지됩니다. uv가 관리하는 Python(Tcl 포함, 예: 소스 체크아웃에서 `uv run juart`)으로 `juart`를 실행하거나, tkinter가 포함된 Python(대응하는 `python-tk` formula를 설치한 Homebrew Python 등)을 사용한 뒤 `python -c "import tkinter; tkinter.Tcl()"`로 확인하세요. |
+| 버전 0 메모리 노드 거부 | 디자인에 버전 0 SLD 메모리 노드가 있습니다(지원 버전은 1과 2). 최신 Quartus(버전 2 생성)로 디자인을 다시 빌드하세요. |
 
 ### 6.3 로깅 오류
 
@@ -442,6 +470,8 @@ uv run ruff check .
 pytest
 ruff check .
 ```
+
+선택적으로 `JUART_MEMORY_GOLDENS=<dir>`을 설정하면 `tests/test_memfile.py`가 Quartus가 만든 원본 덤프 파일과 비교합니다. 설정하지 않으면 해당 비교는 건너뜁니다.
 
 ### 7.2 선택적 실장비 FPGA 에코 수락 테스트
 
@@ -492,4 +522,14 @@ uv run juart --quartus-root C:/altera/25.1std/qprogrammer
 - 운영자가 실제 케이블을 분리해 열거 목록에서 사라지는 것을 관측했습니다. 분리는 **프로브 사이**에 발생했으며 이 구성에서는 USB 케이블이 보드에도 전원을 공급하므로 **USB 연결 끊김과 보드 전원 상실의 복합 사건**이었습니다. 보드 전원을 유지한 USB 단독 장애나 네이티브 write 실행 중 분리를 입증한 것은 아닙니다.
 - 재연결 후 재열거와 IDCODE **`02b050dd`** 재확인을 거쳐 해시가 기록된 `echo_memory`를 휘발성 SRAM에 복원했습니다. 새 태그를 사용한 **65,536바이트 정확 에코는 PASS**였습니다. 복원 후 비교 결과이며 장애 전 불명확한 수락 바이트 수를 확정하는 것은 아닙니다.
 
-증거는 `dist/physical-unplug-result.json`, `dist/physical-programming.jsonl`, `dist/physical-echo.jsonl`, `dist/physical-stress-attempt2.json`, `dist/physical-cycles-summary.json`, `dist/physical-faults.jsonl`에 기록되어 있습니다. 과거 원본 엔진 결과는 출처 기록으로만 남습니다. **이 제한된 UART 구현 범위의 최종 아키텍처·QA·수락 리뷰는 통과했습니다.** Windows의 모든 기능과의 동등성이나 릴리즈 완료·특정 버전 수록을 주장하지 않습니다.
+증거는 `dist/physical-unplug-result.json`, `dist/physical-programming.jsonl`, `dist/physical-echo.jsonl`, `dist/physical-stress-attempt2.json`, `dist/physical-cycles-summary.json`, `dist/physical-faults.jsonl`에 기록되어 있습니다. 과거 원본 엔진 결과는 출처 기록으로만 남습니다. **이 제한된 UART 구현 범위의 최종 아키텍처·QA·수락 리뷰는 통과했습니다.** 릴리즈 완료·특정 버전 수록을 주장하지 않습니다.
+
+### 7.5 선택적 macOS 메모리 왕복 테스트
+
+> **사전 조건**: macOS에서 Tcl이 포함된 Python(§1.3)을 사용하고, JTAG UART와 런타임에 수정 가능한 메모리 인스턴스가 있는 디자인(예: `echo_memory`)이 FPGA에 **이미 로드**되어 있어야 합니다. FPGA를 프로그래밍하지 않으며 테스트 후 메모리 내용은 그대로입니다. `JUART_RUN_MACOS_MEMORY=1`이 없으면 건너뜁니다.
+
+```bash
+JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py
+```
+
+실제 UART를 쓰는 Session을 통해 memget으로 `.mif`와 `.hex`를 읽고, 같은 내용을 다시 쓴 뒤 한 번 더 읽어 비교합니다.

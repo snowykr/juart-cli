@@ -15,7 +15,7 @@
 - [ ] **Python 3.12 以上（64-bit）** が導入され、ネイティブライブラリのアーキテクチャと一致している（Quartus: Windows x64 / Linux x64、macOS: arm64 / x86_64 Homebrew）。
 - [ ] **[`uv`](https://docs.astral.sh/uv/)**（推奨）または標準の **`pip` + `venv`** が `PATH` 上で利用できる。
 - [ ] **Windows/Linux**: **Quartus**（または **Quartus Programmer**）、JTAG サーバー、およびケーブルに対応する OS ドライバがインストール済みである。
-- [ ] **macOS**: Python と同じアーキテクチャの Homebrew で `brew install libftdi libusb` を実行済みである。直接 USB にアクセスする権限があり、他の OS ドライバ・ツールがケーブルを占有していない（UART 接続に Quartus・JTAG サーバーは不要）。
+- [ ] **macOS**: Python と同じアーキテクチャの Homebrew で `brew install libftdi libusb` を実行済みである。直接 USB にアクセスする権限があり、他の OS ドライバ・ツールがケーブルを占有していない（UART 接続に Quartus・JTAG サーバーは不要）。macOS でメモリコマンドを使う場合は、tkinter 経由の Tcl を含む Python も必要（§1.3）。
 - [ ] **FPGA に JTAG UART デザインがすでに書き込まれている**。
 
 > **配布範囲の境界**: `juart-cli` はサンプル Tcl スクリプトと FPGA デザインソースを同梱しますが、Quartus ツール、ベンダーの DLL/共有ライブラリと IP 実装、ケーブル OS ドライバは別途インストールが必要です。macOS の Homebrew ライブラリも別途導入が必要です。wheel/sdist には自前の Python モジュールを含みますが、ネイティブ dylib やビルド済み FPGA ビットストリームは同梱しません。元エンジンの Python フォークパッケージや別の Python バインディングには依存せず、子ワーカー内でのみ標準の `ctypes` を使ってロードします。macOS 統合の記述は現在のソースと新しくビルドしたパッケージが対象で、今回の変更で新しいリリースは公開しません。`juart` は設定済みの FPGA を使用し、FPGA のプログラミングやフラッシュ書き込みを自動実行しません。外部コマンド・Tcl スクリプトはユーザー権限でハードウェア状態を変更でき、サンドボックス化されていません。
@@ -63,9 +63,17 @@ python3 -m venv .venv
 
 ### 1.3 任意: インシステムメモリの環境設定
 
-この節と SOP 4 は Windows/Linux の `quartus` 専用です。macOS は `:memeset` / `:memget` と別名 `:mset` / `:mget` を、UART 切断・ファイル作成・ロック状態変更の前に拒否します。既存の UART 接続と未送信バッファは維持します。明示的な `--hdl-dir` / `--quartus-root` もハードウェアアクセス前に拒否し、環境の `QUARTUS_ROOTDIR` は無視します。
+Windows/Linux では Quartus でメモリコマンドを実行します。macOS では `--driver macos`（macOS のデフォルト）が `:memeset` / `:memget` と別名 `:mset` / `:mget` を Quartus なしでネイティブに実行し、同梱の `memset.tcl` / `memget.tcl`、安全チェック、UART の扱いは Windows/Linux と共通です（SOP 4）。`macos` ドライバでは `--quartus-root` を使用できず、環境の `QUARTUS_ROOTDIR` は無視します。
 
-メモリコマンドには、別途インストールした Quartus の **`quartus_stp`** と、互換性のあるメモリ対応 FPGA デザインが必要です。デフォルトの **`memset.tcl` / `memget.tcl`** はソースツリーの `src/juart/examples/scripts/`、インストール済みパッケージの `juart/examples/scripts/` に同梱されています。過去の講義資料や別途のスクリプト入手は不要です。
+**macOS の Tcl 要件**: `juart` を実行する Python に tkinter 経由の Tcl が含まれている必要があります。uv が管理する Python（例: ソースチェックアウトでの `uv run juart`）には含まれています。Homebrew の Python を使う場合は、対応する `python-tk` formula を導入する方法もあります。簡単な確認方法:
+
+```bash
+python -c "import tkinter; tkinter.Tcl()"
+```
+
+Tcl がない場合、メモリコマンドは事前検査で `this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python` を表示して失敗し、UART は接続されたままです。
+
+メモリコマンドには互換性のあるメモリ対応 FPGA デザインが必要で、Windows/Linux では別途インストールした Quartus の **`quartus_stp`** も必要です。デフォルトの **`memset.tcl` / `memget.tcl`** はソースツリーの `src/juart/examples/scripts/`、インストール済みパッケージの `juart/examples/scripts/` に同梱されています。過去の講義資料や別途のスクリプト入手は不要です。
 
 ```bash
 juart
@@ -82,6 +90,14 @@ Cygwin からは Cygwin Python ではなく、**ネイティブ Windows Python**
 ```bash
 juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
+
+macOS では POSIX パスを指定します。
+
+```bash
+juart --hdl-dir ~/my-scripts
+```
+
+macOS のカスタムスクリプトでも、Quartus のインシステムメモリ用 Tcl コマンド `get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file`（`-timeout` オプションを含む）と `qexit -success` / `qexit -error`（`quartus_stp` と同じく終了ステータス 0 / 3）を同じように使えます。macOS で使えるのはこれらのコマンドだけで、その他の Quartus Tcl パッケージやコマンドはありません。カスタムスクリプトはユーザー権限で動作する信頼対象のコードである点も変わりません（SOP 4）。
 
 メモリファイルの引数には、**Python を実行する OS のネイティブパス**またはそのプロセスのカレントディレクトリからの相対パスを使用します。Windows Python は `/cygdrive/...` のファイルパスを直接扱えないため、コマンドに入力する前に変換してください。空白を含むファイル名やパスは引用符で囲みます。`--shell` の設定でこのパス規則は変わりません。
 
@@ -256,8 +272,8 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 | `:h` / `:help` | ターミナル内にコマンド・キー一覧を表示します。 |
 | `:q` / `:quit`, `Ctrl+C` | UART リソースを解放し、未送信バッファを破棄（バイト数表示）、ログをフラッシュ停止して終了します。メモリ操作中の `Ctrl+C` はプログラムを終了せず、その操作のみ取り消します。 |
 | `:hex <pairs>` | 空白区切り 2 桁 HEX（1〜4096 バイト）を CR/LF なしで厳密送信（空バッファかつアイドル接続時のみ）。 |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Quartus 専用（macOS は切断前に拒否）。既存の入力ファイルからメモリへ書き込みます。拡張子は小文字の `.mif` または `.hex`。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Quartus 専用（macOS は切断前に拒否）。メモリを新規出力ファイルへダンプ/読み戻しします。拡張子は小文字の `.mif` または `.hex`。既存の出力ファイルは拒否します。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
+| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | 既存の入力ファイルからメモリへ書き込みます。拡張子は小文字の `.mif` または `.hex`。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
+| `:memget <instance> <filename>` / `:mget <instance> <filename>` | メモリを新規出力ファイルへダンプ/読み戻しします。拡張子は小文字の `.mif` または `.hex`。既存の出力ファイルは拒否します。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
 | `:view text`, `:view hex` | 受信表示を切り替え（`text` は非印字/制御バイトを `\xNN` へエスケープ、`hex` は大文字 16 進表示）。 |
 | `:log start <path>` | 新規 JSONL ログファイルを排他作成して記録開始（空白を含むパスは `:log start "path with spaces.jsonl"` のように引用符で囲む）。 |
 | `:log stop` | ログをフラッシュして閉じ、最終書き込みシーケンスと未書き込み件数を報告します。 |
@@ -349,7 +365,9 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 
 ### SOP 4: インシステムメモリのダンプ・書き込み・読み戻し
 
-**Windows/Linux の `quartus` 専用です。** macOS はメモリコマンドと別名を切断前に拒否します。以下のファイル準備・自動切断・メモリ復旧手順は macOS には適用しません。
+この手順は Windows/Linux の Quartus とネイティブの macOS ドライバの両方に適用します。macOS のメモリツールは隔離された子プロセスで動作し、UART と同じ juart 共通のハードウェアロックを保持します。
+
+**macOS の確認範囲**: USB-Blaster 経由の DE0-CV Cyclone V 5CEBA4F23C7（IDCODE `0x02B050DD`）で実機確認済みです。対象は実行時に変更可能な 2・7・8・32・40 ビット幅の RAM インスタンス、`.mif` と `.hex`、Quartus 25.1std のダンプおよびデザイン自身の UART 読み戻しと照合した全体・部分・オフセット指定の読み書き、カスタム `--hdl-dir` スクリプト、タイムアウト・取り消しからの復旧です。SLD ノードバージョン 1 と 2 のメモリノードに対応します（現行の Quartus はバージョン 2 を生成）。バージョン 0 のメモリノードを含むデザインは、現行の Quartus で再ビルドするよう促すメッセージとともに受け付けません。このボードでの実測速度は、32 ビットワードで読み出し約 5,000 ワード/秒、書き込み約 8,500 ワード/秒です。
 
 Linux のロック状態は絶対パスの `XDG_STATE_HOME/juart` に保存し、`XDG_STATE_HOME` が未設定・空・相対パスの場合は `~/.local/state/juart` を使用します。Windows では絶対パスの `LOCALAPPDATA` の `juart` サブディレクトリを使用します。既定のルートが無効なら、作業ディレクトリごとにロックを分けず、アクセスを拒否します。
 
@@ -381,9 +399,17 @@ Linux のメモリ操作には **カーネル 5.3 以降**と利用可能な `pi
 
 各操作では、UART が接続中なら `juart` が自動切断します。**操作前に接続しており、かつ子プロセスの終了と回収が確認された場合にのみ**再接続し、メモリ操作が失敗した場合にもこの規則を適用します。最初から切断中だった場合は切断状態を維持します。プロセスの後処理を確認できない場合は自動再接続しません。再接続の失敗はメモリ操作の結果とは**別に**報告します。`:s` で状態を確認し、原因を解決してから `:c` で復旧してください。送信モード、未送信バッファ、カーソルは保持され、**UART データの自動送信は行いません**。
 
-CLI が強制終了すると、OS の保護機能がメモリツールを終了します（Windows は Job 内のプロセスツリー、Linux は直接実行したネイティブツール）。中断した操作の記録がある場合、同じ OS アカウントで新しい `juart` によるデバイス検索・接続を遮断します。`:d` でプロセスの解放を確認して記録を整理し、`:c` で再接続してください。解放を確認できなければ遮断を続けるため、所有権ファイルを削除して回避しないでください。記録の整理はメモリ内容の完全性を保証せず、操作の再実行も行いません。他のベンダーアプリケーションや別ユーザーの操作まで制御する機能ではありません。
+Windows/Linux では、CLI が強制終了すると、OS の保護機能がメモリツールを終了します（Windows は Job 内のプロセスツリー、Linux は直接実行したネイティブツール）。中断した操作の記録がある場合、同じ OS アカウントで新しい `juart` によるデバイス検索・接続を遮断します。`:d` でプロセスの解放を確認して記録を整理し、`:c` で再接続してください。解放を確認できなければ遮断を続けるため、所有権ファイルを削除して回避しないでください。記録の整理はメモリ内容の完全性を保証せず、操作の再実行も行いません。他のベンダーアプリケーションや別ユーザーの操作まで制御する機能ではありません。macOS では、メモリ操作中の所有はメモリツールの子プロセスが保持する juart 共通のハードウェアロックが担います。
 
-ツール出力は端末制御文字を安全に表示しながらリアルタイムに出力します。**stdout/stderr 合計 1 MiB の上限**と **120 秒のタイムアウト**があり、上限超過やタイムアウトでは操作を失敗としてプロセスを後処理します。操作中の `Ctrl+C` はプログラムを終了せず、メモリ操作を取り消します。その間の他のキー入力や貼り付けは破棄し、後から再送しません。書き込みの失敗・取り消し時はメモリが一部変更されている可能性があるため、再試行前に読み戻して確認してください。自動再試行はしません。ネイティブのダンプツールには、指定された共有出力ディレクトリの一時パスではなく非公開の一時領域を渡します。解放確認後、出力先ファイルシステム上の開いた一時ファイル記述子を通してコピーし、既存ファイルを置き換えずに公開します。ディレクトリへの書き込み権限を持つ他のユーザーが公開後に項目を変更することまでは防ぎません。ダンプ保存には NTFS・ext4 などハードリンク対応のファイルシステムが必要で、非対応の場合は出力先を上書きせず失敗します。汎用の `:!` シェル連携も、従来どおり切断中のみ使用できる規則で引き続き利用できます。
+ツール出力は端末制御文字を安全に表示しながらリアルタイムに出力します。**stdout/stderr 合計 1 MiB の上限**と **120 秒のタイムアウト**があり、上限超過やタイムアウトでは操作を失敗としてプロセスを後処理します。操作中の `Ctrl+C` はプログラムを終了せず、メモリ操作を取り消します。その間の他のキー入力や貼り付けは破棄し、後から再送しません。書き込みの失敗・取り消し時はメモリが一部変更されている可能性があるため、再試行前に読み戻して確認してください。自動再試行はしません。macOS ではタイムアウトや取り消しの際にメモリツールの子プロセスを停止し、上記の規則に従って UART の対象を復元します。ネイティブのダンプツールには、指定された共有出力ディレクトリの一時パスではなく非公開の一時領域を渡します。解放確認後、出力先ファイルシステム上の開いた一時ファイル記述子を通してコピーし、既存ファイルを置き換えずに公開します。ディレクトリへの書き込み権限を持つ他のユーザーが公開後に項目を変更することまでは防ぎません。ダンプ保存には NTFS・ext4 などハードリンク対応のファイルシステムが必要で、非対応の場合は出力先を上書きせず失敗します。汎用の `:!` シェル連携も、従来どおり切断中のみ使用できる規則で引き続き利用できます。
+
+**メモリファイルの扱い**: `juart` が書き出すダンプは、どのプラットフォームでも Quartus と同じレイアウトです。macOS では `juart` 自身が入力ファイルを解釈し、Quartus の挙動に合わせています。
+
+- MIF の `ADDRESS_RADIX` / `DATA_RADIX` の既定値は `HEX` です。`DEC` は符号付きとして扱います。
+- MIF の `WIDTH` と `DEPTH` は必須で、`WIDTH` はインスタンスと一致する必要があります。ファイルの `DEPTH` が小さい場合、残りのワードは 0 になり、大きい場合は先頭のワードだけを使います。
+- 記述のないアドレスは 0 になり、同じアドレスへの代入は後のものが優先されます。`[a..b] : v0 v1;` は値の並びを範囲内で繰り返します。
+- Intel HEX は各ワードの下位 `WIDTH` ビットを使い、深さを超えるワードは無視します。幅が 8 の倍数なら、1 レコードに複数ワードを含められます。
+- 幅が 8 の倍数でない場合、複数ワードを含む HEX データレコードは macOS では受け付けません。Quartus がこのようなレコードを一貫して解釈しないためです。
 
 ---
 
@@ -418,7 +444,9 @@ macOS の追加診断:
 | USB 権限・ドライバ競合・所有権エラー | 直接 USB にアクセスする権限を確認し、ケーブルを占有する OS ドライバや他ツールを解放します。他の `juart` や元エンジン利用者の所有を先に終了してください。ロックファイル削除で回避しないでください。 |
 | 抜線・古いケーブル ID | 接続を復旧し、`--list-cables` の現在の識別子で起動し直します。検証構成では USB 抜線でボードの電源も失われるため、再接続だけで SRAM デザインが残るとは想定せず、識別を再確認して既知のイメージを復元します。順序や serial による自動代替や、不確定データの再送は行いません。 |
 | 曖昧な対象・不完全なスキャン・入れ子の階層・重複ランタイム ID | 対応する単一対象を確認してください。明示指定でも安全検証は回避できず、入れ子の階層は未対応です。 |
-| メモリコマンド・`--quartus-root`・`--hdl-dir` の拒否 | macOS の意図した制限です。メモリ操作は対応する Windows/Linux Quartus 環境で実行してください。 |
+| `--quartus-root` の拒否 | `macos` ドライバは Quartus を使用しません。オプションを外して起動してください。環境の `QUARTUS_ROOTDIR` は無視します。 |
+| メモリの事前検査で `this Python has no Tcl (tkinter) for memory scripts; …` | `juart` を実行する Python に Tcl（tkinter）がありません。UART は接続されたままです。uv が管理する Python（Tcl を含む。例: ソースチェックアウトでの `uv run juart`）で `juart` を実行するか、tkinter を含む Python（対応する `python-tk` formula を入れた Homebrew の Python など）を使用し、`python -c "import tkinter; tkinter.Tcl()"` で確認してください。 |
+| バージョン 0 のメモリノードの拒否 | デザインにバージョン 0 の SLD メモリノードが含まれています（対応はバージョン 1 と 2）。現行の Quartus（バージョン 2 を生成）でデザインを再ビルドしてください。 |
 
 ### 6.3 ログ関連エラー
 
@@ -442,6 +470,8 @@ uv run ruff check .
 pytest
 ruff check .
 ```
+
+任意で `JUART_MEMORY_GOLDENS=<dir>` を設定すると、`tests/test_memfile.py` が Quartus が書き出した元のダンプファイルと比較します。未設定の場合、その比較はスキップされます。
 
 ### 7.2 オプトイン実機 FPGA エコー受け入れテスト
 
@@ -492,4 +522,14 @@ uv run juart --quartus-root C:/altera/25.1std/qprogrammer
 - オペレータによる実際の抜線でケーブルの列挙結果からの消失を観測しました。抜線は**プローブ間**であり、この構成では USB ケーブルがボードにも給電するため、**USB 切断とボード電源喪失の複合事象**でした。ボード通電を保った USB 単独障害や、ネイティブ write 実行中の抜線を実証したものではありません。
 - 再接続後に再列挙と IDCODE **`02b050dd`** の再確認を行い、ハッシュ記録済みの `echo_memory` を揮発性 SRAM に復元しました。新しいタグ付き **65,536 バイトの厳密エコーは PASS** でした。これは復元後の比較結果であり、障害前の不明な受理バイト数を確定するものではありません。
 
-証拠は `dist/physical-unplug-result.json`、`dist/physical-programming.jsonl`、`dist/physical-echo.jsonl`、`dist/physical-stress-attempt2.json`、`dist/physical-cycles-summary.json`、`dist/physical-faults.jsonl` に記録されています。元エンジンの過去の結果は由来の記録に留まります。**この限定された UART 実装範囲の最終アーキテクチャ・QA・受け入れレビューは合格しました。** Windows の全機能との同等性や、リリース済み・特定バージョン収録済みという主張ではありません。
+証拠は `dist/physical-unplug-result.json`、`dist/physical-programming.jsonl`、`dist/physical-echo.jsonl`、`dist/physical-stress-attempt2.json`、`dist/physical-cycles-summary.json`、`dist/physical-faults.jsonl` に記録されています。元エンジンの過去の結果は由来の記録に留まります。**この限定された UART 実装範囲の最終アーキテクチャ・QA・受け入れレビューは合格しました。** リリース済み・特定バージョン収録済みという主張ではありません。
+
+### 7.5 オプトインの macOS メモリ往復テスト
+
+> **前提**: macOS 上で Tcl を含む Python（§1.3）を使用し、JTAG UART と実行時に変更可能なメモリインスタンスを持つデザイン（例: `echo_memory`）が FPGA に**すでにロード済み**であること。FPGA のプログラミングは行わず、テスト後のメモリ内容は元のままです。`JUART_RUN_MACOS_MEMORY=1` を設定しない限りスキップされます。
+
+```bash
+JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py
+```
+
+実際の UART を使う Session 経由で memget により `.mif` と `.hex` を読み出し、同じ内容を書き戻してから再度読み出して比較します。
