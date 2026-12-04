@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from juart import _memfile
 from juart._memory_owner import LeasedToolOwner, MemoryOwner, reconcile
 from juart._private_temp import private_temporary_directory
 from juart.backends.base import Target, TransportError
@@ -152,6 +153,8 @@ class QuartusMemory:
     # Quartus never reads stdin; the macOS tool treats stdin EOF as owner loss.
     _STDIN = asyncio.subprocess.DEVNULL
     _LABEL = "Quartus memory"
+    # Largest dump published, in bytes; None leaves the vendor tool's output unbounded.
+    _PUBLISH_LIMIT: int | None = None
 
     def prepare(self, operation: str, instance: str, filename: str) -> MemoryRequest:
         """Capture input before UART disconnect; never overwrite a memget destination."""
@@ -391,6 +394,13 @@ class QuartusMemory:
             self._output_directory = None
             self._output_directory_identity = None
 
+    @staticmethod
+    def _oversized(limit: int) -> TransportError:
+        return TransportError(
+            f"Memory dump exceeds the {limit}-byte limit; nothing was published.",
+            code="memory",
+        )
+
     def _publish_output(self, destination: Path) -> None:
         assert self._temporary is not None
         if not self._matches_file(self._temporary, self._temporary_identity):
@@ -410,6 +420,9 @@ class QuartusMemory:
                 or not self._matches_file(self._temporary, self._temporary_identity)
             ):
                 raise TransportError("Memory output temporary file was replaced.", code="memory")
+            limit = self._PUBLISH_LIMIT
+            if limit is not None and current.st_size > limit:
+                raise self._oversized(limit)
             descriptor, name = tempfile.mkstemp(
                 prefix=".juart-memory-", suffix=destination.suffix, dir=destination.parent
             )
@@ -420,7 +433,11 @@ class QuartusMemory:
                 with os.fdopen(descriptor, "wb") as output:
                     current = os.fstat(output.fileno())
                     self._publication_identity = (current.st_dev, current.st_ino)
+                    copied = 0
                     while chunk := source.read(_COPY_CHUNK_SIZE):
+                        copied += len(chunk)
+                        if limit is not None and copied > limit:
+                            raise self._oversized(limit)
                         output.write(chunk)
                     output.flush()
                     if not self._matches_file(self._temporary, self._temporary_identity):
@@ -590,6 +607,7 @@ class MacOSMemory(QuartusMemory):
     _MODULE = "juart.backends._macos_memory"
     _STDIN = asyncio.subprocess.PIPE
     _LABEL = "Memory tool"
+    _PUBLISH_LIMIT = _memfile.MAX_FILE_BYTES
 
     def __init__(self, hdl_dir: str | None = None, *, timeout: float = 120.0) -> None:
         super().__init__(None, hdl_dir, timeout=timeout)

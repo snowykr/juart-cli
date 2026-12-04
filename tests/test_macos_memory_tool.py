@@ -444,3 +444,45 @@ def test_reconnect_refuses_changed_instances(tmp_path):
             )
     finally:
         native.close()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "memget",
+        "memset",
+        "read_content_from_memory -instance_index 0 -start_address 0 -word_count 1",
+        "write_content_to_memory -instance_index 0 -start_address 0 -word_count 1 -content 1",
+    ],
+)
+def test_oversized_reported_geometry_is_refused_before_any_data_scan(tmp_path, capfd, command):
+    # A device can report up to 2**24 words; a 1-bit dump of that depth exceeds 64 MiB.
+    node = SimMemory("BIG", 1, 1 << 24, words=[])
+    hardware = Hardware(node)
+    output = tmp_path / "dump.mif"
+    if command in {"memget", "memset"}:
+        if command == "memset":
+            output.write_bytes(_memfile.serialize([1], ".mif", 1))
+        script = SCRIPTS / f"{command}.tcl"
+        assert hardware.run(script, "BIG", str(output), CABLE, "1") == 3
+        assert "too large for this tool" in capfd.readouterr().err
+        assert command == "memset" or not output.exists()
+    else:
+        body = _edit(f'if {{[catch {{{command}}} m]}} {{ puts "ERR<$m>" }}\n')
+        assert hardware.run(custom(tmp_path, body), "BIG", "x.mif", CABLE, "1") == 0
+        assert "ERR<ERROR: The memory instance is too large" in capfd.readouterr().out
+    assert not data_scans(node)
+
+
+@pytest.mark.parametrize("suffix", [".mif", ".hex"])
+def test_geometry_limit_admits_the_largest_dump_that_fits(monkeypatch, tmp_path, suffix):
+    limit = max(_memfile.dump_bound(8, 16, kind) for kind in (".mif", ".hex"))
+    monkeypatch.setattr(_memfile, "MAX_FILE_BYTES", limit)
+    words = [index % 2 for index in range(16)]
+    output = tmp_path / ("dump" + suffix)
+    node = SimMemory("AB", 8, 16, words=words)
+    assert Hardware(node).run(SCRIPTS / "memget.tcl", "AB", str(output), CABLE, "1") == 0
+    assert _memfile.parse(output.read_bytes(), suffix, 8, 16) == words
+    larger = SimMemory("AB", 8, 17, words=[0] * 17)
+    assert Hardware(larger).run(SCRIPTS / "memget.tcl", "AB", str(output), CABLE, "1") == 3
+    assert not data_scans(larger)

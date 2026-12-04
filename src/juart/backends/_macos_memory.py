@@ -235,7 +235,14 @@ class Native:
             self._command_deadline()
             if len(chain.devices) < number or access.instances() != instances:
                 raise ToolError("Editable memory instances changed after reconnecting.")
-        return access, instances[index]
+        instance = instances[index]
+        try:
+            # One bound, before any data scan, on every read, content string, parsed
+            # file and dump a command can build from the device-reported geometry.
+            _memfile.check_dump_size(instance.width, instance.depth)
+        except _memfile.MemoryFileError as exc:
+            raise ToolError(f"The memory instance is too large for this tool: {exc}.") from None
+        return access, instance
 
     def _read_words(self, parsed, start: int, count: int) -> tuple[ismce.MemoryInstance, list[int]]:
         access, instance = self._instance(parsed["instance_index"])
