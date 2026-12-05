@@ -37,6 +37,7 @@ class Session:
         on_rx: Callable[[bytes], None] | None = None,
         on_change: Callable[[], None] | None = None,
         write_timeout: float = 2.0,
+        concurrent_io: bool = False,
     ):
         if not isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("write_timeout must be finite and positive")
@@ -48,6 +49,7 @@ class Session:
         self.on_rx = on_rx
         self.on_change = on_change
         self.write_timeout = write_timeout
+        self.concurrent_io = concurrent_io
         self.state = "DISCONNECTED"
         self.mode = "direct"
         self.context = "TRANSMIT"
@@ -390,7 +392,8 @@ class Session:
                 if self.state != "DISCONNECTED" or self._owns_transport:
                     return self._error("Memory command not started: UART release is unconfirmed.")
                 self._memory_needs_close = True
-                self._notice(f"Memory {operation}: running Quartus memory tool.")
+                tool = getattr(self.memory, "TOOL_NAME", "memory tool")
+                self._notice(f"Memory {operation}: running {tool}.")
                 await self.memory.run(request, target, self._notice)
             except asyncio.CancelledError:
                 command_error = "Memory command cancelled; no UART bytes were replayed."
@@ -460,10 +463,15 @@ class Session:
     async def _receive(self, generation: int) -> None:
         try:
             while not self._stop_io and generation == self._generation:
-                async with self._io_lock:
-                    if self._stop_io:
-                        return
+                if self.concurrent_io:
                     data = await asyncio.wait_for(self.transport.read(4096, 0.5), 0.75)
+                else:
+                    async with self._io_lock:
+                        if self._stop_io or generation != self._generation:
+                            return
+                        data = await asyncio.wait_for(self.transport.read(4096, 0.5), 0.75)
+                if self._stop_io or generation != self._generation:
+                    return
                 if data:
                     self._log("rx", data=data.hex())
                     if self.on_rx is not None:

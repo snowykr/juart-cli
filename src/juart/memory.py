@@ -1,4 +1,4 @@
-"""Quartus memory tools with exclusive, bounded child ownership."""
+"""Memory tools (Quartus or native macOS) with exclusive, bounded child ownership."""
 
 from __future__ import annotations
 
@@ -6,13 +6,17 @@ import asyncio
 import codecs
 import math
 import os
+import platform
 import stat
+import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from juart._memory_owner import MemoryOwner, reconcile
+from juart import _memfile
+from juart._memory_owner import LeasedToolOwner, MemoryOwner, reconcile
 from juart._private_temp import private_temporary_directory
 from juart.backends.base import Target, TransportError
 from juart.backends.quartus import Installation, _environment, _installation
@@ -31,7 +35,7 @@ class MemoryRequest:
     input_filename: Path
     script: Path
     executable: Path
-    installation: Installation
+    installation: Installation | None
 
 
 async def _reap(process: asyncio.subprocess.Process) -> None:
@@ -109,6 +113,52 @@ class QuartusMemory:
             self._owner.finish()
             self._owner = None
 
+    def _tool(self) -> tuple[Path, Installation | None]:
+        """Resolve the native memory tool; raise ValueError when it is unavailable."""
+        if platform.system() == "Darwin":
+            raise TransportError(
+                "Quartus memory tools are unsupported on macOS; UART remains connected. "
+                "Use the macos driver for native memory access.",
+                code="unsupported",
+            )
+        installation = _installation(self.root)
+        executable = installation.directory / (
+            "quartus_stp.exe" if installation.system == "Windows" else "quartus_stp"
+        )
+        if not executable.is_file():
+            raise ValueError(f"Quartus memory tool not found: {executable}")
+        return executable, installation
+
+    def _new_owner(self):
+        return MemoryOwner()
+
+    def _command(
+        self, request: MemoryRequest, filename: Path, target: Target
+    ) -> tuple[list[str], dict]:
+        assert request.installation is not None
+        return (
+            [
+                str(request.executable),
+                "-t",
+                str(_GUARD),
+                str(request.script),
+                request.instance,
+                str(filename),
+                target.cable or "",
+                "" if target.device is None else str(target.device),
+            ],
+            _environment(request.installation),
+        )
+
+    # Quartus never reads stdin; the macOS tool treats stdin EOF as owner loss.
+    _STDIN = asyncio.subprocess.DEVNULL
+    _LABEL = "Quartus memory"
+    TOOL_NAME = "Quartus memory tool"
+    # Largest dump published and largest memeset input snapshotted, in bytes; None
+    # leaves the vendor tool's files unbounded.
+    _PUBLISH_LIMIT: int | None = None
+    _INPUT_LIMIT: int | None = None
+
     def prepare(self, operation: str, instance: str, filename: str) -> MemoryRequest:
         """Capture input before UART disconnect; never overwrite a memget destination."""
         if self.busy:
@@ -146,12 +196,7 @@ class QuartusMemory:
                 )
             with script.open("rb"):
                 pass
-            installation = _installation(self.root)
-            executable = installation.directory / (
-                "quartus_stp.exe" if installation.system == "Windows" else "quartus_stp"
-            )
-            if not executable.is_file():
-                raise ValueError(f"Quartus memory tool not found: {executable}")
+            executable, installation = self._tool()
             with _GUARD.open("rb"):
                 pass
             input_filename = path
@@ -183,6 +228,12 @@ class QuartusMemory:
             before = os.fstat(source.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("memory source must be an existing readable regular file")
+            limit = self._INPUT_LIMIT
+            if limit is not None and before.st_size > limit:
+                # Refused before any copy; the copy below never exceeds st_size.
+                raise ValueError(
+                    f"memory source is {before.st_size} bytes; the limit is {limit} bytes"
+                )
             # GC/atexit cannot prove native release; only explicit cleanup may delete input.
             self._snapshot = private_temporary_directory(prefix="juart-memory-input-")
             descriptor, name = tempfile.mkstemp(dir=self._snapshot.name, suffix=path.suffix)
@@ -237,7 +288,7 @@ class QuartusMemory:
             total += len(chunk)
             if total > _OUTPUT_LIMIT:
                 raise TransportError(
-                    f"Quartus memory output exceeded the {_OUTPUT_LIMIT}-byte output limit.",
+                    f"{self._LABEL} output exceeded the {_OUTPUT_LIMIT}-byte output limit.",
                     code="memory",
                 )
             # The terminal's notice consumer escapes control sequences, never ANSI-renders them.
@@ -352,6 +403,13 @@ class QuartusMemory:
             self._output_directory = None
             self._output_directory_identity = None
 
+    @staticmethod
+    def _oversized(limit: int) -> TransportError:
+        return TransportError(
+            f"Memory dump exceeds the {limit}-byte limit; nothing was published.",
+            code="memory",
+        )
+
     def _publish_output(self, destination: Path) -> None:
         assert self._temporary is not None
         if not self._matches_file(self._temporary, self._temporary_identity):
@@ -371,6 +429,9 @@ class QuartusMemory:
                 or not self._matches_file(self._temporary, self._temporary_identity)
             ):
                 raise TransportError("Memory output temporary file was replaced.", code="memory")
+            limit = self._PUBLISH_LIMIT
+            if limit is not None and current.st_size > limit:
+                raise self._oversized(limit)
             descriptor, name = tempfile.mkstemp(
                 prefix=".juart-memory-", suffix=destination.suffix, dir=destination.parent
             )
@@ -381,7 +442,11 @@ class QuartusMemory:
                 with os.fdopen(descriptor, "wb") as output:
                     current = os.fstat(output.fileno())
                     self._publication_identity = (current.st_dev, current.st_ino)
+                    copied = 0
                     while chunk := source.read(_COPY_CHUNK_SIZE):
+                        copied += len(chunk)
+                        if limit is not None and copied > limit:
+                            raise self._oversized(limit)
                         output.write(chunk)
                     output.flush()
                     if not self._matches_file(self._temporary, self._temporary_identity):
@@ -425,7 +490,7 @@ class QuartusMemory:
                 raise TransportError(
                     "Memory operations require the sole device (device 1).", code="target"
                 )
-            owner = MemoryOwner()
+            owner = self._new_owner()
             owner.acquire()
             self._owner = owner
             filename = request.input_filename
@@ -446,23 +511,11 @@ class QuartusMemory:
                     os.close(descriptor)
                 filename = self._temporary
             async with asyncio.timeout(self.timeout):
-                argv, launch_kwargs = owner.launch(
-                    [
-                        str(request.executable),
-                        "-t",
-                        str(_GUARD),
-                        str(request.script),
-                        request.instance,
-                        str(filename),
-                        target.cable or "",
-                        "" if target.device is None else str(target.device),
-                    ],
-                    _environment(request.installation),
-                )
+                argv, launch_kwargs = owner.launch(*self._command(request, filename, target))
                 self._spawn = asyncio.create_task(
                     asyncio.create_subprocess_exec(
                         *argv,
-                        stdin=asyncio.subprocess.DEVNULL,
+                        stdin=self._STDIN,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
                         **launch_kwargs,
@@ -475,7 +528,7 @@ class QuartusMemory:
                 await asyncio.shield(self._reader)
                 if self._process.returncode != 0:
                     raise TransportError(
-                        f"Quartus memory operation failed (exit {self._process.returncode}).",
+                        f"{self._LABEL} operation failed (exit {self._process.returncode}).",
                         code="memory",
                     )
                 self._process = None
@@ -490,10 +543,10 @@ class QuartusMemory:
             if isinstance(exc, TransportError):
                 raise
             if isinstance(exc, TimeoutError):
-                raise TransportError("Quartus memory operation timed out.", code="timeout") from exc
+                raise TransportError(f"{self._LABEL} operation timed out.", code="timeout") from exc
             if isinstance(exc, Exception):
                 raise TransportError(
-                    f"Quartus memory operation failed: {exc}", code="memory"
+                    f"{self._LABEL} operation failed: {exc}", code="memory"
                 ) from exc
             raise
         else:
@@ -528,3 +581,80 @@ class QuartusMemory:
         if cancelled:
             raise asyncio.CancelledError()
         return reconcile()
+
+
+_TCL_PROBE: bool | None = None
+
+
+def _embedded_tcl_available() -> bool:
+    """Probe tkinter's Tcl in an isolated child; the CLI process never loads Tcl."""
+    global _TCL_PROBE
+    if _TCL_PROBE is None:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", "import tkinter; tkinter.Tcl()"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            _TCL_PROBE = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _TCL_PROBE = False
+    return _TCL_PROBE
+
+
+class MacOSMemory(QuartusMemory):
+    """Native macOS memory access with the same scripts, guard and lifecycle.
+
+    The guard and memory scripts run unchanged in an embedded Tcl interpreter in
+    a leased first-party child, which provides the memory-edit Tcl commands over
+    the native USB-Blaster engine.
+    """
+
+    _MODULE = "juart.backends._macos_memory"
+    _STDIN = asyncio.subprocess.PIPE
+    _LABEL = "Memory tool"
+    TOOL_NAME = "memory tool"
+    # The tool child accepts at most one hour; refuse longer values up front.
+    MAX_TIMEOUT = 3600.0
+    _PUBLISH_LIMIT = _memfile.MAX_FILE_BYTES
+    _INPUT_LIMIT = _memfile.MAX_FILE_BYTES
+
+    def __init__(self, hdl_dir: str | None = None, *, timeout: float = 120.0) -> None:
+        if math.isfinite(timeout) and timeout > self.MAX_TIMEOUT:
+            raise ValueError(f"timeout must be at most {self.MAX_TIMEOUT:g} seconds on macOS")
+        super().__init__(None, hdl_dir, timeout=timeout)
+
+    def _tool(self) -> tuple[Path, Installation | None]:
+        if platform.system() != "Darwin":
+            raise ValueError("native macOS memory access requires macOS")
+        if not _embedded_tcl_available():
+            raise ValueError(
+                "this Python has no Tcl (tkinter) for memory scripts; run juart with a "
+                "Python that includes tkinter, such as a uv-managed Python"
+            )
+        return Path(sys.executable), None
+
+    def _new_owner(self):
+        return LeasedToolOwner()
+
+    def _command(
+        self, request: MemoryRequest, filename: Path, target: Target
+    ) -> tuple[list[str], dict]:
+        env = os.environ.copy()
+        env["JUART_RUN_HARDWARE"] = "0"
+        return (
+            [
+                self._MODULE,
+                repr(self.timeout),
+                str(_GUARD),
+                str(request.script),
+                request.instance,
+                str(filename),
+                target.cable or "",
+                "" if target.device is None else str(target.device),
+            ],
+            env,
+        )

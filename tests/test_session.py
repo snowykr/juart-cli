@@ -257,6 +257,124 @@ async def env():
         await session.shutdown()
 
 
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_receive_can_progress_during_write_only_when_enabled(concurrent):
+    transport = FakeTransport()
+    transport.write_gate = asyncio.Event()
+    received = asyncio.Event()
+    session = Session(transport, concurrent_io=concurrent, on_rx=lambda data: received.set())
+    try:
+        await session.connect()
+        assert session._submit(b"pending", "direct").ok
+        await asyncio.wait_for(transport.write_entered.wait(), 1)
+        transport.received.append(b"response")
+        if concurrent:
+            await asyncio.wait_for(received.wait(), 1)
+            assert not session._send_task.done()
+        else:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(received.wait(), 0.05)
+        transport.write_gate.set()
+        await asyncio.wait_for(session._send_task, 1)
+        await asyncio.wait_for(received.wait(), 1)
+        assert transport.written == b"pending"
+    finally:
+        transport.write_gate.set()
+        await session.shutdown()
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_receive_discards_data_after_generation_changes(concurrent):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    transport = FakeTransport()
+
+    async def delayed_read(max_bytes, timeout):
+        entered.set()
+        await release.wait()
+        return b"stale"
+
+    transport.read = delayed_read
+    received = []
+    session = Session(transport, concurrent_io=concurrent, on_rx=received.append)
+    try:
+        await session.connect()
+        await asyncio.wait_for(entered.wait(), 1)
+        rx = session._rx_task
+        session._generation += 1
+        release.set()
+        await asyncio.wait_for(rx, 1)
+        assert received == []
+    finally:
+        release.set()
+        await session.shutdown()
+
+
+@pytest.mark.parametrize("command", ["memeset ram missing.hex", "mget ram output.hex"])
+async def test_native_macos_memory_preflight_failure_keeps_uart(monkeypatch, command):
+    monkeypatch.setattr(memory_module.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(memory_module, "_embedded_tcl_available", lambda: False)
+    transport = MemoryTransport()
+    runner = memory_module.MacOSMemory()
+    session = Session(transport, memory=runner, concurrent_io=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("failed macOS memory preflight touched files or ownership")
+
+    monkeypatch.setattr(memory_module, "reconcile", forbidden)
+    monkeypatch.setattr(runner, "_snapshot_input", forbidden)
+    try:
+        await session.connect()
+        generation = session._generation
+        assert not (await session.execute(command)).ok
+        assert "tkinter" in session.last_error
+        assert session.state == "CONNECTED" and session._generation == generation
+        assert transport.close_calls == 0 and transport.events == ["uart.connect"]
+        assert not runner.busy and runner._prepared is None
+    finally:
+        monkeypatch.undo()
+        await session.shutdown()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "memeset ram missing.hex",
+        "mset ram missing.hex",
+        "memget ram output.hex",
+        "mget ram output.hex",
+    ],
+)
+async def test_darwin_memory_preflight_preserves_connected_uart(monkeypatch, command):
+    monkeypatch.setattr(memory_module.platform, "system", lambda: "Darwin")
+    transport = MemoryTransport()
+    runner = memory_module.QuartusMemory()
+    session = Session(transport, memory=runner, concurrent_io=True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Darwin memory preflight touched files or ownership")
+
+    monkeypatch.setattr(memory_module, "_installation", forbidden)
+    monkeypatch.setattr(memory_module, "reconcile", forbidden)
+    monkeypatch.setattr(runner, "_snapshot_input", forbidden)
+    try:
+        await session.connect()
+        generation = session._generation
+        target = session.target
+        assert not (await session.execute(command)).ok
+        assert "unsupported on macOS" in session.last_error
+        assert session.state == "CONNECTED"
+        assert session._generation == generation and session.target == target
+        assert transport.close_calls == 0 and transport.events == ["uart.connect"]
+        assert not runner.busy and runner._prepared is None
+        assert session._submit(b"same connection", "direct").ok
+        await asyncio.wait_for(session._send_task, 1)
+        assert transport.written == b"same connection"
+    finally:
+        monkeypatch.undo()
+        await session.shutdown()
+
+
 async def connected_buffer(env, text="abc"):
     session, transport, *_ = env
     await session.connect()
@@ -895,6 +1013,7 @@ async def test_memory_connected_order_pinned_target_and_exact_editor_retention(
     assert session.history == history
     assert "fake memory output" in messages
     assert any("restoring the original UART target" in message for message in messages)
+    assert f"Memory {operation}: running memory tool." in messages
 
 
 async def test_memory_initially_disconnected_never_connects(memory_env):
@@ -1425,3 +1544,15 @@ async def test_memory_help_lists_canonical_commands_and_aliases(memory_env):
     assert (await session.execute("help")).ok
     for name in (":mset", ":memeset", ":mget", ":memget"):
         assert name in messages[-1]
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected"), [("Quartus memory tool", "Quartus memory tool"), (None, "memory tool")]
+)
+async def test_memory_notice_names_the_runner_tool(memory_env, tool, expected):
+    session, _, memory, messages = memory_env
+    if tool is not None:
+        memory.TOOL_NAME = tool  # QuartusMemory keeps the Windows/Linux wording
+    await session.connect()
+    assert (await session.execute(':memget ram "dump.mif"')).ok
+    assert f"Memory memget: running {expected}." in messages

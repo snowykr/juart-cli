@@ -25,7 +25,21 @@ def test_shell_ctrl_c_returns_to_cli_in_real_terminal():
     pid, master = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
-        os.execv(sys.executable, [sys.executable, "-m", "juart", "--shell", shell])
+        # Exercise the real CLI/terminal/shell without probing an attached cable.
+        script = """
+from juart.backends import quartus, macos
+from juart.backends.base import TransportError
+from juart.cli import main
+class UnavailableTransport:
+    def __init__(self, *args, **kwargs): pass
+    async def connect(self, target):
+        raise TransportError('hardware-free PTY peer is disconnected', code='target')
+    async def close(self): pass
+    def info(self): return {'driver': 'pty-test', 'connected': False}
+quartus.QuartusTransport = macos.MacOSTransport = UnavailableTransport
+raise SystemExit(main())
+"""
+        os.execv(sys.executable, [sys.executable, "-c", script, "--shell", shell])
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
     captured = bytearray()
     reaped = False

@@ -1,8 +1,10 @@
-"""Fail-closed hardware leases and memory ownership (native Linux and Windows).
+"""Fail-closed hardware leases and native memory ownership.
 
 The memory journal is evidence, not a PID kill list. Linux binds the directly
 exec'd native tool, not descendants which deliberately escape its lifetime.
 The inherited lease covers unregistered launchers and journal-free UART workers.
+On macOS a journal without process identities marks a memory operation as in
+progress; the lease alone proves that its first-party holders are gone.
 """
 
 from __future__ import annotations
@@ -153,12 +155,22 @@ def _validate(record: object) -> None:
         raise ValueError("invalid journal fields")
     if type(record["version"]) is not int or record["version"] != 1:
         raise ValueError("unsupported journal version")
-    if record["platform"] not in {"linux", "win32"}:
+    if record["platform"] not in {"linux", "win32", "darwin"}:
         raise ValueError("unsupported journal")
     if str(uuid.UUID(record["operation"])) != record["operation"]:
         raise ValueError("invalid operation identity")
     if record["phase"] not in _PHASES:
         raise ValueError("invalid phase")
+    if record["platform"] == "darwin":
+        # Only the shared lease proves release on macOS; no process identity is kept.
+        if (record["owner"], record["child"], record["phase"], record["job"]) != (
+            None,
+            None,
+            "acquired",
+            None,
+        ):
+            raise ValueError("invalid macOS journal")
+        return
     _validate_identity(record["owner"], record["platform"])
     if record["child"] is not None:
         _validate_identity(record["child"], record["platform"])
@@ -242,7 +254,7 @@ class _Lease:
         self.handle: int | None = None
         if sys.platform == "win32":
             self.handle = _windows().lease(path)
-        elif sys.platform == "linux":
+        elif sys.platform in {"linux", "darwin"}:
             import fcntl
 
             self.fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -376,10 +388,18 @@ class HardwareLease:
         self._spawn_pending = True
         return lease, kwargs
 
-    def launch_worker(self, env: dict) -> tuple[list[str], dict]:
+    def launch_worker(
+        self, env: dict, *, module: str = "juart.backends._quartus_worker"
+    ) -> tuple[list[str], dict]:
+        if module not in {
+            "juart.backends._quartus_worker",
+            "juart.backends._macos_worker",
+            "juart.backends._macos_memory",
+        }:
+            raise ValueError("unsupported hardware worker module")
         lease, kwargs = self._launch(env)
         try:
-            return _helper_argv("juart.backends._quartus_worker", lease), kwargs
+            return _helper_argv(module, lease), kwargs
         except BaseException:
             self.spawned(None)
             raise
@@ -400,17 +420,98 @@ class HardwareLease:
         self._spawn_pending = False
         self._process = process
 
-    def close(self) -> None:
-        """Release only after the caller confirms worker/discovery wait/reap."""
+    def check_released(self) -> None:
+        """Raise unless every child using this lease has been adopted and reaped."""
         if self._spawn_pending:
             raise _error("Hardware child spawn has not been adopted.")
         if self._process is not None and self._process.returncode is None:
             raise _error("Hardware child has not been waited/reaped.")
+
+    def close(self) -> None:
+        """Release only after the caller confirms worker/discovery wait/reap."""
+        self.check_released()
         if self._lease is not None:
             self._lease.close()
             self._lease = None
         self._process = None
         self._closed = True
+
+
+class LeasedToolOwner:
+    """macOS memory ownership: the first-party tool child holds the inherited lease.
+
+    The tool loads no vendor code and starts no children of its own, so the
+    shared hardware lease plus waiting/reaping the adopted process is complete
+    release evidence. Once spawned, the tool may have changed memory.
+
+    A journal written under the lease before any launch marks the operation as in
+    progress. Only finish() clears it, after the child is reaped and while this
+    owner can still report the outcome. If the owner dies first, the journal blocks
+    later hardware access until reconcile() reports the memory state as unknown.
+    """
+
+    def __init__(self, state_path: Path | None = None):
+        self._lease = HardwareLease(state_path)
+        self._process = None
+        self._started = False
+        self._operation: str | None = None
+
+    def acquire(self) -> None:
+        self._lease.acquire()
+        try:
+            operation = str(uuid.uuid4())
+            _write(
+                self._lease.path,
+                {
+                    "version": 1,
+                    "platform": "darwin",
+                    "operation": operation,
+                    "owner": None,
+                    "child": None,
+                    "phase": "acquired",
+                    "job": None,
+                },
+            )
+            self._operation = operation
+        except BaseException:
+            self._lease.close()
+            raise
+
+    def launch(self, argv: list[str], env: dict) -> tuple[list[str], dict]:
+        module, *arguments = argv
+        if not all(isinstance(arg, str) and "\x00" not in arg for arg in arguments):
+            raise ValueError("memory argv must contain non-NUL strings")
+        helper, kwargs = self._lease.launch_worker(env, module=module)
+        return [*helper, *arguments], kwargs
+
+    def spawned(self, process=None) -> None:
+        self._lease.spawned(process)
+        if process is not None:
+            self._process = process
+            self._started = True
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    def terminate(self) -> None:
+        if self._process is not None and self._process.returncode is None:
+            try:
+                self._process.kill()
+            except ProcessLookupError:
+                pass
+
+    def finish(self) -> None:
+        """Only after the adopted child (or failed spawn) has been waited/reaped."""
+        self._lease.check_released()
+        if self._operation is not None:
+            _owned(self._lease.path, self._operation)
+            # Cleared while the lease is still held, so no other process can observe
+            # hardware access between the operation and its record disappearing.
+            self._lease.path.unlink()
+            self._operation = None
+        self._lease.close()
+        self._process = None
 
 
 class MemoryOwner:
@@ -429,6 +530,8 @@ class MemoryOwner:
         self._spawn_pending = False
 
     def acquire(self) -> None:
+        if sys.platform not in {"linux", "win32"}:
+            raise _error("Native memory containment supports only Windows and Linux.")
         if self._lease is not None or self._finished:
             raise _error("Memory owner cannot be reused.")
         if sys.platform == "linux":
@@ -462,6 +565,8 @@ class MemoryOwner:
             raise
 
     def launch(self, argv: list[str], env: dict) -> tuple[list[str], dict]:
+        if sys.platform not in {"linux", "win32"}:
+            raise _error("Native memory containment supports only Windows and Linux.")
         if self._lease is None or self._attempted or self._operation is None:
             raise _error("Memory owner is not ready to launch.")
         if not argv or not all(isinstance(arg, str) and "\x00" not in arg for arg in argv):
@@ -701,8 +806,11 @@ def reconcile() -> str | None:
     if sys.platform not in {"linux", "win32"}:
         # An idle CLI may still be used for local editing/shell access on macOS.
         # Never erase a copied native-platform recovery record here.
-        if _read(path) is None:
+        record = _read(path)
+        if record is None:
             return None
+        if sys.platform == "darwin" and record["platform"] == "darwin":
+            return _reconcile_darwin(path)
         raise _error("Memory recovery requires the original native platform.")
     path, lease = _reserve(path)
     job = None
@@ -732,6 +840,30 @@ def reconcile() -> str | None:
     finally:
         if job is not None:
             _windows().close(job)
+        lease.close()
+
+
+def _reconcile_darwin(path: Path) -> str | None:
+    path = _directory(path)
+    try:
+        lease = _Lease(path.with_suffix(path.suffix + ".lock"))
+    except BlockingIOError:
+        # Another juart process (or its tool) holds the lease and may still own this
+        # record; it stays in place and keeps blocking hardware access until then.
+        return "Another juart process holds the hardware; its memory operation record remains."
+    except OSError as exc:
+        raise _error("Hardware is in use or its lease cannot be acquired.") from exc
+    try:
+        record = _read(path)
+        if record is None:
+            return None
+        if record["platform"] != "darwin":
+            raise _error("Memory recovery requires the original native platform.")
+        # The owner held this lease for the whole operation and its tool child
+        # inherited it; holding it now proves both are gone.
+        path.unlink()
+        return "Recovered an interrupted memory operation; its hardware result is unknown."
+    finally:
         lease.close()
 
 

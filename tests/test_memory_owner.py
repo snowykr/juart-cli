@@ -282,6 +282,24 @@ def test_state_consumers_use_canonical_path_after_reservation(
     assert not canonical.exists()
 
 
+@pytest.mark.parametrize("entry", ["acquire", "launch"])
+def test_darwin_memory_ownership_rejects_before_reserve_or_journal(monkeypatch, tmp_path, entry):
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    forbidden = Mock(side_effect=AssertionError("Darwin must not reserve or journal memory"))
+    for name in ("_reserve", "_read", "_write", "_identity", "_require_linux_pidfds"):
+        monkeypatch.setattr(ownership, name, forbidden)
+    path = tmp_path / "absent" / "memory.json"
+    owner = ownership.MemoryOwner(path)
+    with pytest.raises(TransportError, match="only Windows and Linux") as error:
+        if entry == "acquire":
+            owner.acquire()
+        else:
+            owner.launch(["native"], {})
+    assert error.value.code == "release"
+    forbidden.assert_not_called()
+    assert not path.parent.exists()
+
+
 def test_idle_reconcile_on_unsupported_platform_is_a_noop(monkeypatch, tmp_path):
     monkeypatch.setattr(ownership.sys, "platform", "darwin")
     monkeypatch.setattr(ownership, "state_directory", lambda: tmp_path)
@@ -299,6 +317,99 @@ def test_unsupported_platform_preserves_native_recovery_record(journal, monkeypa
     assert path.exists()
     monkeypatch.setattr(ownership.sys, "platform", "linux")
     owner.finish()
+
+
+def test_macos_tool_owner_records_the_operation_until_finish(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    record = ownership._read(path)
+    assert (record["platform"], record["owner"], record["child"], record["phase"]) == (
+        "darwin",
+        None,
+        None,
+        "acquired",
+    )
+    # The record precedes any launch, so a child can never write without it.
+    owner.launch(["juart.backends._macos_memory", "1"], {})
+    process = SimpleNamespace(returncode=None, pid=1, kill=lambda: None)
+    owner.spawned(process)
+    with pytest.raises(TransportError, match="waited/reaped"):
+        owner.finish()
+    assert ownership._read(path) == record and locked
+    process.returncode = 0
+    owner.finish()
+    assert not path.exists() and not locked
+
+
+def test_macos_owner_death_blocks_hardware_until_recovery_reports_unknown(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    # Another session's :d while the owner still holds the lease is not a failure,
+    # and the record stays for the owner.
+    assert ownership.reconcile() == (
+        "Another juart process holds the hardware; its memory operation record remains."
+    )
+    assert path.exists()
+    owner._lease._lease.close()  # the owner dies: its descriptor closes without finish()
+    with pytest.raises(TransportError, match="unreconciled memory journal"):
+        ownership.HardwareLease().acquire()
+    with pytest.raises(TransportError, match="unreconciled memory journal"):
+        ownership.LeasedToolOwner().acquire()
+    assert ownership.reconcile() == (
+        "Recovered an interrupted memory operation; its hardware result is unknown."
+    )
+    assert not path.exists() and not locked
+    assert ownership.reconcile() is None
+    lease = ownership.HardwareLease()
+    lease.acquire()
+    lease.close()
+
+
+def test_macos_record_is_not_recovered_on_another_platform(journal, monkeypatch):
+    path, _, _ = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    owner._lease._lease.close()
+    record = path.read_bytes()
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    with pytest.raises(TransportError, match="another platform"):
+        ownership.reconcile()
+    with pytest.raises(TransportError, match="unreconciled memory journal"):
+        ownership.MemoryOwner().acquire()
+    assert path.read_bytes() == record
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"owner": {"pid": 123, "start": "456", "boot": ""}},
+        {"child": {"pid": 123, "start": "456", "boot": ""}},
+        {"phase": "running"},
+        {"job": "Global\\juart-memory-x"},
+    ],
+)
+def test_macos_record_with_process_evidence_is_invalid(journal, change):
+    path, _, _ = journal
+    record = {
+        "version": 1,
+        "platform": "darwin",
+        "operation": "8d6f2f7e-4a36-4c1e-9f55-0d8f6b0a7a11",
+        "owner": None,
+        "child": None,
+        "phase": "acquired",
+        "job": None,
+    }
+    ownership._validate(record)
+    path.write_text(json.dumps({**record, **change}))
+    path.chmod(0o600)  # independent of the umask: only the contents are invalid
+    with pytest.raises(TransportError, match="journal is invalid"):
+        ownership.reconcile()
+    assert path.exists()
 
 
 def test_acquire_journals_before_launch_and_serializes_hardware(journal):
@@ -551,17 +662,22 @@ def test_hardware_lease_rejects_dirty_memory_journal(journal):
     assert not locked and path.read_bytes() == contents
 
 
-def test_hardware_worker_spawn_and_reap_contract(journal):
+@pytest.mark.parametrize(
+    "module", ["juart.backends._quartus_worker", "juart.backends._macos_worker"]
+)
+def test_hardware_worker_spawn_and_reap_contract(journal, module):
     path, _, locked = journal
     lease = ownership.HardwareLease(path)
     lease.acquire()
-    argv, kwargs = lease.launch_worker({"PYTHONPATH": "untrusted", "OTHER": "preserved"})
+    argv, kwargs = lease.launch_worker(
+        {"PYTHONPATH": "untrusted", "OTHER": "preserved"}, module=module
+    )
     assert argv[:5] == [
         sys.executable,
         "-I",
         "-S",
         str(Path(ownership.__file__).resolve().with_name("_bootstrap.py")),
-        "juart.backends._quartus_worker",
+        module,
     ]
     descriptor = kwargs["pass_fds"][0]
     assert argv[5:] == [str(descriptor), "--"]
@@ -583,6 +699,32 @@ def test_hardware_worker_spawn_and_reap_contract(journal):
     assert not locked and not path.exists()
     with pytest.raises(TransportError, match="reused"):
         lease.acquire()
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "juart._memory_child",
+        "juart.backends.macos",
+        "juart.backends._macos_worker.extra",
+        "juart.backends._macos_worker ",
+        "attacker_module",
+    ],
+)
+def test_hardware_worker_rejects_unpermitted_module_before_duplicate(journal, module):
+    path, _, locked = journal
+    lease = ownership.HardwareLease(path)
+    lease.acquire()
+    try:
+        with pytest.raises(ValueError, match="unsupported hardware worker module"):
+            lease.launch_worker({}, module=module)
+        assert not lease._spawn_pending and not lease._launch_handles
+        assert locked and not path.exists()
+        lease.launch_worker({}, module="juart.backends._macos_worker")
+        lease.spawned(None)
+    finally:
+        lease.close()
+    assert not locked
 
 
 def test_hardware_failed_spawn_releases_duplicate_but_retains_original(journal):
@@ -699,9 +841,13 @@ def test_windows_hardware_worker_uses_base_executable_and_inherited_lease(journa
     assert not path.exists() and not locked
 
 
-@pytest.mark.parametrize("module", ["juart._memory_child", "juart.backends._quartus_worker"])
+@pytest.mark.parametrize(
+    "module",
+    ["juart._memory_child", "juart.backends._quartus_worker", "juart.backends._macos_worker"],
+)
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
 def test_bootstrap_forwards_exact_arguments_and_marks_lease_non_inheritable(
-    journal, monkeypatch, module
+    journal, monkeypatch, module, platform
 ):
     path, _, _ = journal
     lease = ownership.HardwareLease(path)
@@ -714,7 +860,7 @@ def test_bootstrap_forwards_exact_arguments_and_marks_lease_non_inheritable(
         flags=SimpleNamespace(isolated=1, no_site=1),
         path=sys.path.copy(),
         argv=[argv[3], module, str(descriptor), "--", *forwarded],
-        platform="linux",
+        platform=platform,
     )
     monkeypatch.setattr(bootstrap, "sys", helper_sys)
     observations = []
@@ -765,6 +911,10 @@ def test_bootstrap_windows_marks_lease_handle_non_inheritable_before_import(monk
         (1, 0, ["juart._memory_child", "1", "--"]),
         (1, 1, ["attacker_module", "1", "--"]),
         (1, 1, ["juart.cli", "1", "--"]),
+        (1, 1, ["juart.backends._macos_worker.extra", "1", "--"]),
+        (1, 1, ["juart.backends._macos_worker ", "1", "--"]),
+        (1, 1, ["juart.backends.macos", "1", "--"]),
+        (1, 1, ["juart.backends._macos_usbblaster", "1", "--"]),
         (1, 1, ["juart._memory_child", "1"]),
         (1, 1, ["juart._memory_child", "1", "wrong"]),
     ],
