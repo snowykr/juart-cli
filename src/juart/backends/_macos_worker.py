@@ -33,6 +33,23 @@ PARENT_ENV = "JUART_WORKER_PARENT"
 # After the parent dies, time left for the orderly EOF path and native close.
 ORPHAN_GRACE = 5.0
 ORPHANED_STATUS = 126
+# Engine failures use the code names of _quartus_worker._ERRORS so one
+# troubleshooting table serves both drivers. Keys are the engine's
+# jtag_atlantic-style integers; an exception's own ``category`` wins where one
+# integer covers several causes. -9 maps to "target": it marks an SLD hub or UART
+# record this driver cannot use, while "library" here means the libftdi/libusb
+# files.
+_NATIVE_CODES = {
+    -3: "driver",
+    -4: "driver",
+    -5: "connection",
+    -6: "contention",
+    -8: "target",
+    -9: "target",
+}
+# Encoded bytes of one error message. A failed write queues a terminal and a
+# fault record, and both must fit CONTROL_RESERVE.
+MESSAGE_LIMIT = 1100
 _HEX = re.compile(r"(?:[0-9a-f]{2})*\Z")
 _CABLE = re.compile(r"usbblaster:([0-9a-f]{4}):([0-9]+):([0-9]+):(-|(?:[0-9a-f]{2})+)\Z")
 
@@ -47,6 +64,20 @@ def decode_frame(line):
         return result
 
     return json.loads(line, object_pairs_hook=unique_fields)
+
+
+def error_fields(exc):
+    """Wire ``{"code", "message"}`` for a failure raised by the engine."""
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str):
+        code = getattr(exc, "category", None) or _NATIVE_CODES.get(
+            code if type(code) is int else None, "native"
+        )
+    message = (str(exc) or type(exc).__name__)[:1024]
+    # JSON escaping can expand a character up to sixfold.
+    while len(json.dumps(message)) > MESSAGE_LIMIT:
+        message = message[: len(message) // 2]
+    return {"code": code, "message": message}
 
 
 def cable_id(descriptor):
@@ -168,7 +199,11 @@ class NativeEngine:
                 nodes = self.atlantic._device_nodes(chain, device, strict=True)
             except self.atlantic.NoHubError:
                 continue
-            except Exception as exc:
+            except self.atlantic.ProtocolError as exc:
+                if exc.code != -9:
+                    raise
+                # Only an unusable hub or record is a target problem; cable and
+                # scan failures keep their own error code.
                 hint = "" if target.device is not None else "; select --device to scan one device"
                 raise TransportError(
                     f"Incomplete UART scan at device {device}: {exc}{hint}", code="target"
@@ -411,15 +446,7 @@ class Worker:
                     raise TransportError("Connection timed out.", code="timeout")
                 self._terminal(request_id, result={"target": asdict(actual), "info": info})
         except Exception as exc:
-            self._terminal(
-                request_id,
-                error={
-                    "code": getattr(exc, "code", "native")
-                    if isinstance(getattr(exc, "code", "native"), str)
-                    else "native",
-                    "message": str(exc)[:1024],
-                },
-            )
+            self._terminal(request_id, error=error_fields(exc))
             self.closing = True
 
     def _exchange(self):
@@ -460,7 +487,11 @@ class Worker:
             ):
                 raise ValueError("invalid native exchange result")
         except Exception as exc:
-            self._finish_write({"code": "native", "message": str(exc)[:1024]}, uncertain=True)
+            error = error_fields(exc)
+            self._finish_write(error, uncertain=True)
+            # Always the last record. With no write in progress it is the only
+            # one that tells the client why this worker stops.
+            self._emit(0, "fault", error=error)
             self.closing = True
             return
         if accepted:

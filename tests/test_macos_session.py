@@ -16,6 +16,7 @@ from test_macos import (
     wait_event,
 )
 
+from juart.backends import _macos_atlantic as atlantic
 from juart.session import Session
 
 pytestmark = pytest.mark.skipif(
@@ -246,5 +247,34 @@ async def test_actual_session_disconnect_settles_pending_write_without_replay():
         assert harness.process.returncode is not None
     finally:
         gate.set()
+        await session.shutdown()
+        await harness.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("concurrent", [True, False])
+async def test_session_reports_the_cause_and_code_of_an_idle_native_failure(concurrent):
+    harness = WorkerHarness()
+    notices, records = [], []
+    logger = SimpleNamespace(emit=lambda event, **fields: records.append((event, fields)))
+    session = Session(
+        harness.transport, concurrent_io=concurrent, notify=notices.append, logger=logger
+    )
+    try:
+        await session.connect()
+        assert session.state == "CONNECTED", session.last_error
+        await wait_event(harness.peer.entered)
+        harness.peer.fault = atlantic.ProtocolError(
+            -5, "Atlantic response is missing its framing marker"
+        )
+        async with asyncio.timeout(3):
+            while session.state != "DISCONNECTED":
+                await asyncio.sleep(0.001)
+        assert notices.count("Transport failed: Atlantic response is missing its framing marker")
+        assert not any("worker" in notice or "closed" in notice for notice in notices)
+        states = [fields["code"] for event, fields in records if event == "state"]
+        assert "connection" in states
+        assert not session._owns_transport
+        assert harness.peer.closed and harness.transport._process is None
+    finally:
         await session.shutdown()
         await harness.__aexit__(None, None, None)

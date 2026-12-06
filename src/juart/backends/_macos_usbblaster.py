@@ -36,11 +36,20 @@ from collections import namedtuple
 
 
 class CableError(OSError):
-    """Cable failure with the corresponding jtag_atlantic error code."""
+    """Cable failure with the corresponding jtag_atlantic error code.
 
-    def __init__(self, code, message):
+    ``category`` names the juart error code where one integer covers several
+    causes; the worker otherwise derives it from the integer.
+    """
+
+    def __init__(self, code, message, category=None):
         self.code = code
+        self.category = category
         super().__init__(code, message)
+
+    def __str__(self):
+        # The integer is not an errno, so the "[Errno N]" prefix is left out.
+        return self.strerror
 
 
 class _ContextPrefix(ctypes.Structure):
@@ -79,7 +88,7 @@ def library_paths():
     machine = platform.machine()
     prefixes = {"arm64": "/opt/homebrew", "x86_64": "/usr/local"}
     if machine not in prefixes or ctypes.sizeof(ctypes.c_void_p) != 8:
-        raise CableError(-4, "macOS USB-Blaster requires 64-bit arm64 or x86_64 Python")
+        raise CableError(-4, "macOS USB-Blaster requires 64-bit arm64 or x86_64 Python", "library")
     prefix = prefixes[machine]
     paths = (
         prefix + "/opt/libftdi/lib/libftdi1.dylib",
@@ -91,6 +100,7 @@ def library_paths():
                 -4,
                 "Missing native library {}; run brew install libftdi libusb "
                 "with Homebrew matching the Python architecture ({})".format(path, machine),
+                "library",
             )
     return paths
 
@@ -105,6 +115,7 @@ def _load_library(name):
             -4,
             "Cannot load {}: {}; check matching Python/Homebrew "
             "architecture and libftdi/libusb dependencies".format(path, exc),
+            "library",
         ) from exc
 
 
@@ -120,14 +131,14 @@ def _validate_deadline(deadline):
 
 def _check_deadline(deadline):
     if deadline is not None and time.monotonic() >= deadline:
-        raise CableError(-4, "USB-Blaster operation timed out")
+        raise CableError(-4, "USB-Blaster operation timed out", "timeout")
 
 
 def _set_native_timeout(prefix, deadline):
     remaining = 0.1 if deadline is None else min(0.1, deadline - time.monotonic())
     # Native timeouts are integer milliseconds; never round beyond the budget.
     if remaining < 0.001:
-        raise CableError(-4, "USB-Blaster operation timed out")
+        raise CableError(-4, "USB-Blaster operation timed out", "timeout")
     timeout = min(100, int(remaining * 1000))
     prefix.usb_read_timeout = timeout
     prefix.usb_write_timeout = timeout
@@ -156,7 +167,9 @@ def _libraries():
     list_pointer = ctypes.POINTER(ctypes.POINTER(_DeviceList))
     _bind(ftdi, "ftdi_get_library_version", _Version, [])
     if ftdi.ftdi_get_library_version().major != 1:
-        raise CableError(-4, "Unsupported libftdi ABI; libftdi1 major version 1 is required")
+        raise CableError(
+            -4, "Unsupported libftdi ABI; libftdi1 major version 1 is required", "library"
+        )
     _bind(ftdi, "ftdi_new", pointer, [])
     _bind(ftdi, "ftdi_free", None, [pointer])
     _bind(ftdi, "ftdi_usb_find_all", integer, [pointer, list_pointer, integer, integer])
@@ -461,7 +474,7 @@ class UsbBlaster:
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise CableError(-6, "USB-Blaster lock inode changed: " + path)
 
-    def _check(self, result, operation):
+    def _check(self, result, operation, category=None):
         if result >= 0:
             return result
         message = self._ftdi.ftdi_get_error_string(self._ctx)
@@ -469,7 +482,9 @@ class UsbBlaster:
         busy = any(
             word in message.lower() for word in ("busy", "claim", "in use", "access", "permission")
         )
-        raise CableError(-6 if busy else -4, "Cannot {}: {}".format(operation, message))
+        if busy:
+            raise CableError(-6, "Cannot {}: {}".format(operation, message))
+        raise CableError(-4, "Cannot {}: {}".format(operation, message), category)
 
     def set_deadline(self, deadline):
         """Set the next outer operation's absolute monotonic deadline.
@@ -496,7 +511,9 @@ class UsbBlaster:
         deadline = _validate_deadline(deadline)
         with self._mutex:
             if not self._opened:
-                raise CableError(-4, "USB-Blaster connection is closed or disconnected")
+                raise CableError(
+                    -4, "USB-Blaster connection is closed or disconnected", "connection"
+                )
             deadlines = [time.monotonic() + self._TIMEOUT]
             deadlines.extend(value for value in (self._deadline, deadline) if value is not None)
             deadline = min(deadlines)
@@ -521,6 +538,7 @@ class UsbBlaster:
                     "USB-Blaster {} timed out after {}/{} bytes".format(
                         "read" if reading else "write", offset, count
                     ),
+                    "timeout",
                 )
             _set_native_timeout(self._prefix, deadline)
             # ftdi_read_data may perform multiple bulk reads to fill a
@@ -532,8 +550,11 @@ class UsbBlaster:
             if not reading:
                 buffer[:] = data[offset : offset + size]
             function = self._ftdi.ftdi_read_data if reading else self._ftdi.ftdi_write_data
+            # A failed transfer on an open cable is a broken link, not a missing one.
             transferred = self._check(
-                function(self._ctx, buffer, size), "read cable" if reading else "write cable"
+                function(self._ctx, buffer, size),
+                "read cable" if reading else "write cable",
+                "connection",
             )
             _check_deadline(deadline)
             if transferred > size:

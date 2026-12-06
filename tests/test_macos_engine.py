@@ -219,8 +219,10 @@ def test_loader_rejects_unsupported_architecture_without_loading(monkeypatch, ma
 def test_missing_library_fails_file_preflight_without_loading(monkeypatch, missing):
     monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(usb.os.path, "isfile", lambda path: not path.endswith(missing))
-    with pytest.raises(usb.CableError, match="brew install libftdi libusb"):
+    with pytest.raises(usb.CableError, match="brew install libftdi libusb") as raised:
         usb.library_paths()
+    assert raised.value.category == "library"
+    assert str(raised.value).startswith("Missing native library /opt/homebrew/")
 
 
 def test_loader_dependency_or_wrong_slice_error_has_actionable_diagnostic(monkeypatch):
@@ -232,7 +234,8 @@ def test_loader_dependency_or_wrong_slice_error_has_actionable_diagnostic(monkey
     monkeypatch.setattr(ctypes, "CDLL", load)
     with pytest.raises(usb.CableError, match="Python/Homebrew") as raised:
         usb._load_library("ftdi1")
-    assert raised.value.code == -4
+    assert raised.value.code == -4 and raised.value.category == "library"
+    assert str(raised.value).startswith("Cannot load /ftdi: ")
     assert isinstance(raised.value.__cause__, OSError)
 
 
@@ -366,8 +369,9 @@ def test_zero_progress_write_timeout_fail_closes(monkeypatch, open_cable):
     clock = use_clock(monkeypatch)
     fake.write_plan = [0] * 100
     fake.tick = lambda: setattr(clock, "now", clock.now + 0.01)
-    with pytest.raises(usb.CableError, match="timed out"):
+    with pytest.raises(usb.CableError, match="timed out") as raised:
         cable.exchange(b"a", 0, deadline=0.035)
+    assert raised.value.category == "timeout"
     assert not fake.writes
     assert not cable._opened
     with pytest.raises(usb.CableError, match="closed"):
@@ -384,6 +388,9 @@ def test_native_error_or_impossible_count_fail_closes(open_cable, reading, retur
     with pytest.raises(usb.CableError) as raised:
         cable.exchange(b"" if reading else b"a", 1 if reading else 0)
     assert raised.value.code == -4
+    # A failed transfer is a broken link; an impossible count is a driver fault.
+    assert raised.value.category == ("connection" if returned < 0 else None)
+    assert "Errno" not in str(raised.value)
     fake.ftdi_usb_close.assert_called_once()
     fake.ftdi_free.assert_called_once()
 
@@ -547,6 +554,7 @@ def test_native_claim_failure_is_busy_and_does_not_leak(monkeypatch):
     with pytest.raises(usb.CableError) as raised:
         usb.UsbBlaster()
     assert raised.value.code == -6
+    assert str(raised.value) == "Cannot open cable: unable to claim usb device"
     fake.ftdi_free.assert_called_once()
 
 
@@ -825,6 +833,30 @@ def test_tap_discovery_and_bypass_order_nearest_tdo():
 def test_invalid_or_oversized_chain_is_rejected(ids):
     with pytest.raises(jtag.JtagError):
         jtag.JtagChain(TapTransport(ids))
+
+
+@pytest.mark.parametrize("level,name", [(0x00, "low"), (0xFF, "high")])
+def test_stuck_tdo_says_that_no_device_answered(level, name):
+    class StuckTransport:
+        def exchange(self, commands, read_count):
+            return bytes([level]) * read_count
+
+    with pytest.raises(jtag.JtagError) as raised:
+        jtag.JtagChain(StuckTransport())
+    assert str(raised.value) == (
+        "No JTAG device answered (TDO stuck {}); check that the board is powered "
+        "and the cable is connected to it".format(name)
+    )
+    assert raised.value.category == "connection"
+
+
+def test_other_invalid_chains_keep_their_own_diagnostic():
+    with pytest.raises(jtag.JtagError, match="Invalid IDCODE chain") as raised:
+        jtag.JtagChain(TapTransport([0]))
+    assert raised.value.category == "target"
+    with pytest.raises(jtag.JtagError, match="non-Intel/Altera TAP") as raised:
+        jtag.JtagChain(TapTransport([0x12345679]))
+    assert raised.value.category == "target"
 
 
 @pytest.mark.parametrize(

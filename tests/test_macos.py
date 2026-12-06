@@ -7,6 +7,7 @@ _spawn override in PipeTransport; production has no fake selection flag.
 import asyncio
 import collections
 import gc
+import json
 import os
 import select
 import threading
@@ -14,6 +15,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from juart.backends import _macos_atlantic as atlantic
+from juart.backends import _macos_jtag as jtag
+from juart.backends import _macos_usbblaster as usb
 from juart.backends import macos
 from juart.backends._macos_worker import WINDOW, Worker
 from juart.backends.base import Target, TransportError
@@ -47,6 +51,7 @@ class FinitePeer:
         self.after_native = None
         self.releases = []
         self.closed = False
+        self.fault = None
         self.deadlines = collections.deque(maxlen=256)
 
     def enumerate(self, deadline):
@@ -84,6 +89,8 @@ class FinitePeer:
         self.entered.set()
         if self.before_native is not None:
             self.before_native.wait(5)
+        if self.fault is not None:
+            raise self.fault
         if data and self.fail_after is not None and self.accepted >= self.fail_after:
             raise OSError("injected invalid native response")
         received = bytes(self.fifo.popleft() for _ in range(min(read_capacity, len(self.fifo))))
@@ -677,6 +684,228 @@ async def test_native_failure_retains_exact_received_prefix(prefix):
         assert harness.transport._process is None
 
 
+IDLE_FAULTS = [
+    pytest.param(
+        lambda: atlantic.ProtocolError(-5, "Atlantic response is missing its framing marker"),
+        "connection",
+        id="fpga-stopped-answering",
+    ),
+    pytest.param(
+        lambda: usb.CableError(-4, "Cannot read cable: device disconnected", "connection"),
+        "connection",
+        id="cable-unplugged",
+    ),
+    pytest.param(
+        lambda: usb.CableError(-4, "USB-Blaster read timed out after 0/1 bytes", "timeout"),
+        "timeout",
+        id="cable-silent",
+    ),
+    pytest.param(
+        lambda: jtag.JtagError("USB-Blaster returned an incomplete scan response", "connection"),
+        "connection",
+        id="short-scan",
+    ),
+    pytest.param(lambda: OSError("unclassified native failure"), "native", id="unclassified"),
+]
+
+
+@pytest.mark.parametrize("make_fault,code", IDLE_FAULTS)
+async def test_idle_native_failure_reaches_the_reader_with_its_code_and_cause(make_fault, code):
+    fault = make_fault()
+    peer = FinitePeer()
+    harness = WorkerHarness(peer)
+    client = harness.transport
+    async with harness:
+        lease = RetainedLease()
+        lease.fail = False
+        client._lease = lease
+        reading = asyncio.create_task(client.read(1, 2))
+        await wait_event(peer.entered)
+        peer.fault = fault
+        with pytest.raises(TransportError) as error:
+            await reading
+        assert (error.value.code, str(error.value)) == (code, fault.args[-1])
+        assert error.value.accepted == 0 and not error.value.uncertain
+        # Fail closed without any caller action: the worker closed its cable,
+        # was reaped, and only then was the lease released.
+        await asyncio.wait_for(client._stop_task, 2)
+        assert not client.info()["connected"]
+        assert peer.closed and harness.process.returncode is not None
+        assert client._process is None
+        assert lease.closed and client._lease is None
+        # Later callers get the same cause; nothing was submitted for the write.
+        for call in (client.read(1, 1), client.write(b"late", 1)):
+            with pytest.raises(TransportError) as later:
+                await call
+            assert (later.value.code, str(later.value)) == (code, fault.args[-1])
+            assert later.value.accepted == 0 and not later.value.uncertain
+        assert peer.accepted == 0
+
+
+async def test_reconnect_after_idle_failure_starts_a_clean_connection():
+    peer = FinitePeer()
+    harness = WorkerHarness(peer)
+    client = harness.transport
+    async with harness:
+        await wait_event(peer.entered)
+        peer.fault = atlantic.ProtocolError(-5, "Atlantic response is missing its framing marker")
+        with pytest.raises(TransportError):
+            await client.read(1, 2)
+        await asyncio.wait_for(client._stop_task, 2)
+        await asyncio.to_thread(harness.thread.join, 1)
+        harness.read_transport.close()
+        peer.fault = None
+        peer.closed = False
+        await client.connect(Target())
+        assert await client.write(b"again", 1) == 5
+        assert await client.read(5, 1) == b"again"
+
+
+async def test_buffered_rx_is_delivered_before_the_idle_failure():
+    peer = FinitePeer()
+    async with WorkerHarness(peer) as harness:
+        client = harness.transport
+        assert await client.write(b"kept", 1) == 4
+        async with asyncio.timeout(2):
+            while len(client._ring) != 4:
+                await asyncio.sleep(0.001)
+        peer.fault = usb.CableError(-4, "Cannot read cable: device disconnected", "connection")
+        async with asyncio.timeout(2):
+            while client._failure is None:
+                await asyncio.sleep(0.001)
+        assert await client.read(16, 1) == b"kept"
+        with pytest.raises(TransportError, match="Cannot read cable: device disconnected"):
+            await client.read(16, 1)
+
+
+async def test_worker_end_without_a_fault_record_reports_how_it_ended():
+    async with WorkerHarness() as harness:
+        reading = asyncio.create_task(harness.transport.read(1, 2))
+        await wait_event(harness.peer.entered)
+        harness.process.kill()
+        with pytest.raises(TransportError) as error:
+            await reading
+        assert error.value.code == "worker"
+        assert str(error.value) == "macOS worker ended unexpectedly (killed by signal 9)."
+
+    class CrashingWorker(Worker):
+        def _exchange(self):
+            raise RuntimeError("scheduler bug")
+
+    async with WorkerHarness(worker_factory=CrashingWorker) as harness:
+        with pytest.raises(TransportError) as error:
+            await harness.transport.read(1, 2)
+        assert error.value.code == "worker"
+        # The thread model always reports status 0 for a worker that was not killed.
+        assert str(error.value) == "macOS worker ended unexpectedly (exit status 0)."
+        await asyncio.wait_for(harness.transport._stop_task, 2)
+        assert harness.transport._process is None
+
+
+async def test_worker_end_with_unknown_exit_status_is_still_reported():
+    async with WorkerHarness() as harness:
+        reading = asyncio.create_task(harness.transport.read(1, 2))
+        await wait_event(harness.peer.entered)
+        harness.process.wait_error = True
+        harness.process.kill()
+        with pytest.raises(TransportError) as error:
+            await reading
+        assert error.value.code == "worker"
+        assert str(error.value) == "macOS worker ended unexpectedly."
+        # The unconfirmed reap is retained for a disconnect retry, as before.
+        with pytest.raises(TransportError) as release:
+            await asyncio.wait_for(harness.transport._stop_task, 3)
+        assert release.value.code == "release"
+        assert harness.transport._process is harness.process
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"id": 1, "error": {"code": "connection", "message": "m"}},
+        {"id": 0, "error": {"code": 5, "message": "m"}},
+        {"id": 0, "error": {"code": "connection", "message": None}},
+        {"id": 0, "error": {"code": "connection"}},
+        {"id": 0, "error": {"code": "connection", "message": "m", "extra": 1}},
+        {"id": 0, "error": {"code": "connection", "message": "m"}, "accepted": 0},
+        {"id": 0, "error": "connection"},
+        {"id": 0},
+    ],
+)
+async def test_malformed_fault_record_is_a_protocol_failure(record):
+    class BadFaultWorker(Worker):
+        def _emit(self, request_id, event, **fields):
+            if event != "fault":
+                return super()._emit(request_id, event, **fields)
+            frame = {"v": 1, "epoch": self.epoch, "event": "fault", **record}
+            data = (json.dumps(frame) + "\n").encode()
+            self.output.append(data)
+            self.output_size += len(data)
+
+    peer = FinitePeer()
+    async with WorkerHarness(peer, worker_factory=BadFaultWorker) as harness:
+        await wait_event(peer.entered)
+        peer.fault = OSError("cause that the malformed record fails to deliver")
+        with pytest.raises(TransportError) as error:
+            await harness.transport.read(1, 2)
+        assert error.value.code == "worker"
+        assert str(error.value) == "macOS worker protocol failed: invalid fault schema"
+        await asyncio.wait_for(harness.transport._stop_task, 2)
+        assert harness.transport._process is None
+
+
+async def test_failed_write_cause_reaches_a_concurrent_reader_and_later_callers():
+    cause = "injected invalid native response"
+    peer = FinitePeer(writable=True, fail_after=3)
+    async with WorkerHarness(peer) as harness:
+        client = harness.transport
+        reading = asyncio.create_task(client.read(1, 2))
+        await wait_event(peer.entered)
+        with pytest.raises(TransportError) as failed:
+            await client.write(b"abcdef", 1)
+        assert (failed.value.code, str(failed.value)) == ("native", cause)
+        assert failed.value.accepted == 3 and failed.value.uncertain
+        for call in (reading, client.read(1, 1), client.write(b"late", 1)):
+            with pytest.raises(TransportError) as seen:
+                await call
+            assert (seen.value.code, str(seen.value)) == ("native", cause)
+            # The failed write's prefix belongs to that write only.
+            assert seen.value.accepted == 0 and not seen.value.uncertain
+        assert peer.accepted == 3
+
+
+async def test_write_timeout_cause_reaches_a_concurrent_reader():
+    peer = FinitePeer(capacity=0)
+    async with WorkerHarness(peer) as harness:
+        client = harness.transport
+        reading = asyncio.create_task(client.read(1, 2))
+        with pytest.raises(TransportError) as failed:
+            await client.write(b"stalled", 0.05)
+        assert failed.value.code == "timeout"
+        with pytest.raises(TransportError) as seen:
+            await reading
+        assert (seen.value.code, str(seen.value)) == ("timeout", str(failed.value))
+        assert not seen.value.uncertain
+
+
+async def test_connect_failure_carries_the_engine_error_code_and_plain_message():
+    class BusyPeer(FinitePeer):
+        def open(self, target, deadline):
+            raise usb.CableError(-6, "Cannot open cable: unable to claim usb device")
+
+    harness = WorkerHarness(BusyPeer())
+    try:
+        with pytest.raises(TransportError) as error:
+            await harness.transport.connect(Target())
+        assert error.value.code == "contention"
+        assert str(error.value) == "Cannot open cable: unable to claim usb device"
+        assert harness.transport._process is None
+    finally:
+        await harness.transport.close()
+        harness.read_transport.close()
+        await asyncio.to_thread(harness.thread.join, 1)
+
+
 class ReturnGapWorker(Worker):
     def _emit(self, request_id, event, **fields):
         if event == "accepted":
@@ -715,6 +944,9 @@ async def test_caller_deadline_during_error_cleanup_preserves_acknowledged_prefi
             await asyncio.wait_for(writing, 0.02)
         assert error.value.accepted == 3 and error.value.uncertain
         assert error.value.code == ("release" if release_failure else "cancelled")
+        if not release_failure:
+            # The caller's deadline does not replace the cause of the failure.
+            assert str(error.value) == "injected invalid native response"
         assert peer.accepted == 3
         if release_failure:
             assert harness.transport._process is harness.process
@@ -754,6 +986,7 @@ async def test_repeated_cleanup_cancellation_still_drains_prefix_evidence():
             await writing
         assert error.value.accepted == 3 and error.value.uncertain
         assert error.value.code == "cancelled"
+        assert str(error.value) == "injected invalid native response"
         assert harness.transport._process is None
 
 
@@ -981,8 +1214,6 @@ async def test_cached_metadata_is_strictly_validated_before_connection(field, va
 
 
 async def test_availability_does_not_load_or_enumerate(monkeypatch):
-    from juart.backends import _macos_usbblaster as usb
-
     monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(usb, "library_paths", lambda: ("/fake/ftdi", "/fake/usb"))
 
@@ -992,6 +1223,16 @@ async def test_availability_does_not_load_or_enumerate(monkeypatch):
     monkeypatch.setattr(usb.ctypes, "CDLL", forbidden)
     monkeypatch.setattr(usb, "enumerate_cables", forbidden)
     assert macos.availability()["available"]
+
+    def missing():
+        raise usb.CableError(-4, "Missing native library /fake/ftdi", "library")
+
+    monkeypatch.setattr(usb, "library_paths", missing)
+    assert macos.availability() == {
+        "available": False,
+        "detail": "Missing native library /fake/ftdi",
+        "root": None,
+    }
 
 
 @pytest.mark.parametrize("operation", ["close", "cancel", "native_failure"])

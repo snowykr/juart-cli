@@ -114,6 +114,32 @@ async def _wait_uncancelled(future):
     return future.result()
 
 
+class _WorkerStopped(Exception):
+    """The worker stopped by itself; ``error`` is what later callers raise.
+
+    ``reported`` is true for a fault record, which the worker sends as its last
+    frame before closing the cable; false when its output just ended.
+    """
+
+    def __init__(self, error, *, reported):
+        super().__init__(str(error))
+        self.error, self.reported = error, reported
+
+
+def _failure_of(operation, exc):
+    """A fresh error for ``exc``: it carries no write's accepted/uncertain state."""
+    code = (
+        "cancelled"
+        if isinstance(exc, asyncio.CancelledError)
+        else "timeout"
+        if isinstance(exc, TimeoutError)
+        else exc.code
+        if isinstance(exc, TransportError)
+        else "worker"
+    )
+    return TransportError(str(exc) or f"macOS {operation} {code}.", code=code)
+
+
 @dataclass
 class _Pending:
     operation: str
@@ -148,7 +174,10 @@ class MacOSTransport:
         self._ring = bytearray()
         self._entitlement = 0
         self._credit_pending = 0
+        # First cause of this connection's failure; readers and later writes raise it.
         self._failure = None
+        # The frame stream is unusable: stop without the cooperative close.
+        self._broken = False
         self._connected = False
         self._selected = None
         self._native_info = {}
@@ -228,7 +257,7 @@ class MacOSTransport:
     async def _send(self, operation, deadline, *, pending=None, **fields):
         async with asyncio.timeout(self._remaining(deadline)):
             async with self._send_lock:
-                if self._failure is not None:
+                if self._failure is not None and operation != "close":
                     raise self._failure
                 if self._process is None or self._process.stdin is None:
                     raise TransportError("macOS worker is closed.", code="closed")
@@ -271,6 +300,10 @@ class MacOSTransport:
                 result = await _wait_uncancelled(pending.future)
             return result
         except BaseException as exc:
+            if self._failure is None and not isinstance(exc, asyncio.CancelledError):
+                # Recorded before stopping, so a reader or later write woken by
+                # the stop raises this cause, not "transport is closed".
+                self._failure = _failure_of(operation, exc)
             # Keep the receiver and Pending alive through stop: buffered valid
             # progress can still increase the observed prefix before reap.
             try:
@@ -292,18 +325,13 @@ class MacOSTransport:
                 exc = cancellation
             if isinstance(exc, asyncio.CancelledError) and operation != "write":
                 raise
-            code = (
-                "cancelled"
-                if isinstance(exc, asyncio.CancelledError)
-                else "timeout"
-                if isinstance(exc, TimeoutError)
-                else exc.code
-                if isinstance(exc, TransportError)
-                else "worker"
-            )
+            failure = _failure_of(operation, exc)
+            if failure.code == "cancelled" and self._failure is not None:
+                # Cancelled while a failure was being cleaned up: report that cause.
+                failure = TransportError(str(self._failure), code="cancelled")
             raise TransportError(
-                str(exc) or f"macOS {operation} {code}.",
-                code=code,
+                str(failure),
+                code=failure.code,
                 accepted=pending.accepted,
                 uncertain=(
                     operation == "write"
@@ -329,6 +357,20 @@ class MacOSTransport:
             raise ValueError("wrong worker version, epoch or request ID")
         event = frame.get("event")
         base = {"v", "epoch", "id", "event"}
+        if event == "fault":
+            error = frame.get("error")
+            if (
+                set(frame) != base | {"error"}
+                or frame["id"] != 0
+                or not isinstance(error, dict)
+                or set(error) != {"code", "message"}
+                or not isinstance(error["code"], str)
+                or not isinstance(error["message"], str)
+            ):
+                raise ValueError("invalid fault schema")
+            raise _WorkerStopped(
+                TransportError(error["message"], code=error["code"]), reported=True
+            )
         if event == "rx":
             if set(frame) != base | {"sequence", "data"} or frame["id"] != 0:
                 raise ValueError("invalid RX schema")
@@ -411,13 +453,30 @@ class MacOSTransport:
                 )
             )
 
+    async def _ended(self):
+        """Describe an unexpected end of worker output, with the exit status if known."""
+        status = None
+        try:
+            # Output ends just before the process does; do not wait on a hung one.
+            status = await asyncio.wait_for(self._process.wait(), 0.25)
+        except (TimeoutError, OSError):
+            pass
+        detail = (
+            ""
+            if type(status) is not int
+            else f" (killed by signal {-status})"
+            if status < 0
+            else f" (exit status {status})"
+        )
+        return TransportError(f"macOS worker ended unexpectedly{detail}.", code="worker")
+
     async def _receive(self):
         try:
             while True:
                 line = await self._process.stdout.readline()
                 if not line:
                     if not self._closing:
-                        raise ValueError("worker EOF")
+                        raise _WorkerStopped(await self._ended(), reported=False)
                     break
                 if len(line) > LINE_LIMIT or not line.endswith(b"\n"):
                     raise ValueError("oversized or unterminated worker frame")
@@ -428,7 +487,14 @@ class MacOSTransport:
         except (Exception, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            self._failure = TransportError(f"macOS worker protocol failed: {exc}", code="worker")
+            if isinstance(exc, _WorkerStopped):
+                failure = exc.error
+            else:
+                failure = TransportError(f"macOS worker protocol failed: {exc}", code="worker")
+            if not (isinstance(exc, _WorkerStopped) and exc.reported):
+                self._broken = True
+            if self._failure is None:
+                self._failure = failure
             for pending in self._pending.values():
                 if not pending.future.done():
                     pending.future.set_exception(self._failure)
@@ -453,7 +519,15 @@ class MacOSTransport:
         except (Exception, asyncio.CancelledError) as exc:
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            self._failure = TransportError(f"Cannot send RX credit: {exc}", code="worker")
+            if self._failure is None:
+                # A lost grant leaves the two credit windows out of step.
+                self._broken = True
+                # A worker that stopped also ends the frame stream, and its fault
+                # record or exit status says more than the failed pipe write.
+                if self._receiver is not None:
+                    await asyncio.wait((self._receiver,), timeout=0.25)
+            if self._failure is None:
+                self._failure = TransportError(f"Cannot send RX credit: {exc}", code="worker")
             await self._stop()
 
     def _return_credit(self, count):
@@ -471,6 +545,7 @@ class MacOSTransport:
         self._ring.clear()
         self._pending.clear()
         self._failure = None
+        self._broken = False
         self._closing = False
         self._receiver = None
         await self._spawn(deadline)
@@ -594,7 +669,7 @@ class MacOSTransport:
             ) from exc
         try:
             if not self._connected:
-                raise TransportError("macOS transport is closed.", code="closed")
+                raise self._failure or TransportError("macOS transport is closed.", code="closed")
             chunk = data[:TX_LIMIT]
             return await self._request("write", deadline, length=len(chunk), data=chunk.hex())
         finally:
@@ -644,7 +719,9 @@ class MacOSTransport:
             if process is not None:
                 # Close bypasses TX admission. Leave the permanent receiver
                 # running until EOF/reap to retain valid buffered evidence.
-                if process.returncode is None and self._failure is None:
+                # A worker that reported a fault is closing its cable already
+                # and gets the same grace.
+                if process.returncode is None and not self._broken:
                     try:
                         grace = min(deadline, asyncio.get_running_loop().time() + 0.25)
                         close_pending = _Pending(

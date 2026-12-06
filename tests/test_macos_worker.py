@@ -18,12 +18,15 @@ from juart.backends import _macos_jtag as jtag
 from juart.backends import _macos_usbblaster as usb
 from juart.backends._macos_worker import (
     CONTROL_LIMIT,
+    CONTROL_RESERVE,
     LINE_LIMIT,
+    MESSAGE_LIMIT,
     OUTPUT_LIMIT,
     WINDOW,
     NativeEngine,
     Worker,
     cable_id,
+    error_fields,
     parse_cable,
     validate_target,
 )
@@ -297,12 +300,29 @@ def test_corrupt_hub_word_on_a_scanned_device_stays_fatal(monkeypatch, word, exp
     assert ("--device" in str(error.value)) is not explicit
 
 
-def test_transport_failure_during_a_scan_stays_fatal(monkeypatch):
+@pytest.mark.parametrize(
+    "failure,code",
+    [
+        (usb.CableError(-4, "Cannot read cable: device disconnected", "connection"), "connection"),
+        (atlantic.ProtocolError(-5, "Invalid 64-bit JTAG scan response"), "connection"),
+        (
+            jtag.JtagError("USB-Blaster returned an incomplete scan response", "connection"),
+            "connection",
+        ),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_transport_failure_during_a_scan_stays_fatal_with_its_own_code(
+    monkeypatch, failure, code, explicit
+):
     simulator = SldSimulator(monkeypatch, devices=2)
-    simulator.hub(1, [node_record(instance=5)])
-    simulator.chain.expect(2, 64, 0, OSError("cable unplugged"))
-    with pytest.raises(TransportError, match="cable unplugged"):
-        simulator.open(Target())
+    if not explicit:
+        simulator.hub(1, [node_record(instance=5)])
+    simulator.chain.expect(2, 64, 0, failure)
+    with pytest.raises(type(failure)) as error:
+        simulator.open(Target(CABLE, 2, None) if explicit else Target())
+    assert error.value is failure
+    assert error_fields(error.value) == {"code": code, "message": failure.args[-1]}
 
 
 @pytest.mark.parametrize("blank", BLANK_HUBS)
@@ -397,6 +417,47 @@ def test_stale_identity_and_duplicate_full_tuples_fail(native):
     native.descriptors.append(native.descriptors[0])
     with pytest.raises(TransportError, match="Duplicate physical"):
         native.engine.enumerate(time.monotonic() + 1)
+
+
+@pytest.mark.parametrize(
+    "failure,code",
+    [
+        (usb.CableError(-6, "Cannot open cable: unable to claim usb device"), "contention"),
+        (usb.CableError(-6, "USB-Blaster cable is already in use: USB-Blaster"), "contention"),
+        (usb.CableError(-4, "Selected USB-Blaster disappeared before open"), "driver"),
+        (usb.CableError(-3, "No matching USB-Blaster I cable"), "driver"),
+        (usb.CableError(-4, "Cannot read cable: usb bulk read failed", "connection"), "connection"),
+        (usb.CableError(-4, "Cannot load /x/libftdi1.dylib: no such file", "library"), "library"),
+        (usb.CableError(-4, "USB-Blaster operation timed out", "timeout"), "timeout"),
+        (usb.CableError(-99, "unrecognized"), "native"),
+        (
+            atlantic.ProtocolError(-5, "Atlantic response is missing its framing marker"),
+            "connection",
+        ),
+        (atlantic.ProtocolError(-8, "Atlantic node device/instance is out of range"), "target"),
+        (atlantic.ProtocolError(-9, "Unsupported Atlantic node identifier/version"), "target"),
+        (jtag.JtagError("Unsupported non-Intel/Altera TAP IDCODE 0x12345679"), "target"),
+        (jtag.JtagError("No JTAG device answered", "connection"), "connection"),
+        (
+            TransportError("Cable identity changed during open.", code="target_mismatch"),
+            "target_mismatch",
+        ),
+        (OSError("plain"), "native"),
+        (ValueError("invalid native exchange result"), "native"),
+    ],
+)
+def test_engine_failures_map_to_the_shared_error_codes(failure, code):
+    assert error_fields(failure) == {"code": code, "message": failure.args[-1]}
+    assert "Errno" not in str(failure)
+
+
+def test_error_message_is_never_empty_and_bounded_after_json_escaping():
+    assert error_fields(RuntimeError()) == {"code": "native", "message": "RuntimeError"}
+    assert error_fields(OSError("x" * 5000))["message"] == "x" * 1024
+    for text in ("日" * 5000, '"' * 5000, "\x00" * 5000):
+        message = error_fields(OSError(text))["message"]
+        assert message and text.startswith(message)
+        assert len(json.dumps(message)) <= MESSAGE_LIMIT
 
 
 class RawScheduler:
@@ -734,11 +795,17 @@ def test_short_request_deadline_still_fail_closes_composed_exchange(exchange_clo
     assert state.cable._deadline == 0.09
     assert state.clock.now == pytest.approx(0.10)
     assert state.worker.link.completed == 2
-    (terminal,) = state.frames()
+    terminal, fault = state.frames()
     assert terminal["event"] == "terminal" and not terminal["ok"]
     assert terminal["accepted"] == 0 and terminal["uncertain"]
-    assert terminal["error"]["code"] == "native"
-    assert "timed out" in terminal["error"]["message"]
+    assert terminal["error"] == {"code": "timeout", "message": "USB-Blaster operation timed out"}
+    assert fault == {
+        "v": 1,
+        "epoch": state.worker.epoch,
+        "id": 0,
+        "event": "fault",
+        "error": terminal["error"],
+    }
     assert state.worker.active is None
     assert state.worker.closing and not state.cable._opened
     state.fake.ftdi_usb_close.assert_called_once()
@@ -763,11 +830,12 @@ def test_partial_acceptance_keeps_original_deadline_for_next_batch(exchange_cloc
     assert state.worker.link.calls == [(b"a", 0), (b"b", 0)]
     assert state.worker.link.completed < 6
     assert all(1 <= timeout <= 100 for _, _, timeout in state.fake.io_calls)
-    progress, terminal = state.frames()
+    progress, terminal, fault = state.frames()
     assert progress["event"] == "accepted" and progress["accepted"] == 1
     assert terminal["event"] == "terminal" and not terminal["ok"]
     assert terminal["accepted"] == 1 and terminal["uncertain"]
     assert "timed out" in terminal["error"]["message"]
+    assert fault["event"] == "fault" and fault["error"] == terminal["error"]
     assert state.worker.active is None
     assert state.worker.closing and not state.cable._opened
     state.fake.ftdi_usb_close.assert_called_once()
@@ -798,6 +866,46 @@ def test_idle_rx_gets_fresh_finite_operation_deadline(exchange_clock):
     assert not state.worker.closing and state.cable._opened
     assert all(size == 1 for kind, size, _ in state.fake.io_calls if kind == "read")
     assert all(1 <= timeout <= 100 for _, _, timeout in state.fake.io_calls)
+
+
+def test_idle_native_failure_emits_a_fault_record_and_fail_closes(exchange_clock):
+    state = exchange_clock
+    state.worker.credit = 1
+    state.fake.read_plan = [-1]
+
+    state.worker._exchange()
+
+    assert state.frames() == [
+        {
+            "v": 1,
+            "epoch": state.worker.epoch,
+            "id": 0,
+            "event": "fault",
+            "error": {"code": "connection", "message": "Cannot read cable: device disconnected"},
+        }
+    ]
+    assert state.worker.closing and not state.cable._opened
+    state.fake.ftdi_usb_close.assert_called_once()
+
+
+def test_terminal_and_fault_records_fit_the_control_reserve(exchange_clock):
+    state = exchange_clock
+    state.write(b"a", 0.5)
+
+    def fail(tx, read_capacity):
+        raise OSError("é" * 5000)
+
+    state.worker.link.exchange = fail
+    # The largest backlog with which the scheduler still enters native code.
+    state.worker.output_size = OUTPUT_LIMIT - CONTROL_RESERVE
+
+    state.worker._exchange()
+
+    terminal, fault = state.frames()
+    assert terminal["event"] == "terminal" and fault["event"] == "fault"
+    assert terminal["error"] == fault["error"] and terminal["error"]["code"] == "native"
+    assert state.worker.output_size <= OUTPUT_LIMIT
+    assert all(len(frame) <= LINE_LIMIT for frame in state.worker.output)
 
 
 def test_expired_write_does_not_enter_engine_or_native_exchange(exchange_clock):
