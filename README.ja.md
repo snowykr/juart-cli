@@ -151,7 +151,7 @@ quartus_sh -t build.tcl echo_memory
 | `--device N` | 正の JTAG デバイス番号（macOS では TDO に最も近いデバイスが `1`）。 |
 | `--instance N` | JTAG UART ランタイム ID（`0`〜`255`）。macOS では HDL ID・ハブアドレス・一覧の添字ではありません。 |
 | `--quartus-root PATH` | Quartus インストール先（`QUARTUS_ROOTDIR` より優先）。macOS は明示指定を拒否し、環境変数は無視します。 |
-| `--shell PATH` | `:!` で使用するシェル実行ファイル（`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`）。 |
+| `--shell PATH` | `:!` で使用するシェル実行ファイル（`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `tcsh`。macOS と Linux ではその他のシェルも使用できます）。 |
 | `--hdl-dir PATH` | `memset.tcl` / `memget.tcl` を含むカスタムスクリプトディレクトリ。デフォルトは同梱スクリプトです。 |
 | `--copy-examples DIRECTORY` | 同梱スクリプトと FPGA ソースを新規ディレクトリにコピーして終了します。既存の出力先は上書きしません。 |
 

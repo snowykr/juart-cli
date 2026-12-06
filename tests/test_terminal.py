@@ -906,3 +906,45 @@ async def test_interrupt_still_queued_when_the_shell_exits_does_not_quit(monkeyp
         await asyncio.sleep(0.02)
         assert not ui.session.closed and not ui.app.is_done
         assert ui.session.context == "TRANSMIT"
+
+
+@pytest.mark.parametrize("command", ["", " echo ok"])
+async def test_unusable_shell_is_reported_at_first_use_and_names_the_option(monkeypatch, command):
+    calls = []
+
+    async def unexpected_shell(text, executable):
+        calls.append(text)
+        return 0
+
+    monkeypatch.setattr(terminal, "run_shell", unexpected_shell)
+    session = Session(MemoryTransport())
+    output = RecordingOutput()
+    with create_pipe_input() as pipe:
+        ui = _Terminal(
+            session,
+            shell="juart-shell-does-not-exist",
+            input=pipe,
+            output=output,
+            auto_connect=False,
+        )
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: bool(ui.tasks))
+            pipe.send_text(":s\r")
+            await eventually(lambda: "shell=not selected" in output.text)
+            assert "Shell" not in output.text
+            pipe.send_text(f":buffer\rab:!{command}\r")
+            await eventually(lambda: "Shell unavailable:" in output.text)
+            assert (
+                "[juart] Shell unavailable: Shell executable not found: "
+                "juart-shell-does-not-exist. Select another with --shell <path>."
+            ) in output.text
+            assert calls == []
+            assert session.context == "TRANSMIT" and session.buffer == "ab"
+            pipe.send_text(":q\r")
+            assert await asyncio.wait_for(task, 3) == 0
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()

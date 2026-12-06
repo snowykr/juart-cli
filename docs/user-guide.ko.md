@@ -199,7 +199,7 @@ jtagconfig --debug
 
 ## 3. 터미널 및 셸 런타임 플레이북
 
-`:!`에 사용할 셸 선택(`--shell` / `COMSPEC` / `SHELL`)과 Python 런타임은 독립적입니다. 지원하는 셸은 `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`입니다.
+`:!`에 사용할 셸 선택(`--shell` / `COMSPEC` / `SHELL`)과 Python 런타임은 독립적입니다. 지원하는 셸은 `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `tcsh`입니다. macOS와 Linux에서는 그 밖의 셸도 사용할 수 있습니다. `:!`만 입력하면 해당 셸이 열리고, `:! <command>`는 `/bin/sh -c`로 실행합니다.
 
 ### 3.1 네이티브 Windows (PowerShell, CMD, Git Bash)
 

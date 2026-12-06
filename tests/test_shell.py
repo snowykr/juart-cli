@@ -48,9 +48,41 @@ def test_windows_child_console_signal_scope_restores_parent_handler(monkeypatch,
     assert signal.getsignal(signal.SIGINT) is original
 
 
-def test_unknown_shell_is_configuration_error():
-    with pytest.raises(ShellError, match="Unsupported"):
-        shell_argv("unrecognized-shell", "echo ok")
+@pytest.mark.parametrize("executable", ["/bin/csh", "/usr/local/bin/tcsh"])
+def test_c_shells_take_command_text_with_dash_c(executable):
+    assert shell_argv(executable, "echo ok") == [executable, "-c", "echo ok"]
+    assert shell_argv(executable, None) == [executable]
+
+
+@pytest.mark.parametrize("executable", ["/opt/homebrew/bin/nu", "/usr/bin/xonsh", "mksh"])
+def test_unknown_posix_shell_opens_itself_and_runs_commands_with_sh(monkeypatch, executable):
+    from juart import shell
+
+    monkeypatch.setattr(shell, "os", SimpleNamespace(name="posix"))
+    command = 'printf "%s" "Hello A & B"'
+    assert shell_argv(executable, command) == ["/bin/sh", "-c", command]
+    assert shell_argv(executable, None) == [executable]
+
+
+def test_unknown_windows_shell_is_configuration_error(monkeypatch):
+    from juart import shell
+
+    monkeypatch.setattr(shell, "os", SimpleNamespace(name="nt"))
+    for command in ("echo ok", None, ""):
+        with pytest.raises(ShellError, match=r"Unsupported.*--shell"):
+            shell_argv(r"C:\Tools\unrecognized-shell.exe", command)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell selection")
+async def test_unknown_posix_login_shell_resolves_and_runs_commands(tmp_path, monkeypatch):
+    login_shell = tmp_path / "nu"
+    login_shell.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    login_shell.chmod(0o755)
+    monkeypatch.setenv("SHELL", str(login_shell))
+    executable = resolve_shell()
+    assert executable == str(login_shell)
+    assert await run_shell("exit 7", executable) == 7
+    assert await run_shell(None, executable) == 99
 
 
 def test_missing_shell_is_explicit(monkeypatch):
@@ -58,7 +90,7 @@ def test_missing_shell_is_explicit(monkeypatch):
     monkeypatch.delenv("COMSPEC", raising=False)
     with pytest.raises(ShellError, match="--shell"):
         resolve_shell()
-    with pytest.raises(ShellError, match="not found"):
+    with pytest.raises(ShellError, match=r"not found.*--shell"):
         resolve_shell("juart-shell-does-not-exist")
 
 

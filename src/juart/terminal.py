@@ -383,7 +383,11 @@ class _Terminal:
         self.app.invalidate()
         try:
             if self.shell_executable is None:
-                self.shell_executable = resolve_shell(self.shell)
+                try:
+                    self.shell_executable = resolve_shell(self.shell)
+                except (OSError, ValueError) as exc:
+                    self.notify(f"Shell unavailable: {exc}")
+                    return
                 session.shell = self.shell_executable
             async with self.output_lock:
                 async with in_terminal():
@@ -447,8 +451,9 @@ class _Terminal:
         try:
             self.shell_executable = resolve_shell(self.shell)
             self.session.shell = self.shell_executable
-        except (OSError, ValueError) as exc:
-            self.notify(f"Shell unavailable: {exc}")
+        except (OSError, ValueError):
+            # Only `:!` needs a shell; it reports the problem when it is used.
+            pass
         if self.auto_connect:
             self.input_queue.put_nowait(("connect", ""))
         self.tasks = [

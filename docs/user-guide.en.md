@@ -176,7 +176,7 @@ jtagconfig --debug
 
 ## 3. Terminal & Shell Runtime Playbook
 
-Shell selection (`--shell` / `COMSPEC` / `SHELL`) is independent of the Python runtime. Supported shells for `:!` are `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, and `fish`.
+Shell selection (`--shell` / `COMSPEC` / `SHELL`) is independent of the Python runtime. Supported shells for `:!` are `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, and `tcsh`. On macOS and Linux any other shell also works: `:!` alone opens that shell, and `:! <command>` runs through `/bin/sh -c`.
 
 ### 3.1 Native Windows (PowerShell, CMD, Git Bash)
 

@@ -199,7 +199,7 @@ jtagconfig --debug
 
 ## 3. ターミナル・シェル環境別プレイブック
 
-`:!` で呼び出すシェルの選択（`--shell` / `COMSPEC` / `SHELL`）と Python ランタイムは独立しています。対応シェルは `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish` です。
+`:!` で呼び出すシェルの選択（`--shell` / `COMSPEC` / `SHELL`）と Python ランタイムは独立しています。対応シェルは `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `tcsh` です。macOS と Linux ではその他のシェルも使用できます。`:!` だけを入力するとそのシェルが開き、`:! <command>` は `/bin/sh -c` で実行します。
 
 ### 3.1 ネイティブ Windows（PowerShell / CMD / Git Bash）
 
