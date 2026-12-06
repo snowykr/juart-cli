@@ -25,6 +25,11 @@ from .commands import (
 # driver that does not answer at all, so each one is longer by a margin that lets
 # the backend's own message arrive first.
 _LIFECYCLE_MARGIN = 1.0
+# A backend's release ends with containment steps (a grace period, a kill, a reap)
+# whose length does not shrink with its operation_timeout. The session waits at
+# least this long for a close, so a release that completes is never reported as
+# unconfirmed.
+_RELEASE_BOUND = 3.0
 _READ_TIMEOUT = 0.5
 _READ_MARGIN = 0.25
 
@@ -318,7 +323,7 @@ class Session:
         try:
             # Inside the try so that a transport without the attribute is a failed
             # release. The connect timeout never shortens or lengthens this wait.
-            timeout = self._lifecycle_timeout(self.transport.operation_timeout)
+            timeout = self._lifecycle_timeout(max(self.transport.operation_timeout, _RELEASE_BOUND))
             async with self._io_lock:
                 await asyncio.wait_for(self.transport.close(), timeout)
         except Exception as error:

@@ -274,7 +274,11 @@ class NativeEngine:
 
     def close(self):
         if self.transport is not None:
-            # Not part of UsbBlaster.close(), which also ends a failed link.
+            # Not part of UsbBlaster.close(), which also ends a failed link. This
+            # runs for a close request and when the worker reads end of input, also
+            # when its parent is gone: the cable works then, and nothing else would
+            # release its outputs. A killed worker and the orphan watcher's exit
+            # never come here.
             self.jtag.release(self.transport)
             self.transport.close()
             self.transport = None

@@ -1584,6 +1584,7 @@ def short_deadlines(monkeypatch):
     monkeypatch.setattr(FakeTransport, "connect_timeout", 0.1)
     monkeypatch.setattr(FakeTransport, "operation_timeout", 0.1)
     monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.1)
+    monkeypatch.setattr(session_module, "_RELEASE_BOUND", 0.1)
     monkeypatch.setattr(session_module, "_READ_TIMEOUT", 0.02)
     monkeypatch.setattr(session_module, "_READ_MARGIN", 0.03)
 
@@ -1900,6 +1901,7 @@ async def test_status_keeps_its_single_line_summary(env):
 async def test_connect_and_close_deadlines_follow_the_transport_separately(env, monkeypatch):
     session, transport, messages, _, _, _ = env
     monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.05)
+    monkeypatch.setattr(session_module, "_RELEASE_BOUND", 0.1)
     transport.connect_timeout, transport.operation_timeout = 0.15, 0.25
     release = asyncio.Event()
     original_connect, original_close = transport.connect, transport.close
@@ -1930,6 +1932,28 @@ async def test_connect_and_close_deadlines_follow_the_transport_separately(env, 
     transport.close = original_close
     await session.disconnect()
     assert session.state == "DISCONNECTED"
+
+
+async def test_short_operation_timeout_does_not_cut_a_release_short(env):
+    """A backend's containment after a close takes its own time, whatever its timeouts."""
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    transport.operation_timeout = 0.1
+    session.write_timeout = 0.1
+    original_close = transport.close
+
+    async def contained_close():
+        # Longer than operation_timeout plus the margin: a grace period, a kill, a reap.
+        await asyncio.sleep(1.3)
+        await original_close()
+
+    transport.close = contained_close
+    await session.connect()
+    del messages[:]
+    await session.disconnect()
+    assert session.state == "DISCONNECTED" and not session._owns_transport
+    assert ("DISCONNECTED", "released") in state_codes(logger)
+    assert not [text for text in messages if "Release failed" in text]
 
 
 async def test_lifecycle_deadline_is_never_shorter_than_the_write_timeout(monkeypatch):
