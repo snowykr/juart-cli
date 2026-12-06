@@ -29,7 +29,7 @@ class FakeMemoryOwner:
 
     def launch(self, argv, env):
         self.events.append("launch")
-        return argv, {"env": env, "close_fds": True, "start_new_session": True}
+        return argv, {"env": env, "close_fds": True}
 
     def spawned(self, process=None):
         self.events.append("spawned")
@@ -637,8 +637,9 @@ async def test_run_argv_environment_streaming_and_reaped_success(configured, mon
     assert kwargs["stderr"] == asyncio.subprocess.STDOUT
     assert kwargs["stdout"] == asyncio.subprocess.PIPE
     assert kwargs["env"]["LD_LIBRARY_PATH"] == str(request.installation.directory)
-    # The owner decides how its child starts; the spawn passes that through.
-    assert kwargs["close_fds"] is True and kwargs["start_new_session"] is True
+    # The owner decides how its child starts; the spawn adds no session or group of its own.
+    assert kwargs["close_fds"] is True
+    assert "start_new_session" not in kwargs and "process_group" not in kwargs
     assert "shell" not in kwargs and "preexec_fn" not in kwargs
     assert "".join(notices) == "\x1b[31mnotice\nutf8: ☃\n"
     assert child.returncode == 0

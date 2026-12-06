@@ -207,7 +207,7 @@ jtagconfig --debug
 
 - **처음 나오는 줄**: `juart`는 `Type : to enter a command - :h shows help, :q quits.`를 출력하고 연결합니다. 연결에 성공하면 선택된 대상이 `Connected: cable <cable>, device <device>, instance <instance>.`로 출력됩니다.
 - **시작할 때 보드가 없는 경우**: `juart`는 `Connection failed: ...` 뒤에 원인을 출력하고 `disconnected` 상태로 열려 있습니다. 원인을 해결한 뒤 `:c`로 연결합니다.
-- **워커 프로세스**: 각 드라이버는 네이티브 라이브러리를 별도의 워커 프로세스에서 로드합니다. 터미널 프로세스는 로드하지 않습니다. 워커와 메모리 도구는 각각 별도의 세션(Windows에서는 별도의 프로세스 그룹)에서 실행됩니다. 그래서 `Ctrl+C`는 `juart`에만 전달됩니다. macOS와 Linux에서는 터미널 창을 닫을 때도 마찬가지입니다. `juart`는 이를 받아 하드웨어를 차례로 해제합니다. `jtagconfig`는 터미널의 프로세스 그룹에서 실행되며 `juart`와 함께 끝납니다.
+- **워커 프로세스**: 각 드라이버는 네이티브 라이브러리를 별도의 워커 프로세스에서 로드합니다. 터미널 프로세스는 로드하지 않습니다. UART 워커는 별도의 세션(Windows에서는 별도의 프로세스 그룹)에서 실행됩니다. 그래서 `Ctrl+C`는 워커가 아니라 `juart`에 전달됩니다. macOS와 Linux에서는 터미널 창을 닫을 때도 마찬가지입니다. `juart`는 이를 받아 JTAG UART를 차례로 해제합니다. 메모리 도구와 `jtagconfig`는 터미널의 프로세스 그룹에서 실행됩니다. 그래서 이 신호들은 `juart`와 함께 메모리 도구, `jtagconfig`, 그리고 메모리 스크립트가 시작한 프로세스에도 전달됩니다.
 - **한 번에 한 세션**: OS 계정마다 `juart` 프로세스 하나가 케이블 탐색부터 워커 종료까지 하드웨어를 점유합니다. 두 번째 세션에는 하드웨어가 사용 중이라는 메시지가 나옵니다. 그 두 번째 세션에서도 `:d`와 `:q`는 평소처럼 쓸 수 있습니다.
 - **중단된 메모리 명령**: `juart` 프로세스가 강제 종료된 메모리 명령은 하드웨어를 막는 기록을 남깁니다(§5.4). 다음 세션의 연결은 `An unreconciled memory journal blocks hardware access.`가 들어 있는 메시지와 함께 실패합니다. `:d`가 기록을 지우고 `Recovered an interrupted memory operation; its hardware result is unknown.`을 출력하며, `:c`로 연결합니다.
 - **자동 재전송 없음**: 타임아웃, 전송 실패, 재연결 뒤에 `juart`가 알아서 다시 보내는 일은 없습니다. 이때 나오는 메시지는 §6.1에서 설명합니다.
@@ -448,7 +448,6 @@ Python과 Homebrew의 아키텍처를 맞춥니다. arm64 Python에는 `/opt/hom
 
 - 스크립트의 출력이 터미널에 표시됩니다. 출력이 1 MiB를 넘거나 실행이 `--memory-timeout`의 시간(기본값 120초, §2.4)을 넘으면 명령이 멈춥니다.
 - `Ctrl+C`로 명령을 취소할 수 있습니다. 그 밖의 키 입력과 붙여넣기는 버려집니다.
-- 명령이 취소되거나 제한 시간에 멈추면, `juart`는 스크립트와 스크립트가 시작한 모든 프로세스를 함께 끝내고, 그 프로세스가 모두 끝난 뒤에 다시 연결합니다.
 - 도중에 멈추거나 취소한 `:mset`은 파일의 일부만 썼을 수 있습니다. `juart`는 `Memory may be partially modified; read back before retrying. No automatic retry.`를 출력합니다. 다음에 쓰기 전에 인스턴스를 다시 읽어 확인하세요.
 
 **계정마다 소유자 하나**

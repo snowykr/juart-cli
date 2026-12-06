@@ -207,7 +207,7 @@ jtagconfig --debug
 
 - **First lines**: `juart` prints `Type : to enter a command - :h shows help, :q quits.` and connects. A successful connect prints `Connected: cable <cable>, device <device>, instance <instance>.` with the target it selected.
 - **No board at start**: `juart` prints `Connection failed: ...` with the cause and stays open in the `disconnected` state. Fix the cause and connect with `:c`.
-- **Worker processes**: each driver loads its native libraries in a separate worker process, and the terminal process loads none. The workers and the memory tools run in a session of their own (on Windows, a process group of their own), so `Ctrl+C` reaches `juart` alone, as does a closed terminal window on macOS and Linux; `juart` then releases the hardware in order. `jtagconfig` runs in the terminal's process group and ends together with `juart`.
+- **Worker processes**: each driver loads its native libraries in a separate worker process, and the terminal process loads none. The UART workers run in a session of their own (on Windows, a process group of their own), so `Ctrl+C` and, on macOS and Linux, a closed terminal window reach `juart` and not the worker; `juart` then releases the JTAG UART in order. The memory tools and `jtagconfig` run in the terminal's process group, so those signals reach them, and any process a memory script started, together with `juart`.
 - **One session at a time**: one `juart` process per OS account holds the hardware, from cable discovery until its worker has exited. A second session reports that the hardware is in use; `:d` and `:q` work in that second session as usual.
 - **Interrupted memory command**: a memory command whose `juart` process was killed leaves a record that blocks the hardware (§5.4). The next session's connect fails with a message that contains `An unreconciled memory journal blocks hardware access.`; `:d` clears the record and prints `Recovered an interrupted memory operation; its hardware result is unknown.`, and `:c` connects.
 - **No automatic resend**: after a timeout, a failed write or a reconnect, `juart` sends nothing again by itself. §6.1 describes what it reports.
@@ -448,7 +448,6 @@ The log keeps recording while a `:!` shell runs, including when `Ctrl+C` is pres
 
 - The output of the script appears in the terminal. More than 1 MiB of output, or a run longer than `--memory-timeout` (120 seconds by default, §2.4), stops the command.
 - `Ctrl+C` cancels the command. Other keys and pastes are discarded.
-- When the command is cancelled or stops at its time limit, `juart` ends the script together with every process the script started, and connects again once they have ended.
 - A stopped or cancelled `:mset` may have written part of the file. `juart` prints `Memory may be partially modified; read back before retrying. No automatic retry.` Read the instance back before the next write.
 
 **One owner per account**

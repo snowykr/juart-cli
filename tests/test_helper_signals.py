@@ -1,4 +1,7 @@
-"""Terminal signals stop at juart; its helpers end by juart's release or with juart.
+"""Terminal signals stop at juart for its UART workers, which end by juart's release.
+
+The memory tools and discovery stay in the terminal's process group: a terminal
+signal reaches them, and whatever a memory script started, as it reaches juart.
 
 The CLI, each spawn site, the bootstrap and every first-party helper's main()
 run as production code from a disposable copy of the package. Only the hardware
@@ -8,8 +11,8 @@ vendor executables are scripts. No native library is loaded and no cable is
 enumerated or opened.
 
 Both memory tools start a child first, as a custom memory script does with
-`exec ... &`: it has no terminal streams, the default signal actions and the
-process group of the tool, and it would run on by itself.
+`exec ... &`: no terminal streams, the default signal actions, and it would run
+on by itself.
 """
 
 import os
@@ -50,6 +53,13 @@ def _forbidden(*args, **kwargs):
     raise AssertionError("hardware code must not run in this test")
 
 
+def _usual_signal_actions():
+    # What the real memory tools and discovery run with; the handlers below are
+    # for the UART workers, which no terminal signal may reach.
+    _signal.signal(_signal.SIGINT, _signal.SIG_DFL)
+    _signal.signal(_signal.SIGHUP, _signal.SIG_DFL)
+
+
 def _script_child():
     import subprocess
 
@@ -58,7 +68,6 @@ def _script_child():
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        close_fds=False,
     )
     path = _os.path.join(_os.environ["JUART_TEST_HELPERS"], "script-%d" % child.pid)
     with open(path, "w") as stream:
@@ -126,8 +135,12 @@ _MACOS_MEMORY = r"""
 def _wait(self, guard, arguments):
     _script_child()
     _note("running")
-    while True:
+    while "JUART_TEST_TOOL_ENDS" not in _os.environ:
         time.sleep(0.05)
+    return 0
+
+
+_usual_signal_actions()
 
 
 Tool.__init__ = lambda self, native, tcl_factory=None, *, hard_exit=False: None
@@ -181,10 +194,8 @@ import sys
 import time
 
 _limit = time.monotonic() + 60
+_usual_signal_actions()
 if "{kind}" == "discovery":
-    # Like the vendor executable, discovery keeps the default signal actions.
-    for _terminal_signal in (_signal.SIGINT, _signal.SIGHUP):
-        _signal.signal(_terminal_signal, _signal.SIG_DFL)
     while _os.path.exists(_os.environ["JUART_TEST_GATE"]) and time.monotonic() < _limit:
         time.sleep(0.02)
     print("1) {cable}")
@@ -194,7 +205,7 @@ if "{kind}" == "discovery":
 else:
     _script_child()
     _note("running")
-    while time.monotonic() < _limit:
+    while time.monotonic() < _limit and "JUART_TEST_TOOL_ENDS" not in _os.environ:
         time.sleep(0.05)
 """
 
@@ -467,7 +478,7 @@ def test_cable_listing_ended_by_a_group_signal_leaves_no_discovery_and_no_lease(
 
 
 def _memory_command(installation, driver, *arguments):
-    """Start a memory command; return juart, the tool's kind and PID, and the script child."""
+    """Start a memory command; return juart, the tool's PID and its script's child."""
     juart = installation.start(driver, *arguments)
     juart.connected()
     installation.helper("uart", line="op connect")
@@ -475,10 +486,10 @@ def _memory_command(installation, driver, *arguments):
     juart.command(f":memget ram {installation.output}", "Memory memget: running")
     tool = installation.helper(kind, line="running")
     child = installation.helper("script", line="running")
-    # The child sits in the tool's own session and group, out of the terminal's reach.
-    assert installation.session("script", child) == installation.session(kind, tool)
-    assert installation.session("script", child) != juart.process.pid
-    return juart, kind, tool, child
+    # Both are in the terminal's session, in juart's process group.
+    for helper, pid in ((kind, tool), ("script", child)):
+        assert installation.session(helper, pid) == juart.process.pid
+    return juart, tool, child
 
 
 _MEMORY_DRIVERS = [
@@ -492,55 +503,94 @@ _MEMORY_DRIVERS = [
 ]
 
 
-@pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
-@pytest.mark.parametrize("interrupt", ["group signal", "key"])
-def test_interrupt_during_memory_cancels_through_juart_only(installation, driver, interrupt):
-    juart, kind, tool, child = _memory_command(installation, driver)
-    offset = len(juart.captured)
-    if interrupt == "key":
-        os.write(juart.master, b"\x03")
-    else:
-        _signal_group(installation, signal.SIGINT)
-    juart.wait("Memory command cancelled; no UART bytes were replayed.", offset=offset)
-    _gone(tool)
-    # What the script started ends with the tool, before the hardware is released.
-    _gone(child)
-    # The session goes on: the UART is restored by a second worker.
+def _command_over(juart, offset=0):
+    """Wait for the notice that ends a memory command, however the command ended."""
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        text = juart.visible(offset)
+        if "no UART bytes were replayed." in text or "Memory command failed" in text:
+            return
+        juart.collect()
+    pytest.fail(f"The memory command did not end: {juart.visible()[-2000:]}")
+
+
+def _session_goes_on(installation, juart):
+    # The UART is restored by a second worker.
     juart.command(":status", "[connected] [direct] [transmit]")
     assert len(installation.helpers("uart")) == 2
     juart.command(":q", "Discarded 0 pending byte(s).")
     assert juart.exit_status() == 0
-    installation.assert_untouched("uart", kind)
+    installation.assert_untouched("uart")
     assert not installation.output.exists()
 
 
 @pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
-def test_hangup_during_memory_ends_the_tool_through_juart(installation, driver):
-    juart, kind, tool, child = _memory_command(installation, driver)
+def test_ctrl_c_key_during_memory_cancels_the_command(installation, driver):
+    juart, tool, _ = _memory_command(installation, driver)
+    offset = len(juart.captured)
+    os.write(juart.master, b"\x03")
+    juart.wait("Memory command cancelled; no UART bytes were replayed.", offset=offset)
+    _gone(tool)
+    _session_goes_on(installation, juart)
+
+
+@pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
+def test_group_interrupt_during_memory_ends_the_tool_and_what_its_script_started(
+    installation, driver
+):
+    juart, tool, child = _memory_command(installation, driver)
+    offset = len(juart.captured)
+    # The signal reaches juart, the tool and the script's child at once.
+    _signal_group(installation, signal.SIGINT)
+    _gone(tool)
+    _gone(child)
+    _command_over(juart, offset)
+    _session_goes_on(installation, juart)
+
+
+@pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
+def test_hangup_during_memory_ends_the_tool_and_what_its_script_started(installation, driver):
+    juart, tool, child = _memory_command(installation, driver)
     _signal_group(installation, signal.SIGHUP)
     assert juart.exit_status() == 128 + signal.SIGHUP
     _gone(tool)
     _gone(child)
-    installation.assert_untouched("uart", kind)
+    installation.assert_untouched("uart")
 
 
 @pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
-def test_memory_timeout_ends_the_tool_and_what_its_script_started(installation, driver):
-    juart, kind, tool, child = _memory_command(installation, driver, "--memory-timeout", "1.5")
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
+def test_group_signal_reaches_what_a_script_left_running_after_its_command(
+    installation, driver, signum
+):
+    """The tool has ended by itself; the process its script started is still there."""
+    installation.environment["JUART_TEST_TOOL_ENDS"] = "1"
+    juart = installation.start(driver)
+    juart.connected()
+    kind = "memory" if driver == "macos" else "native"
+    juart.command(f":memget ram {installation.output}", "Memory memget: running")
+    tool = installation.helper(kind, line="running")
+    child = installation.helper("script", line="running")
+    _gone(tool)
+    _command_over(juart)
+    juart.command(":status", "[connected] [direct] [transmit]")
+    assert not _ended(child)
+    _signal_group(installation, signum)
+    assert juart.exit_status() == (0 if signum == signal.SIGINT else 128 + signum)
+    _gone(child)
+    installation.assert_untouched("uart")
+
+
+@pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
+def test_memory_timeout_ends_the_tool(installation, driver):
+    juart, tool, _ = _memory_command(installation, driver, "--memory-timeout", "1.5")
     juart.wait("operation timed out.")
     _gone(tool)
-    _gone(child)
-    # The hardware is free again: the UART is restored by a second worker.
-    juart.command(":status", "[connected] [direct] [transmit]")
-    assert len(installation.helpers("uart")) == 2
-    juart.command(":q", "Discarded 0 pending byte(s).")
-    assert juart.exit_status() == 0
-    installation.assert_untouched("uart", kind)
+    _session_goes_on(installation, juart)
 
 
 @pytest.mark.parametrize("driver", _MEMORY_DRIVERS)
 def test_killed_juart_takes_the_memory_tool_down(installation, driver):
-    juart, kind, tool, _ = _memory_command(installation, driver)
+    juart, tool, _ = _memory_command(installation, driver)
     _kill(juart)
     _gone(tool)
-    installation.assert_untouched(kind)
