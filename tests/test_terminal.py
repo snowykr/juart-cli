@@ -948,3 +948,21 @@ async def test_unusable_shell_is_reported_at_first_use_and_names_the_option(monk
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             await session.shutdown()
+
+
+async def test_first_screen_shows_a_command_hint_and_the_connected_target():
+    class NamedTransport(MemoryTransport):
+        def info(self):
+            return {"driver": "test", "target": {"cable": "bench", "device": 1, "instance": 0}}
+
+    async with running(auto_connect=True, transport=NamedTransport()) as (ui, pipe, _, output):
+        hint = "[juart] Type : to enter a command - :h shows help, :q quits."
+        connected = "[juart] Connected: cable bench, device 1, instance 0."
+        await eventually(lambda: connected in output.text)
+        assert output.text.count(hint) == 1
+        assert output.text.index(hint) < output.text.index(connected)
+        pipe.send_text(":nope\r")
+        await eventually(lambda: "[juart] Unknown command: nope." in output.text)
+        pipe.send_text(":i\r")
+        await eventually(lambda: "[juart] state: CONNECTED" in output.text)
+        assert "[juart] driver: test" in output.text and "[juart] cable: bench" in output.text

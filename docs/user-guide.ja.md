@@ -272,7 +272,7 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 | `:h` / `:help` | ターミナル内にコマンド・キー一覧を表示します。 |
 | `:q` / `:quit`, `Ctrl+C` | UART リソースを解放し、未送信バッファを破棄（バイト数表示）、ログをフラッシュ停止して終了します。メモリ操作中の `Ctrl+C` はプログラムを終了せず、その操作のみ取り消します。 |
 | `:hex <pairs>` | 空白区切り 2 桁 HEX（1〜4096 バイト）を CR/LF なしで厳密送信（空バッファかつアイドル接続時のみ）。 |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | 既存の入力ファイルからメモリへ書き込みます。拡張子は小文字の `.mif` または `.hex`。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | 既存の入力ファイルからメモリへ書き込みます。拡張子は小文字の `.mif` または `.hex`。インスタンス名は完全一致のみで、ワイルドカードは使えません。`:memeset` も使用できます。 |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | メモリを新規出力ファイルへダンプ/読み戻しします。拡張子は小文字の `.mif` または `.hex`。既存の出力ファイルは拒否します。インスタンス名は完全一致のみで、ワイルドカードは使えません。 |
 | `:view text`, `:view hex` | 受信表示を切り替え（`text` は非印字/制御バイトを `\xNN` へエスケープ、`hex` は大文字 16 進表示）。 |
 | `:log start <path>` | 新規 JSONL ログファイルを排他作成して記録開始（空白を含むパスは `:log start "path with spaces.jsonl"` のように引用符で囲む）。 |

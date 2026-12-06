@@ -25,6 +25,7 @@ from juart.commands import (
         ("i", "info"),
         ("h", "help"),
         ("mset", "memeset"),
+        ("memset", "memeset"),
         ("mget", "memget"),
     ],
 )
@@ -37,6 +38,23 @@ def test_aliases(alias, canonical):
 def test_reject_invalid_commands(line):
     with pytest.raises(ValueError):
         parse_command(line)
+
+
+@pytest.mark.parametrize(
+    ("line", "shown"),
+    [
+        (":memst ram a.mif", "memst"),
+        ("no-such-command extra", "no-such-command"),
+        (":\x1b[2J\x07", "\\x1B[2J\\x07"),
+        (":caf\u00e9\u3042", "caf\\xE9\\u3042"),
+        (":" + "x" * 40, "x" * 32 + "..."),
+    ],
+)
+def test_unknown_command_echoes_the_typed_name_safely(line, shown):
+    with pytest.raises(ValueError) as raised:
+        parse_command(line)
+    assert str(raised.value) == f"Unknown command: {shown}. Use :help for available commands."
+    assert str(raised.value).isascii() and str(raised.value).isprintable()
 
 
 def test_shell_text_preserves_windows_paths_quotes_and_trailing_whitespace():
@@ -104,6 +122,8 @@ def test_completion_fixed_commands_and_subcommands_only():
         ":hex 73 65 63",
         ":log start secret",
         ":mset ram secret.mif",
+        ":memset ram secret.mif",
+        ":memeset ram secret.mif",
         ":memget ram secret.hex",
     ],
 )
@@ -148,7 +168,9 @@ def test_memory_arguments_reject_ambiguity(argument):
 
 
 def test_memory_completion():
-    assert completion_candidates("mem") == ["memeset", "memget"]
+    assert completion_candidates("mem") == ["memeset", "memget", "memset"]
+    assert complete_command("mems")[0] == "memset "
+    assert complete_command("meme")[0] == "memeset "
     assert complete_command("mse")[0] == "mset "
     assert completion_candidates("mget ram ") == []
 

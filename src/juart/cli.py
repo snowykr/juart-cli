@@ -12,14 +12,25 @@ from pathlib import Path
 from juart import __version__
 
 
-def nonnegative_index(value: str) -> int:
+def _index(value: str, minimum: int, maximum: int | None) -> int:
     try:
         index = int(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("index must be an integer") from exc
-    if index < 0:
-        raise argparse.ArgumentTypeError("index must be nonnegative")
+    if index < minimum or (maximum is not None and index > maximum):
+        expected = f"{minimum} or greater" if maximum is None else f"from {minimum} to {maximum}"
+        raise argparse.ArgumentTypeError(f"index must be {expected}")
     return index
+
+
+def device_index(value: str) -> int:
+    # Both drivers number JTAG chain devices from 1.
+    return _index(value, 1, None)
+
+
+def instance_index(value: str) -> int:
+    # Both drivers accept JTAG UART instance IDs 0 to 255.
+    return _index(value, 0, 255)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -27,25 +38,45 @@ def parser() -> argparse.ArgumentParser:
         prog="juart",
         description="JTAG UART terminal: :direct, :buffer, :help, :disconnect, :quit",
         epilog=(
-            "macOS uses Homebrew libftdi/libusb (memory scripts run natively); "
-            "Windows and Linux use Quartus. "
-            "Install the matching cable OS driver separately. "
-            "Buffer Enter submits only edited bytes (empty is a no-op); direct Enter sends CR. Use :hex 0d for an explicit CR. Direct Ctrl+D sends 0x04."
+            "examples:\n"
+            "  juart --list-cables\n"
+            '  juart --cable "<name from --list-cables>" --device 1 --instance 0\n'
+            "  juart --copy-examples ./juart-examples\n"
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     result.add_argument("--version", action="version", version=f"juart {__version__}")
-    result.add_argument("--driver", choices=["auto", "quartus", "macos"], default="auto")
+    result.add_argument(
+        "--driver",
+        choices=["auto", "quartus", "macos"],
+        default="auto",
+        help="backend: auto selects macos on macOS and quartus on Windows/Linux (default: auto)",
+    )
     discovery = result.add_mutually_exclusive_group()
-    discovery.add_argument("--list-drivers", action="store_true")
-    discovery.add_argument("--list-cables", action="store_true")
+    discovery.add_argument(
+        "--list-drivers",
+        action="store_true",
+        help="print each driver and whether it is available, then exit",
+    )
+    discovery.add_argument(
+        "--list-cables", action="store_true", help="print the detected JTAG cables, then exit"
+    )
     discovery.add_argument(
         "--copy-examples",
         metavar="DIRECTORY",
         help="copy bundled scripts and FPGA examples to a new directory without Quartus",
     )
     result.add_argument("--cable", help="exact cable identifier reported by --list-cables")
-    result.add_argument("--device", type=nonnegative_index, help="driver-reported device index")
-    result.add_argument("--instance", type=nonnegative_index, help="driver-reported UART index")
+    result.add_argument(
+        "--device",
+        type=device_index,
+        help="device position in the JTAG chain, starting at 1 (default: the only device)",
+    )
+    result.add_argument(
+        "--instance",
+        type=instance_index,
+        help="JTAG UART instance ID, 0-255 (default: the only instance)",
+    )
     result.add_argument("--quartus-root", help="Quartus directory (or QUARTUS_ROOTDIR)")
     result.add_argument(
         "--hdl-dir",

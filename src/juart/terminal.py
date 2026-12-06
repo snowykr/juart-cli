@@ -454,6 +454,7 @@ class _Terminal:
         except (OSError, ValueError):
             # Only `:!` needs a shell; it reports the problem when it is used.
             pass
+        self.notify("Type : to enter a command - :h shows help, :q quits.")
         if self.auto_connect:
             self.input_queue.put_nowait(("connect", ""))
         self.tasks = [

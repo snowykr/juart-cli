@@ -272,7 +272,7 @@ uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
 | `:h` / `:help` | 터미널 내 명령·키 도움말을 표시합니다. |
 | `:q` / `:quit`, `Ctrl+C` | UART 리소스를 해제하고 대기 버퍼를 폐기(바이트 수 안내)하며 로그를 플러시·종료한 뒤 나갑니다. 메모리 작업 중 `Ctrl+C`는 프로그램 종료 없이 작업만 취소합니다. |
 | `:hex <pairs>` | 공백 구분 2자리 HEX(1~4096바이트)를 CR/LF 없이 그대로 전송(빈 버퍼 및 유휴 연결 필요). |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | 기존 입력 파일에서 메모리에 기록합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | 기존 입력 파일에서 메모리에 기록합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). `:memeset`도 사용할 수 있습니다. |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | 메모리를 새 출력 파일로 덤프/읽기합니다. 확장자는 소문자 `.mif` 또는 `.hex`여야 하며 기존 출력 파일은 거부합니다. 인스턴스 이름은 정확히 일치해야 합니다(와일드카드 불가). |
 | `:view text`, `:view hex` | 수신 표시 전환(`text`는 비출력/제어 바이트를 `\xNN`으로 이스케이프, `hex`는 대문자 16진 출력). |
 | `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백 포함 경로는 `:log start "path with spaces.jsonl"`처럼 따옴표 사용). |

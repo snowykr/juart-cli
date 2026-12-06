@@ -135,6 +135,33 @@ class Session:
         self._notice(message)
         return CommandResult(ok=False)
 
+    @staticmethod
+    def _shown(value) -> str:
+        return "unavailable" if value is None else str(value)
+
+    def _info_lines(self) -> list[str]:
+        """The same leading keys on every driver, then driver-specific metadata."""
+        info = self._info()
+        fields = {
+            "driver": info.get("driver"),
+            "cable": self.target.cable,
+            "device": self.target.device,
+            "instance": self.target.instance,
+            "state": self.state,
+        }
+        pending = [
+            (f"metadata.{key}", value)
+            for key, value in info.items()
+            if key not in {"driver", "target", "cable", "device", "instance"}
+        ]
+        while pending:
+            key, value = pending.pop(0)
+            if isinstance(value, dict):
+                pending[:0] = [(f"{key}.{name}", item) for name, item in value.items()]
+            else:
+                fields[key] = value
+        return [f"{key}: {self._shown(value)}" for key, value in fields.items()]
+
     def _info(self) -> dict:
         try:
             return self.transport.info()
@@ -214,7 +241,15 @@ class Session:
             if self.memory_active:
                 self._error("Memory access is active; UART connect is locked.")
                 return
+            generation = self._generation
             await self._connect_unlocked()
+            if self._generation != generation:
+                # Only for a requested connect: a memory command reports its own restore.
+                target = ", ".join(
+                    f"{name} {self._shown(getattr(self.target, name))}"
+                    for name in ("cable", "device", "instance")
+                )
+                self._notice(f"Connected: {target}.")
 
     async def _connect_unlocked(self) -> None:
         if self.closed:
@@ -403,9 +438,7 @@ class Session:
         try:
             instance, filename = parse_memory(argument)
             if self.memory is None:
-                raise ValueError(
-                    "Memory commands are unavailable; configure Quartus memory access."
-                )
+                raise ValueError("Memory commands are unavailable in this session.")
             if self.memory_active or self._memory_owned:
                 raise ValueError("Memory tool is busy or release is unconfirmed; use :disconnect.")
             if self.sending:
@@ -807,26 +840,7 @@ class Session:
         elif name == "status":
             self._notice(self.status())
         elif name == "info":
-            info = self._info()
-            metadata = {
-                key: value
-                for key, value in info.items()
-                if key not in {"driver", "target", "cable", "device", "instance"}
-            }
-            fields = {
-                "driver": info.get("driver", "unavailable"),
-                "cable": self.target.cable,
-                "device": self.target.device,
-                "instance": self.target.instance,
-                "state": self.state,
-                "metadata": metadata or "unavailable",
-            }
-            self._notice(
-                " ".join(
-                    f"{key}={value if value is not None else 'unavailable'}"
-                    for key, value in fields.items()
-                )
-            )
+            self._notice("\n".join(self._info_lines()))
         elif name == "help":
             self._notice(
                 "Commands\n"
@@ -841,8 +855,10 @@ class Session:
                 "  :q / :quit           Release resources and exit.\n"
                 "  :hex <pairs>         Send exact bytes, e.g. :hex 61 62 63.\n"
                 "  :view text|hex       Select receive display format.\n"
-                "  :mset / :memeset <instance> <file>  Write memory with Quartus tools.\n"
-                "  :mget / :memget <instance> <file>   Read memory with Quartus tools.\n"
+                "  :mset / :memset <instance> <file>\n"
+                "                       Write a .mif/.hex file into a memory instance.\n"
+                "  :mget / :memget <instance> <file>\n"
+                "                       Read a memory instance into a new .mif/.hex file.\n"
                 "  :log start <path>    Create a new JSONL log; quote paths with spaces.\n"
                 "  :log stop            Flush and close the log.\n"
                 "  :! [shell command]   Run a command, or open an interactive shell.\n"

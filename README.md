@@ -176,7 +176,7 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `:view text\|hex` | Toggle RX display between sanitized ASCII text and uppercase hex bytes. |
 | `:log start <path>` | Create a new JSONL log file exclusively (quote paths containing spaces). |
 | `:log stop` | Flush and close the active JSONL log file. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file. |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file (`:memeset` is also accepted). |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | Read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
 | `:! [command]` | Run a shell command or open an interactive shell (requires `DISCONNECTED` state via `:d`). |
 | `::` | Send (`direct`) or insert (`buffer`) a literal `:`. |

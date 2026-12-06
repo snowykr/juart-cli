@@ -175,7 +175,7 @@ quartus_sh -t build.tcl echo_memory
 | `:view text\|hex` | 受信表示をエスケープ済みテキストと大文字 HEX 表示の間で切り替えます。 |
 | `:log start <path>` | 新規 JSONL ログファイルを排他作成して記録開始（空白を含むパスは引用符で囲みます）。 |
 | `:log stop` | 記録中の JSONL ログをフラッシュして閉じます。 |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` または `.hex` ファイルからメモリインスタンスへ書き込みます。 |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` または `.hex` ファイルからメモリインスタンスへ書き込みます（`:memeset` も使用できます）。 |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | メモリインスタンスを新規 `.mif` または `.hex` ファイルへ読み出します。既存の出力先は拒否します。 |
 | `:! [command]` | 外部コマンドを実行、または対話シェルを起動（事前に `:d` で `DISCONNECTED` 状態にする必要があります）。 |
 | `::` | リテラルの `:` を送信（`direct`）または挿入（`buffer`）します。 |

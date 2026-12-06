@@ -269,7 +269,7 @@ Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores 
 | `:h` / `:help` | Print in-terminal command and keybinding help. |
 | `:q` / `:quit`, `Ctrl+C` | Release UART resources, discard pending buffer (with byte count notice), flush/stop logging, and exit. During memory access, `Ctrl+C` cancels the operation without quitting. |
 | `:hex <pairs>` | Send 1–4096 space-separated two-digit hex bytes without appending CR/LF (requires empty buffer and idle connection). |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write memory from an existing input file with a lowercase `.mif` or `.hex` extension. Instance name must match exactly; no wildcards. |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | Write memory from an existing input file with a lowercase `.mif` or `.hex` extension. Instance name must match exactly; no wildcards. `:memeset` is also accepted. |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | Dump/read back memory to a fresh output filename with a lowercase `.mif` or `.hex` extension; refuses an existing output file. Instance name must match exactly; no wildcards. |
 | `:view text`, `:view hex` | Switch RX display format (`text` escapes non-printable/control bytes as `\xNN`; `hex` prints uppercase byte pairs). |
 | `:log start <path>` | Create a new JSONL log file exclusively (`:log start "path with spaces.jsonl"`). |

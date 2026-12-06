@@ -846,6 +846,7 @@ async def test_command_completion_ctrl_d_unknown_and_empty_return(env):
     await session.key(":")
     await session.paste("invalid")
     assert not (await session.key("enter")).ok
+    assert session.last_error == "Unknown command: invalid. Use :help for available commands."
     assert session.context == "TRANSMIT"
     await session.key(":")
     assert (await session.key("enter")).ok
@@ -982,7 +983,13 @@ def test_send_timeout_must_be_finite_positive(timeout):
 
 @pytest.mark.parametrize(
     "command,operation",
-    [("memeset", "memeset"), ("mset", "memeset"), ("memget", "memget"), ("mget", "memget")],
+    [
+        ("memeset", "memeset"),
+        ("memset", "memeset"),
+        ("mset", "memeset"),
+        ("memget", "memget"),
+        ("mget", "memget"),
+    ],
 )
 async def test_memory_connected_order_pinned_target_and_exact_editor_retention(
     memory_env, command, operation
@@ -1049,7 +1056,9 @@ async def test_memory_unavailable_and_prepare_failure_do_not_disconnect(memory_e
     await session.connect()
     session.memory = None
     assert not (await session.execute("memget ram image.hex")).ok
-    assert "unavailable" in session.last_error
+    assert session.last_error == (
+        "Memory preflight failed: Memory commands are unavailable in this session."
+    )
     assert transport.close_calls == 0
     session.memory = memory
     memory.prepare_error = ValueError("input file does not exist")
@@ -1547,8 +1556,12 @@ async def test_memory_shutdown_retries_retained_child_on_repeated_shutdown(memor
 async def test_memory_help_lists_canonical_commands_and_aliases(memory_env):
     session, _, _, messages = memory_env
     assert (await session.execute("help")).ok
-    for name in (":mset", ":memeset", ":mget", ":memget"):
+    for name in (":mset", ":memset", ":mget", ":memget"):
         assert name in messages[-1]
+    # The same wording on every driver; the tool is named when the command runs.
+    assert "Write a .mif/.hex file into a memory instance." in messages[-1]
+    assert "Read a memory instance into a new .mif/.hex file." in messages[-1]
+    assert "Quartus" not in messages[-1]
 
 
 @pytest.mark.parametrize(
@@ -1608,6 +1621,7 @@ async def test_hanging_close_reports_a_timeout_and_keeps_ownership(env, short_de
 
     transport.close = hang
     await session.connect()
+    del messages[:]
     await asyncio.wait_for(session.disconnect(), 2)
     assert messages == [
         "Release failed; transport ownership is unconfirmed: timed out after 0.2 s "
@@ -1639,7 +1653,7 @@ async def test_hanging_read_reports_a_timeout_and_releases(env, short_deadlines,
     await session.connect()
     await asyncio.wait_for(session._rx_task, 2)
     await asyncio.wait_for(session.wait_idle(), 2)
-    assert messages == [
+    assert messages[1:] == [
         "Transport failed: timed out after 0.05 s waiting for the driver to read. "
         "Check the cable and board power, then use :connect."
     ]
@@ -1669,6 +1683,7 @@ async def test_backend_timeout_message_arrives_before_the_session_deadline(
     setattr(transport, operation, backend)
     await session.connect()
     if operation == "close":
+        del messages[:]
         await session.disconnect()
     prefix = (
         "Connection failed"
@@ -1772,3 +1787,78 @@ async def test_log_stop_failure_is_one_notice_with_the_reason(real_log, monkeypa
         [] if action == "stop" else ["Already disconnected.", "Discarded 0 pending byte(s)."]
     )
     assert messages == [*lifecycle, report]
+
+
+async def test_requested_connect_names_the_resolved_target_once(env):
+    session, transport, messages, *_ = env
+    await session.connect()
+    assert messages == ["Connected: cable selected, device 2, instance 3."]
+    await session.connect()
+    assert messages[1:] == ["Already connected."]
+    assert (await session.execute(":reconnect")).ok
+    assert messages[2:] == ["Connected: cable selected, device 2, instance 3."]
+    transport.info = lambda: {"driver": "test"}
+    session.target = Target()
+    assert (await session.execute(":r")).ok
+    assert messages[-1] == "Connected: cable unavailable, device unavailable, instance unavailable."
+
+
+async def test_failed_connect_and_memory_restore_do_not_announce_a_connection(memory_env):
+    session, transport, memory, messages = memory_env
+    transport.connect_error = TransportError("no cable", code="target")
+    await session.connect()
+    assert not any(message.startswith("Connected:") for message in messages)
+    transport.connect_error = None
+    await session.connect()
+    del messages[:]
+    assert (await session.execute(":memset ram image.hex")).ok
+    assert session.state == "CONNECTED"
+    assert "Memory access released; restoring the original UART target." in messages
+    assert not any(message.startswith("Connected:") for message in messages)
+
+
+async def test_info_prints_the_same_leading_keys_for_every_driver(env):
+    session, transport, messages, *_ = env
+    assert (await session.execute(":info")).ok
+    assert messages[-1].splitlines() == [
+        "driver: test",
+        "cable: unavailable",
+        "device: unavailable",
+        "instance: unavailable",
+        "state: DISCONNECTED",
+    ]
+    await session.connect()
+    transport.info = lambda: {
+        "driver": "macos",
+        "connected": True,
+        "cable": "selected",
+        "device": 2,
+        "instance": 3,
+        "worker_pid": None,
+        "high_water": {"ring": 12, "tx": 0},
+        "epoch": 4,
+    }
+    assert (await session.execute(":i")).ok
+    assert messages[-1].splitlines() == [
+        "driver: macos",
+        "cable: selected",
+        "device: 2",
+        "instance: 3",
+        "state: CONNECTED",
+        "metadata.connected: True",
+        "metadata.worker_pid: unavailable",
+        "metadata.high_water.ring: 12",
+        "metadata.high_water.tx: 0",
+        "metadata.epoch: 4",
+    ]
+    transport.info = lambda: 1 / 0
+    assert (await session.execute(":info")).ok
+    assert messages[-1].splitlines()[0] == "driver: unavailable"
+
+
+async def test_status_keeps_its_single_line_summary(env):
+    session, *_ = env
+    assert session.status() == (
+        "[disconnected] [direct] [transmit] pending=0/4096 [idle] "
+        "view=text log=off shell=not selected last_error=none"
+    )
