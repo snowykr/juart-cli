@@ -376,7 +376,6 @@ class Worker:
             "connect": {"timeout", "target"},
             "write": {"timeout", "data"},
             "credit": {"count"},
-            "cancel": {"request"},
             "close": set(),
         }
         if op not in extras or set(command) != base | extras[op]:
@@ -386,14 +385,6 @@ class Worker:
             if self.link is None or self.credit + count > WINDOW:
                 raise ValueError("excess credit")
             self.credit += count
-            return
-        if op == "cancel":
-            cancelled = _number(command["request"], "cancel request", 2**53 - 1)
-            if self.active is None or self.active["id"] != cancelled:
-                raise ValueError("unknown cancellation")
-            self._finish_write(
-                {"code": "cancelled", "message": "Write cancelled between exchanges."}
-            )
             return
         if op == "close":
             self._finish_write({"code": "closed", "message": "Worker closing between exchanges."})

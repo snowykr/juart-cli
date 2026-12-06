@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_macos import CABLE, FinitePeer, WorkerHarness
-from test_macos_engine import Clock, FakeChain, FakeFtdi, node_record
+from test_macos_engine import FIRST, Clock, FakeChain, FakeFtdi, node_record
 
 from juart.backends import _macos_atlantic as atlantic
 from juart.backends import _macos_jtag as jtag
@@ -576,6 +576,20 @@ async def test_control_flood_is_processed_in_bounded_turns():
         assert raw.worker.high_water["assembly"] <= LINE_LIMIT
 
 
+async def test_only_operations_the_client_sends_are_accepted():
+    # A write stays active between exchanges; the client stops one with "close".
+    peer = FinitePeer(capacity=0)
+    async with RawScheduler(peer) as raw:
+        raw.send(1, "connect", target=vars(Target()), timeout=1)
+        raw.send(2, "write", data="00", timeout=1)
+        async with asyncio.timeout(1):
+            while raw.worker.active is None:
+                await asyncio.sleep(0.001)
+        raw.send(3, "cancel", request=2)
+        assert await asyncio.to_thread(raw.done.wait, 1)
+        assert isinstance(raw.error, ValueError) and "invalid command schema" in str(raw.error)
+
+
 async def test_duplicate_command_id_rejected():
     async with RawScheduler() as raw:
         raw.send(1, "connect", target=vars(Target()), timeout=1)
@@ -698,7 +712,7 @@ def exchange_clock(monkeypatch):
     fake = FakeFtdi()
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
     monkeypatch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
-    cable = usb.UsbBlaster()
+    cable = usb.UsbBlaster(_resolved=FIRST)
     fake.tick = lambda: setattr(clock, "now", clock.now + 0.02)
     fake.read_plan = [b"r"] * 6
     engine = NativeEngine()

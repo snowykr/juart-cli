@@ -1261,6 +1261,8 @@ async def test_worker_inherits_the_library_overrides_and_preflight_stays_file_on
     assert launched["module"] == "juart.backends._macos_worker"
     assert launched["env"]["JUART_LIBFTDI"] == ftdi
     assert launched["env"]["JUART_LIBUSB"] == libusb
+    # The caller's environment plus the launcher PID, and nothing else.
+    assert launched["env"] == {**os.environ, "JUART_WORKER_PARENT": str(os.getpid())}
     files.remove(libusb)
     assert macos.availability() == {
         "available": False,
