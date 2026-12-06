@@ -89,9 +89,12 @@ source $guard
         timeout=10,
     )
     lines = result.stdout.splitlines()
-    if case == "ok":
+    if case in {"ok", "cables"}:
+        # With several cables the guard selects the session's cable and pins it, so the
+        # script's own one-cable check sees exactly that cable.
         assert result.returncode == 0, result.stderr
         assert lines[-3:] == ["BEGIN", marker, "END"]
+        assert "hardware : Cable A" in lines
     else:
         assert result.returncode == 7, result.stderr
         if case in {"transfer_error", "close_error"}:

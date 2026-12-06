@@ -1465,7 +1465,12 @@ async def test_close_cancellation_still_finishes_reaping(configured, monkeypatch
         ("safe", True),
         ("auto", True),
         ("no_cables", False),
-        ("two_cables", False),
+        ("no_cables_auto", False),
+        ("two_cables", True),
+        ("two_cables_second", True),
+        ("two_cables_absent", False),
+        ("two_cables_auto", False),
+        ("duplicate_cables", False),
         ("wrong_cable", False),
         ("no_devices", False),
         ("two_devices", False),
@@ -1547,14 +1552,19 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         "  global case hardware_calls\n"
         "  incr hardware_calls\n"
         '  if {$hardware_calls > 1} {return [list "UNSAFE Cable"]}\n'
-        '  if {$case eq "no_cables"} {return {}}\n'
-        '  if {$case eq "two_cables"} {return [list "Cable A" "Cable B"]}\n'
+        "  if {$case in {no_cables no_cables_auto}} {return {}}\n"
+        '  if {$case in {two_cables two_cables_auto}} {return [list "Cable A" "Cable B"]}\n'
+        '  if {$case eq "two_cables_second"} {return [list "Cable B" "Cable A"]}\n'
+        '  if {$case eq "two_cables_absent"} {return [list "Cable B" "Cable C"]}\n'
+        '  if {$case eq "duplicate_cables"} {return [list "Cable A" "Cable A"]}\n'
         '  return [list "Cable A"]\n'
         "}\n"
         "proc get_device_names {args} {\n"
         "  global case device_calls\n"
         "  incr device_calls\n"
         '  if {$device_calls > 1} {return [list "UNSAFE Device"]}\n'
+        # The guard asks for the devices of the selected cable only.
+        '  if {$args ne [list -hardware_name "Cable A"]} {error "wrong cable queried"}\n'
         '  if {$case eq "no_devices"} {return {}}\n'
         '  if {$case eq "two_devices"} {return [list "Device A" "Device B"]}\n'
         '  return [list "Device A"]\n'
@@ -1596,6 +1606,7 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         "set device 1\n"
         'set instance "ram exact"\n'
         'if {$case eq "auto"} {set cable ""; set device ""}\n'
+        'if {$case in {no_cables_auto two_cables_auto}} {set cable ""}\n'
         'if {$case eq "wrong_cable"} {set cable "Cable B"}\n'
         'if {$case eq "wrong_device"} {set device 2}\n'
         'if {$case eq "wildcard"} {set instance "ram*"}\n'
@@ -1644,6 +1655,24 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
                 else "Unexpected memory hardware/device selection"
             )
             assert expected in result.stderr
+        unselected = (
+            "Memory operations without a selected cable require exactly one hardware cable; "
+            "a session connected with --cable selects one. "
+        )
+        expected = {
+            "no_cables": "Memory cable 'Cable A' (the session's selected cable) was not found. "
+            "No cables found.\n",
+            "wrong_cable": "Memory cable 'Cable B' (the session's selected cable) was not "
+            "found. Cables found:\n  Cable A\n",
+            "two_cables_absent": "Memory cable 'Cable A' (the session's selected cable) was "
+            "not found. Cables found:\n  Cable B\n  Cable C\n",
+            "duplicate_cables": "2 cables are named 'Cable A'; the name must be unique. "
+            "Cables found:\n  Cable A\n  Cable A\n",
+            "no_cables_auto": unselected + "No cables found.\n",
+            "two_cables_auto": unselected + "Cables found:\n  Cable A\n  Cable B\n",
+        }.get(case)
+        if expected is not None:
+            assert "juart memory guard: " + expected in result.stderr
         listing = "Instances found, as index: name (depth x width):\n"
         expected = {
             "missing": "No editable memory instance is named 'ram exact' (names are "
@@ -1658,6 +1687,44 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         }.get(case)
         if expected is not None:
             assert expected in result.stderr
+
+
+def test_tcl_guard_cable_listing_is_bounded_printable_ascii(tmp_path):
+    tclsh = shutil.which("tclsh")
+    if tclsh is None:
+        pytest.skip("tclsh unavailable")
+    harness = tmp_path / "harness.tcl"
+    harness.write_text(
+        "proc get_hardware_names {} {\n"
+        '  set names [list "a\\x1b\\[31m\\u00e9\\nb" [string repeat N 300]]\n'
+        '  for {set index 2} {$index < 40} {incr index} {lappend names "Cable $index"}\n'
+        "  return $names\n"
+        "}\n"
+        "proc qexit {arg} {exit 7}\n"
+        "set guard [lindex $argv 0]\n"
+        "set argc 5\n"
+        'set argv [list unused.tcl ram out.hex "caf\\u00e9" ""]\n'
+        "source $guard\n"
+    )
+    result = subprocess.run(
+        [tclsh, str(harness), str(memory._GUARD)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 7
+    lines = result.stderr.splitlines()
+    assert lines[0] == (
+        "juart memory guard: Memory cable 'caf?' (the session's selected cable) was not "
+        "found. Cables found:"
+    )
+    # Cable names are long identifiers: 256 characters each, the first 32 cables.
+    assert lines[1] == "  a?[31m??b"
+    assert lines[2] == "  " + "N" * 256 + "..."
+    assert lines[3:33] == [f"  Cable {index}" for index in range(2, 32)]
+    assert lines[33:] == ["  ... and 8 more"]
+    assert result.stderr.isascii()
 
 
 def test_tcl_guard_instance_listing_is_bounded_printable_ascii(tmp_path):

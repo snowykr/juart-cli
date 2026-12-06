@@ -27,11 +27,31 @@ proc ::juart_memory_guard::selection {arguments expected message} {
 }
 
 # Device-reported text is printed as bounded printable ASCII.
-proc ::juart_memory_guard::printable {text} {
-    if {[string length $text] > 64} {
-        set text "[string range $text 0 63]..."
+proc ::juart_memory_guard::printable {text {limit 64}} {
+    if {[string length $text] > $limit} {
+        set text "[string range $text 0 [expr {$limit - 1}]]..."
     }
     return [regsub -all {[^\x20-\x7E]} $text ?]
+}
+
+# Listings show the first 32 entries and count the rest.
+proc ::juart_memory_guard::bounded {lines total} {
+    if {$total > 32} {
+        lappend lines "  ... and [expr {$total - 32}] more"
+    }
+    return [join $lines \n]
+}
+
+proc ::juart_memory_guard::cables {names} {
+    if {![llength $names]} {
+        return "No cables found."
+    }
+    set lines {}
+    foreach name [lrange $names 0 31] {
+        # Cable names are identifiers the user copies, so they are cut much later.
+        lappend lines "  [printable $name 256]"
+    }
+    return "Cables found:\n[bounded $lines [llength $names]]"
 }
 
 proc ::juart_memory_guard::listing {records} {
@@ -44,10 +64,7 @@ proc ::juart_memory_guard::listing {records} {
         lappend lines "  [printable [lindex $record 0]]: [printable $name]\
             ([printable [lindex $record 1]] x [printable [lindex $record 2]])"
     }
-    if {[llength $records] > 32} {
-        lappend lines "  ... and [expr {[llength $records] - 32}] more"
-    }
-    return [join $lines \n]
+    return [bounded $lines [llength $records]]
 }
 
 proc ::juart_memory_guard::run {} {
@@ -63,12 +80,24 @@ proc ::juart_memory_guard::run {} {
         fail "Memory operations require the sole device (device 1)"
     }
     set hardware_names [get_hardware_names]
-    if {[llength $hardware_names] != 1} {
-        fail "Memory operations require exactly one hardware cable"
-    }
-    set hardware [lindex $hardware_names 0]
-    if {$expected_cable ne "" && $hardware ne $expected_cable} {
-        fail "Memory cable does not match the selected UART cable"
+    if {$expected_cable ne ""} {
+        # The session's cable is selected by its exact name, whatever else is attached.
+        set count [llength [lsearch -all -exact $hardware_names $expected_cable]]
+        set name [printable $expected_cable 256]
+        if {$count == 0} {
+            fail "Memory cable '$name' (the session's selected cable) was not found.\
+                [cables $hardware_names]"
+        }
+        if {$count > 1} {
+            fail "$count cables are named '$name'; the name must be unique.\
+                [cables $hardware_names]"
+        }
+        set hardware $expected_cable
+    } elseif {[llength $hardware_names] != 1} {
+        fail "Memory operations without a selected cable require exactly one hardware cable;\
+            a session connected with --cable selects one. [cables $hardware_names]"
+    } else {
+        set hardware [lindex $hardware_names 0]
     }
     set device_names [get_device_names -hardware_name $hardware]
     if {[llength $device_names] != 1} {

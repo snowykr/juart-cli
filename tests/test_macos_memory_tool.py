@@ -27,10 +27,15 @@ SCRIPTS = PACKAGE / "examples" / "scripts"
 CABLE = "usbblaster:6001:1:3:3931643238343038"
 
 
+OTHER_CABLE = "usbblaster:6001:1:4:AAAA"
+
+
 class Hardware:
-    def __init__(self, *nodes, cables=(CABLE,), extra=()):
+    def __init__(self, *nodes, cables=(CABLE,), extra=(), chains=None):
         self.cables = list(cables)
         self.chain = SimHubChain(nodes, extra=extra)
+        # Chains of cables other than the default one, by cable name.
+        self.chains = dict(chains or {})
         self.connects = []
 
     def native(self, timeout=30.0):
@@ -40,7 +45,7 @@ class Hardware:
 
         def connect(hardware, deadline):
             self.connects.append(hardware)
-            return self.chain
+            return self.chains.get(hardware, self.chain)
 
         return tool.Native(
             time.monotonic() + timeout, enumerate_cables=enumerate_cables, connect=connect
@@ -107,8 +112,30 @@ def test_hex_dump_round_trips_through_memset(tmp_path):
             "  0: DMEM (256 x 32)\n",
         ),
         ("dmem", CABLE, "1", (CABLE,), "No editable memory instance is named 'dmem'"),
-        ("DMEM", "usbblaster:6001:1:4:-", "1", (CABLE,), "does not match"),
-        ("DMEM", "", "1", (CABLE, "usbblaster:6001:1:4:-"), "exactly one hardware cable"),
+        (
+            "DMEM",
+            "usbblaster:6001:1:4:-",
+            "1",
+            (CABLE,),
+            "juart memory guard: Memory cable 'usbblaster:6001:1:4:-' (the session's selected "
+            f"cable) was not found. Cables found:\n  {CABLE}\n",
+        ),
+        (
+            "DMEM",
+            "",
+            "1",
+            (CABLE, OTHER_CABLE),
+            "juart memory guard: Memory operations without a selected cable require exactly "
+            "one hardware cable; a session connected with --cable selects one. Cables found:\n"
+            f"  {CABLE}\n  {OTHER_CABLE}\n",
+        ),
+        (
+            "DMEM",
+            CABLE,
+            "1",
+            (CABLE, OTHER_CABLE, CABLE),
+            f"juart memory guard: 2 cables are named '{CABLE}'; the name must be unique.",
+        ),
         ("DMEM", CABLE, "2", (CABLE,), "sole device"),
         ("DM*", CABLE, "1", (CABLE,), "exact nonempty name"),
     ],
@@ -125,6 +152,32 @@ def test_guard_rejections_never_touch_memory_data(
     assert message in capfd.readouterr().err
     assert not data_scans(dmem)
     assert dmem.words == [0] * 256
+
+
+@pytest.mark.parametrize("cables", [(CABLE, OTHER_CABLE), (OTHER_CABLE, CABLE)])
+@pytest.mark.parametrize("selected", [CABLE, OTHER_CABLE])
+def test_selected_cable_is_used_when_several_are_attached(tmp_path, capfd, cables, selected):
+    nodes = {
+        CABLE: SimMemory("DMEM", 8, 4, words=[1, 2, 3, 4]),
+        OTHER_CABLE: SimMemory("DMEM", 8, 4, words=[9, 8, 7, 6]),
+    }
+    hardware = Hardware(
+        cables=cables, chains={name: SimHubChain([node]) for name, node in nodes.items()}
+    )
+    (unselected,) = set(nodes) - {selected}
+    expected = list(nodes[selected].words)
+    output = tmp_path / "dump.hex"
+    assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", str(output), selected, "1") == 0
+    assert _memfile.parse(output.read_bytes(), ".hex", 8, 4) == expected
+    assert f"hardware : {selected}" in capfd.readouterr().out
+    source = tmp_path / "input.mif"
+    source.write_bytes(_memfile.serialize([5, 6, 7, 8], ".mif", 8))
+    assert hardware.run(SCRIPTS / "memset.tcl", "DMEM", str(source), selected, "1") == 0
+    assert nodes[selected].words == [5, 6, 7, 8]
+    # The other cable is enumerated by name only: never opened, never scanned.
+    assert hardware.connects == [selected, selected]
+    assert not nodes[unselected].scans
+    assert nodes[unselected].words != [5, 6, 7, 8]
 
 
 def test_duplicate_names_are_rejected_by_the_guard(tmp_path, capfd):
