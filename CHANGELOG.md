@@ -22,6 +22,8 @@ for prereleases). Release dates are the UTC date of publication.
 - On macOS, memory scripts can call `package require ::quartus::insystem_memory_edit` and `post_message`. (#41)
 - The hardware echo tests run with either driver, selected with `JUART_HARDWARE_DRIVER`, and `JUART_RUN_QUARTUS_MEMORY=1` enables a memory round-trip test for the Quartus driver. (#40)
 - `CHANGELOG.md`, included in the source distribution. The notes of each GitHub release come from it. (#39)
+- Project links, the author, keywords and classifiers in the package metadata. (#39)
+- `src/juart/examples/NOTICE`, the notice for the bundled FPGA sources, is listed as a license file in the package metadata beside `LICENSE`. (#32)
 
 ### Changed
 
