@@ -136,7 +136,7 @@ async def test_interactive_cli_preserves_bundled_default_and_custom_script_direc
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(quartus, "QuartusTransport", lambda root: object())
+    monkeypatch.setattr(quartus, "QuartusTransport", lambda root, **options: object())
     observed = []
 
     async def capture_session(session, *, shell):
@@ -178,7 +178,7 @@ async def test_driver_listing_reports_unavailable_without_connect(monkeypatch, c
 async def test_cable_discovery_preserves_identifiers(monkeypatch, capsys):
     from juart.backends import quartus
 
-    async def discover(root):
+    async def discover(root, **options):
         assert root == "installation with spaces"
         return ["USB-Blaster [USB-0]", "Other [USB-1]"]
 
@@ -193,7 +193,7 @@ async def test_discovery_error_is_visible(monkeypatch, capsys):
     from juart.backends import quartus
     from juart.backends.base import TransportError
 
-    async def fail(root):
+    async def fail(root, **options):
         raise TransportError("JTAG server unavailable", code="server_unavailable")
 
     monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
@@ -218,7 +218,7 @@ async def test_macos_rejects_quartus_root_before_discovery(monkeypatch):
 
     monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
 
-    async def forbidden():
+    async def forbidden(**options):
         pytest.fail("invalid configuration reached discovery")
 
     monkeypatch.setattr(macos, "list_cables", forbidden)
@@ -234,7 +234,7 @@ async def test_macos_session_uses_native_memory_with_script_directory(monkeypatc
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(macos, "MacOSTransport", lambda: object())
+    monkeypatch.setattr(macos, "MacOSTransport", lambda **options: object())
     observed = []
 
     async def capture_session(session, *, shell):
@@ -258,13 +258,13 @@ async def test_macos_discovery_and_connect_share_routing(monkeypatch, capsys):
     cable = "usbblaster:6001:1:2:616263"
     calls = []
 
-    async def discover():
+    async def discover(**options):
         calls.append("discover")
         return [cable]
 
     transport = object()
     monkeypatch.setattr(macos, "list_cables", discover)
-    monkeypatch.setattr(macos, "MacOSTransport", lambda: transport)
+    monkeypatch.setattr(macos, "MacOSTransport", lambda **options: transport)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
@@ -307,3 +307,248 @@ async def test_session_logger_diagnostics_reach_the_session_or_stderr(capsys):
     report("log write failed")
     assert messages == ["log write failed"]
     assert capsys.readouterr().err == ""
+
+
+def _help_text(monkeypatch, capsys):
+    # Python 3.14 argparse can colour option names; compare the plain text.
+    monkeypatch.setenv("NO_COLOR", "1")
+    for variable in ("FORCE_COLOR", "PYTHON_COLORS"):
+        monkeypatch.delenv(variable, raising=False)
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_help_states_what_each_timeout_bounds_its_range_and_default(monkeypatch, capsys):
+    from juart.backends import macos
+
+    described = _help_text(monkeypatch, capsys)
+    for fragment in (
+        "--connect-timeout SECONDS time limit for a connect (cable discovery, driver start "
+        "and open together) and for --list-cables, 0.1-60 (default: 3; at most 3 with the "
+        "macos driver)",
+        "--write-timeout SECONDS time a send may make no progress before it fails and the "
+        "UART disconnects, 0.1-60 (default: 2; at most 3 with the macos driver)",
+        "--memory-timeout SECONDS time limit for one :memset or :memget run, 0.1-3600 "
+        "(default: 120)",
+    ):
+        assert fragment in described
+    # The help names the macos bound as a literal; the driver module owns the value.
+    assert macos.REQUEST_TIMEOUT_LIMIT == 3
+
+
+def test_timeout_defaults_are_the_constructor_defaults():
+    import inspect
+
+    from juart.backends import macos, quartus
+    from juart.memory import MacOSMemory, QuartusMemory
+    from juart.session import Session
+
+    def default(function, name):
+        return inspect.signature(function).parameters[name].default
+
+    args = parser().parse_args([])
+    assert (args.connect_timeout, args.write_timeout, args.memory_timeout) == (3.0, 2.0, 120.0)
+    for transport in (quartus.QuartusTransport, macos.MacOSTransport):
+        assert default(transport, "operation_timeout") == args.connect_timeout
+        assert default(transport, "connect_timeout") is None
+    assert default(Session, "write_timeout") == args.write_timeout
+    assert default(cli.create_session, "write_timeout") == args.write_timeout
+    for tool in (QuartusMemory, MacOSMemory):
+        assert default(tool, "timeout") == args.memory_timeout
+    assert cli.MAX_MEMORY_TIMEOUT == MacOSMemory.MAX_TIMEOUT
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (["--connect-timeout", "0.1"], (0.1, 2.0, 120.0)),
+        (["--connect-timeout", "60", "--write-timeout", "60"], (60.0, 60.0, 120.0)),
+        (["--write-timeout", "0.1", "--memory-timeout", "0.1"], (3.0, 0.1, 0.1)),
+        (["--memory-timeout", "3600"], (3.0, 2.0, 3600.0)),
+        (["--connect-timeout", "1e1", "--memory-timeout", " 45 "], (10.0, 2.0, 45.0)),
+    ],
+)
+def test_timeouts_within_the_documented_ranges_are_accepted(arguments, expected):
+    args = parser().parse_args(arguments)
+    assert (args.connect_timeout, args.write_timeout, args.memory_timeout) == expected
+
+
+@pytest.mark.parametrize("option", ["--connect-timeout", "--write-timeout", "--memory-timeout"])
+@pytest.mark.parametrize(
+    "value", ["0", "-1", "0.09", "nan", "inf", "-inf", "1e400", "abc", "", "3s", "3601"]
+)
+def test_timeout_that_is_not_a_number_in_range_is_a_usage_error(capsys, option, value):
+    with pytest.raises(SystemExit) as result:
+        main([f"{option}={value}"])
+    assert result.value.code == 2
+    maximum = "3600" if option == "--memory-timeout" else "60"
+    expected = (
+        f"timeout must be from 0.1 to {maximum} seconds"
+        if value not in {"abc", "", "3s"}
+        else "timeout must be a number of seconds"
+    )
+    assert f"juart: error: argument {option}: {expected}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--connect-timeout", "--write-timeout"])
+def test_io_timeout_above_sixty_seconds_is_a_usage_error(capsys, option):
+    with pytest.raises(SystemExit) as result:
+        main([option, "60.5"])
+    assert result.value.code == 2
+    assert "timeout must be from 0.1 to 60 seconds" in capsys.readouterr().err
+
+
+async def _started_session(monkeypatch, system, arguments):
+    """The session that run() hands to the terminal, built from the real classes."""
+    from juart import terminal
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    observed = []
+
+    async def capture_session(session, *, shell):
+        observed.append(session)
+        return 0
+
+    monkeypatch.setattr(terminal, "run_terminal", capture_session)
+    assert await run(parser().parse_args(arguments)) == 0
+    (session,) = observed
+    return session
+
+
+@pytest.mark.parametrize("system", ["Linux", "Windows", "Darwin"])
+async def test_no_timeout_option_keeps_every_duration(monkeypatch, system):
+    session = await _started_session(monkeypatch, system, [])
+    transport = session.transport
+    assert (transport.connect_timeout, transport.operation_timeout) == (3.0, 3.0)
+    assert (session.write_timeout, session.memory.timeout) == (2.0, 120.0)
+    # 3 s for the driver's own connect or close deadline plus the 1 s margin.
+    assert session._lifecycle_timeout(transport.connect_timeout) == 4.0
+    assert session._lifecycle_timeout(transport.operation_timeout) == 4.0
+
+
+@pytest.mark.parametrize(
+    ("system", "connect", "write"),
+    [("Linux", 45.0, 30.0), ("Windows", 0.5, 0.25), ("Darwin", 1.5, 2.5)],
+)
+async def test_timeout_options_reach_the_transport_session_and_memory_tool(
+    monkeypatch, system, connect, write
+):
+    from juart import memory
+    from juart.backends import macos, quartus
+
+    session = await _started_session(
+        monkeypatch,
+        system,
+        [
+            "--connect-timeout",
+            str(connect),
+            "--write-timeout",
+            str(write),
+            "--memory-timeout",
+            "45",
+        ],
+    )
+    expected = macos.MacOSTransport if system == "Darwin" else quartus.QuartusTransport
+    assert type(session.transport) is expected
+    assert session.transport.connect_timeout == connect
+    # Only a connect follows --connect-timeout; a close and a read keep their bound.
+    assert session.transport.operation_timeout == 3.0
+    assert session.write_timeout == write
+    tool = memory.MacOSMemory if system == "Darwin" else memory.QuartusMemory
+    assert type(session.memory) is tool and session.memory.timeout == 45.0
+    assert session._lifecycle_timeout(session.transport.connect_timeout) == (
+        max(connect, write) + 1.0
+    )
+    # A close waits as long as before: the driver's 3 s, or a longer write timeout.
+    assert session._lifecycle_timeout(session.transport.operation_timeout) == (
+        max(3.0, write) + 1.0
+    )
+
+
+async def test_memory_timeout_option_reaches_the_macos_tool_child(monkeypatch):
+    from juart import memory
+    from juart.backends.base import Target
+
+    session = await _started_session(monkeypatch, "Darwin", ["--memory-timeout", "45"])
+    request = memory.MemoryRequest(
+        "memget", "ram", Path("x.mif"), Path("x.mif"), Path("memget.tcl"), Path("python"), None
+    )
+    argv, _ = session.memory._command(request, Path("x.mif"), Target())
+    # The child enforces its first argument itself, with a watchdog two seconds later.
+    assert argv[:2] == ["juart.backends._macos_memory", "45.0"]
+
+
+@pytest.mark.parametrize(
+    ("system", "arguments", "expected"),
+    [
+        ("Linux", [], {"timeout": 3.0}),
+        ("Linux", ["--connect-timeout", "45"], {"timeout": 45.0}),
+        ("Darwin", [], {"timeout": 3.0}),
+        ("Darwin", ["--connect-timeout", "1.5"], {"timeout": 1.5}),
+        ("Darwin", ["--connect-timeout", "3", "--write-timeout", "3"], {"timeout": 3.0}),
+    ],
+)
+async def test_cable_listing_uses_the_connect_timeout(
+    monkeypatch, capsys, system, arguments, expected
+):
+    from juart.backends import macos, quartus
+
+    monkeypatch.setattr(cli.platform, "system", lambda: system)
+    seen = []
+
+    async def discover(*roots, **options):
+        seen.append(options)
+        return ["cable"]
+
+    monkeypatch.setattr(macos if system == "Darwin" else quartus, "list_cables", discover)
+    assert await run(parser().parse_args(["--list-cables", *arguments])) == 0
+    assert seen == [expected]
+    assert capsys.readouterr().out == "cable\n"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "option"),
+    [
+        (["--connect-timeout", "3.5"], "--connect-timeout"),
+        (["--write-timeout", "4"], "--write-timeout"),
+        (["--list-cables", "--connect-timeout", "60"], "--connect-timeout"),
+        (["--driver", "macos", "--list-cables", "--write-timeout", "3.001"], "--write-timeout"),
+    ],
+)
+def test_macos_driver_refuses_a_timeout_above_its_worker_bound(
+    monkeypatch, capsys, arguments, option
+):
+    from juart.backends import macos
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a refused configuration reached the driver")
+
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(macos, "list_cables", forbidden)
+    monkeypatch.setattr(macos, "MacOSTransport", forbidden)
+    with pytest.raises(SystemExit) as result:
+        main(arguments)
+    assert result.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith("usage: juart ")
+    assert captured.err.endswith(
+        f"juart: error: argument {option}: the macos driver accepts at most 3 seconds\n"
+    )
+    assert captured.out == ""
+
+
+async def test_quartus_driver_accepts_timeouts_above_the_macos_bound(monkeypatch):
+    session = await _started_session(
+        monkeypatch, "Linux", ["--connect-timeout", "60", "--write-timeout", "60"]
+    )
+    assert (session.transport.connect_timeout, session.write_timeout) == (60.0, 60.0)
+
+
+async def test_driver_listing_ignores_a_timeout_the_macos_driver_would_refuse(monkeypatch, capsys):
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    args = parser().parse_args(["--list-drivers", "--connect-timeout", "60"])
+    assert await run(args) == 0
+    assert capsys.readouterr().out.count("\n") == 2

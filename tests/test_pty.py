@@ -26,6 +26,7 @@ report = sys.argv.pop(1)
 cooked = termios.ECHO | termios.ICANON | termios.ISIG
 assert termios.tcgetattr(0)[3] & cooked == cooked
 class Peer:
+    connect_timeout = operation_timeout = 3.0
     def __init__(self, *args, **kwargs): self.connected = False
     async def connect(self, target): self.connected = True
     async def close(self): self.connected = False
@@ -165,6 +166,7 @@ from juart.backends import quartus, macos
 from juart.backends.base import TransportError
 from juart.cli import main
 class UnavailableTransport:
+    connect_timeout = operation_timeout = 3.0
     def __init__(self, *args, **kwargs): pass
     async def connect(self, target):
         raise TransportError('hardware-free PTY peer is disconnected', code='target')

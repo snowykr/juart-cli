@@ -21,6 +21,7 @@ from juart.backends import macos, quartus
 from juart.cli import main
 root = Path(sys.argv.pop(1))
 class Peer:
+    connect_timeout = operation_timeout = 3.0
     def __init__(self, *args, **kwargs):
         self.rx = asyncio.Queue()
         self.connected = False

@@ -764,6 +764,7 @@ for line in sys.stdin:
     request = json.loads(line)
     op = request['op']
     if op == 'connect':
+        if mode == 'slow_connect': time.sleep(0.4)
         result = request['target']
         if mode == 'mismatch': result['instance'] += 1
     elif op == 'write':
@@ -794,8 +795,8 @@ for line in sys.stdin:
 """
 
 
-async def transport_with_worker(mode="normal", operation_timeout=0.5):
-    transport = quartus.QuartusTransport(operation_timeout=operation_timeout)
+async def transport_with_worker(mode="normal", operation_timeout=0.5, **options):
+    transport = quartus.QuartusTransport(operation_timeout=operation_timeout, **options)
     lease = FakeHardwareLease()
     lease.mode = mode
     lease.acquire()
@@ -1534,3 +1535,109 @@ async def test_discovery_cancellation_reaps_child(installation, monkeypatch, lat
     assert process.returncode is not None
     assert lease.events == ["acquire", "launch_discovery", "spawned", "close"]
     assert not lease.pending and not lease.acquired and owner._lease is None
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+async def test_connect_timeout_must_be_finite_positive(timeout):
+    with pytest.raises(ValueError, match="connect_timeout"):
+        quartus.QuartusTransport(connect_timeout=timeout)
+
+
+async def test_connect_timeout_defaults_to_the_operation_timeout():
+    assert quartus.QuartusTransport().connect_timeout == 3.0
+    assert quartus.QuartusTransport(operation_timeout=0.5).connect_timeout == 0.5
+    transport = quartus.QuartusTransport(connect_timeout=7.5)
+    assert (transport.connect_timeout, transport.operation_timeout) == (7.5, 3.0)
+
+
+async def _stub_discovery(monkeypatch, seen):
+    async def discover(actual, args, timeout, *, owner, cable=None):
+        seen.append((args[0], timeout))
+        if args == ["--listhardware"]:
+            return f"1) {CABLE}\n"
+        return f"1) {CABLE}\n  12345678   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+
+
+@pytest.mark.parametrize("configured,expected", [(None, 3.0), (7.5, 7.5)])
+async def test_every_connect_gives_discovery_the_configured_timeout(
+    installation, monkeypatch, configured, expected
+):
+    seen = []
+    await _stub_discovery(monkeypatch, seen)
+    monkeypatch.setattr(FakeHardwareLease, "mode", "normal")
+    transport = quartus.QuartusTransport(str(installation.root), connect_timeout=configured)
+    try:
+        # The second round is what :connect does after a :disconnect.
+        for _ in range(2):
+            await transport.connect(Target())
+            await transport.close()
+    finally:
+        await transport.close()
+    assert seen == [("--listhardware", expected), ("--nodes", expected)] * 2
+
+
+async def test_open_is_bounded_by_the_connect_timeout_alone(installation, monkeypatch):
+    await _stub_discovery(monkeypatch, [])
+    # The worker answers the open request after 0.4 s.
+    monkeypatch.setattr(FakeHardwareLease, "mode", "slow_connect")
+    patient = quartus.QuartusTransport(
+        str(installation.root), operation_timeout=0.05, connect_timeout=10
+    )
+    try:
+        await patient.connect(Target())
+        assert patient.info()["connected"]
+    finally:
+        await patient.close()
+    hasty = quartus.QuartusTransport(
+        str(installation.root), operation_timeout=10, connect_timeout=0.2
+    )
+    try:
+        with pytest.raises(TransportError) as error:
+            await hasty.connect(Target())
+        assert error.value.code == "timeout"
+        assert str(error.value) == (
+            "Quartus connection timed out; worker and discovery process reaped."
+        )
+        assert hasty._process is None and hasty._lease is None
+    finally:
+        await hasty.close()
+
+
+@pytest.mark.parametrize("options", [{}, {"connect_timeout": 0.05}])
+async def test_write_is_bounded_by_its_own_timeout_alone(options):
+    # Neither a shorter operation timeout nor a shorter connect timeout cuts it short.
+    transport = await transport_with_worker("hang_flush", 0.1, **options)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        with pytest.raises(TransportError) as error:
+            await transport.write(b"abc", 0.6)
+        assert loop.time() - started >= 0.5
+        assert (error.value.code, error.value.accepted) == ("timeout", 2)
+        assert str(error.value) == "Quartus operation timed out; worker killed and reaped."
+    finally:
+        await transport.close()
+
+
+async def test_connect_timeout_does_not_bound_a_close():
+    transport = await transport_with_worker("hang_close", 0.4, connect_timeout=0.05)
+    process = transport._process
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(TransportError) as error:
+        await transport.close()
+    assert loop.time() - started >= 0.3
+    assert error.value.code == "timeout" and process.returncode is not None
+    await transport.close()
+
+
+@pytest.mark.parametrize("options,expected", [({}, 3.0), ({"timeout": 7.5}, 7.5)])
+async def test_list_cables_gives_discovery_the_configured_timeout(
+    installation, monkeypatch, options, expected
+):
+    seen = []
+    await _stub_discovery(monkeypatch, seen)
+    assert await quartus.list_cables(str(installation.root), **options) == [CABLE]
+    assert seen == [("--listhardware", expected)]

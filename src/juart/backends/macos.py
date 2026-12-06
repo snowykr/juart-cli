@@ -25,6 +25,9 @@ from ._macos_worker import (
 )
 from .base import Target, TransportError
 
+# The worker refuses a request whose timeout is longer than this many seconds.
+REQUEST_TIMEOUT_LIMIT = 3.0
+
 
 def availability() -> dict[str, Any]:
     """File-only preflight; no CDLL loads, enumeration or cable access."""
@@ -152,8 +155,17 @@ class _Pending:
 
 
 class MacOSTransport:
-    def __init__(self, *, operation_timeout: float = 3.0):
-        self.operation_timeout = min(_timeout(operation_timeout), 3.0)
+    def __init__(self, *, operation_timeout: float = 3.0, connect_timeout: float | None = None):
+        # connect_timeout bounds worker start and open together, and cable discovery.
+        # operation_timeout caps a read or write and is the default for connect_timeout.
+        self.operation_timeout = min(_timeout(operation_timeout), REQUEST_TIMEOUT_LIMIT)
+        if connect_timeout is None:
+            connect_timeout = self.operation_timeout
+        elif _timeout(connect_timeout) > REQUEST_TIMEOUT_LIMIT:
+            raise ValueError(
+                f"connect_timeout must be at most {REQUEST_TIMEOUT_LIMIT:g} seconds on macOS"
+            )
+        self.connect_timeout = connect_timeout
         self._admission = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
@@ -293,7 +305,7 @@ class MacOSTransport:
         request_id = None
         try:
             if operation not in {"close"}:
-                fields["timeout"] = min(3.0, self._remaining(deadline))
+                fields["timeout"] = min(REQUEST_TIMEOUT_LIMIT, self._remaining(deadline))
             request_id = await self._send(operation, deadline, pending=pending, **fields)
             async with asyncio.timeout(self._remaining(deadline)):
                 result = await _wait_uncancelled(pending.future)
@@ -552,7 +564,7 @@ class MacOSTransport:
     async def connect(self, target: Target) -> None:
         validate_target(asdict(target))
         generation = self._lifecycle_generation
-        deadline = asyncio.get_running_loop().time() + self.operation_timeout
+        deadline = asyncio.get_running_loop().time() + self.connect_timeout
         try:
             async with asyncio.timeout(self._remaining(deadline)):
                 async with self._lifecycle:
@@ -602,7 +614,7 @@ class MacOSTransport:
             ) from exc
 
     async def discover(self):
-        deadline = asyncio.get_running_loop().time() + self.operation_timeout
+        deadline = asyncio.get_running_loop().time() + self.connect_timeout
         try:
             await self._start(deadline)
             result = await self._request("discover", deadline)
@@ -798,6 +810,6 @@ class MacOSTransport:
                 ) from exc
 
 
-async def list_cables() -> list[str]:
-    owner = MacOSTransport()
+async def list_cables(*, timeout: float | None = None) -> list[str]:
+    owner = MacOSTransport(connect_timeout=timeout)
     return await owner.discover()

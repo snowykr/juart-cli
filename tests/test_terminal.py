@@ -33,6 +33,8 @@ class RecordingOutput(DummyOutput):
 
 
 class MemoryTransport:
+    connect_timeout = operation_timeout = 3.0
+
     def __init__(self):
         self.incoming = asyncio.Queue()
         self.written = bytearray()

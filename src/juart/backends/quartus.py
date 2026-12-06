@@ -371,11 +371,13 @@ async def _discover_owned(
     return output
 
 
-async def list_cables(root: str | None = None) -> list[str]:
+async def list_cables(root: str | None = None, *, timeout: float | None = None) -> list[str]:
     installation = _installation(root)
-    owner = QuartusTransport(root)
+    owner = QuartusTransport(root, connect_timeout=timeout)
     try:
-        return _parse_cables(await _discover(installation, ["--listhardware"], 3.0, owner=owner))
+        return _parse_cables(
+            await _discover(installation, ["--listhardware"], owner.connect_timeout, owner=owner)
+        )
     except TimeoutError as exc:
         raise TransportError(
             "JTAG cable discovery timed out; check the JTAG server and cable driver.",
@@ -498,11 +500,27 @@ def _resolve_target(
 
 
 class QuartusTransport:
-    def __init__(self, root: str | None = None, *, operation_timeout: float = 3.0):
-        if not math.isfinite(operation_timeout) or operation_timeout <= 0:
-            raise ValueError("operation_timeout must be finite and positive")
+    def __init__(
+        self,
+        root: str | None = None,
+        *,
+        operation_timeout: float = 3.0,
+        connect_timeout: float | None = None,
+    ):
+        # connect_timeout bounds discovery, worker start and open together, and cable
+        # listing. operation_timeout bounds a close and caps a read; it is the default
+        # for connect_timeout, so the two differ only when a caller sets both.
+        if connect_timeout is None:
+            connect_timeout = operation_timeout
+        for name, value in (
+            ("operation_timeout", operation_timeout),
+            ("connect_timeout", connect_timeout),
+        ):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
         self.root = root
         self.operation_timeout = operation_timeout
+        self.connect_timeout = connect_timeout
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._discovery_process: asyncio.subprocess.Process | None = None
@@ -602,11 +620,7 @@ class QuartusTransport:
         sequence = self._sequence
         accepted = 0
         try:
-            async with asyncio.timeout(
-                min(timeout, self.operation_timeout)
-                if timeout is not None
-                else self.operation_timeout
-            ):
+            async with asyncio.timeout(self.operation_timeout if timeout is None else timeout):
                 process.stdin.write(
                     (json.dumps({"id": sequence, "op": operation, **fields}) + "\n").encode()
                 )
@@ -688,10 +702,10 @@ class QuartusTransport:
                 await self._stop()
                 installation = _installation(self.root)
                 self._acquire_lease()
-                async with asyncio.timeout(self.operation_timeout):
+                async with asyncio.timeout(self.connect_timeout):
                     cables = _parse_cables(
                         await _discover(
-                            installation, ["--listhardware"], self.operation_timeout, owner=self
+                            installation, ["--listhardware"], self.connect_timeout, owner=self
                         )
                     )
                     cable = _resolve_cable(target.cable, cables)
@@ -702,7 +716,7 @@ class QuartusTransport:
                                 await _discover(
                                     installation,
                                     ["--nodes"],
-                                    self.operation_timeout,
+                                    self.connect_timeout,
                                     owner=self,
                                     cable=cable,
                                 ),
@@ -731,7 +745,10 @@ class QuartusTransport:
                     await asyncio.shield(self._worker_spawn)
                     self._adopt_spawn(discovery=False)
                     result = await self._rpc(
-                        "connect", root=str(installation.root), target=asdict(selected)
+                        "connect",
+                        timeout=self.connect_timeout,
+                        root=str(installation.root),
+                        target=asdict(selected),
                     )
                     actual = Target(**result)
                     if actual != selected:
@@ -764,7 +781,9 @@ class QuartusTransport:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         async with self._lock:
-            result = await self._rpc("read", timeout=timeout, length=max_bytes)
+            result = await self._rpc(
+                "read", timeout=min(timeout, self.operation_timeout), length=max_bytes
+            )
             try:
                 data = bytes.fromhex(result)
                 if len(data) > max_bytes:
@@ -780,6 +799,7 @@ class QuartusTransport:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
         async with self._lock:
+            # The caller's timeout alone bounds a write; operation_timeout does not cap it.
             return await self._rpc("write", timeout=timeout, data=data.hex(), length=len(data))
 
     async def close(self) -> None:
