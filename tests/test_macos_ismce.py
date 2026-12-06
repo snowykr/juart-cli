@@ -6,6 +6,7 @@ import random
 
 import pytest
 
+from juart import _memfile
 from juart.backends import _macos_ismce as ismce
 from juart.backends._macos_atlantic import ProtocolError
 
@@ -298,12 +299,23 @@ def test_short_name_and_padding_follow_c_string_semantics():
     assert memory.instances()[0].name == "AB"
 
 
-@pytest.mark.parametrize("width", [0, 4096])
-def test_invalid_reported_geometry_is_rejected(width):
-    node = SimMemory("BAD", width & 0xFFF, 8)
+@pytest.mark.parametrize(("width", "depth"), [(0, 8), (8, 0), (8, (1 << 24) + 1)])
+def test_invalid_reported_geometry_is_rejected(width, depth):
+    node = SimMemory("BAD", width, depth, words=[])
     _, memory = access(node)
     with pytest.raises(ProtocolError, match="invalid geometry"):
         memory.instances()
+
+
+def test_widest_describable_instance_is_within_the_file_codec_limit():
+    # The descriptor's width field is three nibbles; the file codec has its own bound.
+    assert ismce.MAX_DESCRIPTOR_WIDTH == 0xFFF <= _memfile.MAX_WIDTH
+    words = [(1 << 4095) - 1, 1]
+    _, memory = access(SimMemory("WIDE", 0xFFF, 2, words=words))
+    (instance,) = memory.instances()
+    assert instance.width == 4095
+    assert memory.read(instance, 0, 2) == words
+    assert not hasattr(ismce, "MAX_WIDTH")
 
 
 def test_negative_control_reversed_packing_would_not_match_model():

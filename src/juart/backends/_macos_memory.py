@@ -29,7 +29,6 @@ from juart import _memfile
 
 from . import _macos_ismce as ismce
 
-_FILE_LIMIT = 64 * 1024 * 1024
 # Longest tool lifetime in seconds; MacOSMemory refuses longer timeouts up front.
 MAX_TIMEOUT = 3600.0
 _HEX_DIGITS = re.compile(r"[0-9A-Fa-f]+")
@@ -475,12 +474,14 @@ class Native:
         suffix = self._suffix(parsed["mem_file_type"])
         resolved = self._instance(parsed["instance_index"])
         instance = resolved[1]
+        # The codec's limit, read when the command runs: one more byte proves the excess.
+        limit = _memfile.MAX_FILE_BYTES
         try:
             with open(str(parsed["mem_file_path"]), "rb") as source:
-                data = source.read(_FILE_LIMIT + 1)
+                data = source.read(limit + 1)
         except OSError as exc:
             raise ToolError(f"The specified memory file cannot be opened: {exc}") from exc
-        if len(data) > _FILE_LIMIT:
+        if len(data) > limit:
             raise ToolError("The specified memory file is too large.")
         try:
             words = _memfile.parse(data, suffix, instance.width, instance.depth)

@@ -624,6 +624,17 @@ def test_oversized_reported_geometry_is_refused_before_any_data_scan(tmp_path, c
     assert not data_scans(node)
 
 
+def test_input_file_over_the_codec_limit_is_refused_as_too_large(monkeypatch, tmp_path, capfd):
+    # One limit for the tool and the codec: the file is not read past it.
+    source = tmp_path / "input.mif"
+    source.write_bytes(_memfile.serialize([7] * 16, ".mif", 8))
+    monkeypatch.setattr(_memfile, "MAX_FILE_BYTES", source.stat().st_size - 1)
+    node = SimMemory("AB", 8, 1)
+    assert Hardware(node).run(SCRIPTS / "memset.tcl", "AB", str(source), CABLE, "1") == 3
+    assert "ERROR: The specified memory file is too large." in capfd.readouterr().err
+    assert not data_scans(node)
+
+
 @pytest.mark.parametrize("suffix", [".mif", ".hex"])
 def test_geometry_limit_admits_the_largest_dump_that_fits(monkeypatch, tmp_path, suffix):
     limit = max(_memfile.dump_bound(8, 16, kind) for kind in (".mif", ".hex"))
