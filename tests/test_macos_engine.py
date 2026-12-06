@@ -44,6 +44,8 @@ def forbid_native_load(monkeypatch):
         raise AssertionError("Unit tests must not load native libraries")
 
     monkeypatch.setattr(ctypes, "CDLL", forbidden)
+    for variable in usb.LIBRARY_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
 
 
 class Clock:
@@ -158,17 +160,26 @@ class FakeFtdi:
         return len(part)
 
 
+def descriptor_of(device):
+    _, pid, description, serial, bus, address = device
+    return usb.CableDescriptor(pid, bus, address, description.decode(), serial.decode())
+
+
+# The descriptor of the default FakeFtdi cable.
+FIRST = usb.CableDescriptor(0x6001, 1, 2, "USB-Blaster", "FIRST")
+
+
 @pytest.fixture
 def open_cable(monkeypatch):
     cables = []
 
-    def connect(fake=None, name=None, *, lock=False, **kwargs):
+    def connect(fake=None, index=0, *, lock=False, **kwargs):
         fake = fake or FakeFtdi()
         with monkeypatch.context() as patch:
             patch.setattr(usb, "_libraries", lambda: (fake, fake))
             if not lock:
                 patch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
-            cable = usb.UsbBlaster(name, **kwargs)
+            cable = usb.UsbBlaster(_resolved=descriptor_of(fake.devices[index]), **kwargs)
         cables.append(cable)
         return cable, fake
 
@@ -208,6 +219,64 @@ def test_absolute_architecture_specific_loader(monkeypatch, machine, prefix):
     assert set(seen) == set(expected)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"JUART_LIBFTDI": "/opt/local/lib/libftdi1.dylib"},
+        {"JUART_LIBUSB": "/nix/store/x-libusb/lib/libusb-1.0.dylib"},
+        {"JUART_LIBFTDI": "/custom/libftdi1.2.dylib", "JUART_LIBUSB": "/custom/libusb.dylib"},
+        {"JUART_LIBFTDI": "", "JUART_LIBUSB": ""},
+    ],
+)
+def test_environment_variables_replace_the_default_library_paths(monkeypatch, overrides):
+    monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
+    for variable, value in overrides.items():
+        monkeypatch.setenv(variable, value)
+    seen = []
+    monkeypatch.setattr(usb.os.path, "isfile", lambda path: seen.append(path) or True)
+    loaded = []
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: loaded.append(path) or object())
+    expected = (
+        overrides.get("JUART_LIBFTDI") or "/opt/homebrew/opt/libftdi/lib/libftdi1.dylib",
+        overrides.get("JUART_LIBUSB") or "/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib",
+    )
+    # File-only preflight: the same paths are loaded later, in the worker only.
+    assert usb.library_paths() == expected
+    assert seen == list(expected) and not loaded
+    usb._load_library("ftdi1")
+    usb._load_library("usb-1.0")
+    assert loaded == list(expected)
+
+
+@pytest.mark.parametrize("variable", ["JUART_LIBFTDI", "JUART_LIBUSB"])
+@pytest.mark.parametrize("value", ["libftdi1.dylib", "./lib/libusb-1.0.dylib", "~/lib/x.dylib"])
+def test_relative_library_override_is_rejected_without_file_access(monkeypatch, variable, value):
+    monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(usb.os.path, "isfile", lambda path: path.startswith("/opt/homebrew/"))
+    with pytest.raises(usb.CableError) as raised:
+        usb.library_paths()
+    assert str(raised.value) == (
+        "{} must be an absolute path to the library file, not {!r}".format(variable, value)
+    )
+    assert raised.value.category == "library"
+    with pytest.raises(usb.CableError, match="must be an absolute path"):
+        usb._load_library("ftdi1")
+
+
+def test_missing_library_message_names_the_override_variables(monkeypatch):
+    monkeypatch.setattr(usb.platform, "machine", lambda: "x86_64")
+    monkeypatch.setenv("JUART_LIBUSB", "/elsewhere/libusb-1.0.dylib")
+    monkeypatch.setattr(usb.os.path, "isfile", lambda path: path.startswith("/usr/local/"))
+    with pytest.raises(usb.CableError) as raised:
+        usb.library_paths()
+    assert str(raised.value) == (
+        "Missing native library /elsewhere/libusb-1.0.dylib; run brew install libftdi libusb "
+        "with Homebrew matching the Python architecture (x86_64), or set JUART_LIBFTDI and "
+        "JUART_LIBUSB to the absolute paths of the two libraries"
+    )
+
+
 @pytest.mark.parametrize("machine", ["aarch64", "i386", "AMD64", "unknown"])
 def test_loader_rejects_unsupported_architecture_without_loading(monkeypatch, machine):
     monkeypatch.setattr(usb.platform, "machine", lambda: machine)
@@ -219,8 +288,10 @@ def test_loader_rejects_unsupported_architecture_without_loading(monkeypatch, ma
 def test_missing_library_fails_file_preflight_without_loading(monkeypatch, missing):
     monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(usb.os.path, "isfile", lambda path: not path.endswith(missing))
-    with pytest.raises(usb.CableError, match="brew install libftdi libusb"):
+    with pytest.raises(usb.CableError, match="brew install libftdi libusb") as raised:
         usb.library_paths()
+    assert raised.value.category == "library"
+    assert str(raised.value).startswith("Missing native library /opt/homebrew/")
 
 
 def test_loader_dependency_or_wrong_slice_error_has_actionable_diagnostic(monkeypatch):
@@ -232,7 +303,8 @@ def test_loader_dependency_or_wrong_slice_error_has_actionable_diagnostic(monkey
     monkeypatch.setattr(ctypes, "CDLL", load)
     with pytest.raises(usb.CableError, match="Python/Homebrew") as raised:
         usb._load_library("ftdi1")
-    assert raised.value.code == -4
+    assert raised.value.code == -4 and raised.value.category == "library"
+    assert str(raised.value).startswith("Cannot load /ftdi: ")
     assert isinstance(raised.value.__cause__, OSError)
 
 
@@ -341,22 +413,12 @@ def test_outer_deadline_is_shared_across_multiple_exchanges(monkeypatch, open_ca
     assert not cable._opened
 
 
-def test_explicit_exchange_deadline_cannot_extend_outer_deadline(monkeypatch, open_cable):
-    cable, fake = open_cable()
-    clock = use_clock(monkeypatch)
-    cable.set_deadline(0.03)
-    fake.tick = lambda: setattr(clock, "now", clock.now + 0.04)
-    with pytest.raises(usb.CableError, match="timed out"):
-        cable.exchange(b"a", 0, deadline=10.0)
-    assert fake.io_calls == [("write", 1, 30)]
-    assert not cable._opened
-
-
 def test_submillisecond_budget_does_not_round_up_into_native_call(monkeypatch, open_cable):
     cable, fake = open_cable()
     use_clock(monkeypatch)
+    cable.set_deadline(0.0005)
     with pytest.raises(usb.CableError, match="timed out"):
-        cable.exchange(b"a", 0, deadline=0.0005)
+        cable.exchange(b"a", 0)
     assert not fake.io_calls
     assert not cable._opened
 
@@ -366,8 +428,10 @@ def test_zero_progress_write_timeout_fail_closes(monkeypatch, open_cable):
     clock = use_clock(monkeypatch)
     fake.write_plan = [0] * 100
     fake.tick = lambda: setattr(clock, "now", clock.now + 0.01)
-    with pytest.raises(usb.CableError, match="timed out"):
-        cable.exchange(b"a", 0, deadline=0.035)
+    cable.set_deadline(0.035)
+    with pytest.raises(usb.CableError, match="timed out") as raised:
+        cable.exchange(b"a", 0)
+    assert raised.value.category == "timeout"
     assert not fake.writes
     assert not cable._opened
     with pytest.raises(usb.CableError, match="closed"):
@@ -384,6 +448,9 @@ def test_native_error_or_impossible_count_fail_closes(open_cable, reading, retur
     with pytest.raises(usb.CableError) as raised:
         cable.exchange(b"" if reading else b"a", 1 if reading else 0)
     assert raised.value.code == -4
+    # A failed transfer is a broken link; an impossible count is a driver fault.
+    assert raised.value.category == ("connection" if returned < 0 else None)
+    assert "Errno" not in str(raised.value)
     fake.ftdi_usb_close.assert_called_once()
     fake.ftdi_free.assert_called_once()
 
@@ -393,8 +460,7 @@ def test_invalid_deadline_rejected_without_disturbing_live_cable(open_cable, dea
     cable, fake = open_cable()
     with pytest.raises(ValueError):
         cable.set_deadline(deadline)
-    with pytest.raises(ValueError):
-        cable.exchange(b"a", 0, deadline=deadline)
+    assert cable._deadline is None
     assert cable._opened
     assert not fake.io_calls
 
@@ -445,7 +511,7 @@ def test_configuration_failure_closes_then_frees(monkeypatch, operation):
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
     monkeypatch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
     with pytest.raises(usb.CableError):
-        usb.UsbBlaster()
+        usb.UsbBlaster(_resolved=FIRST)
     assert fake.events.index("close") < fake.events.index("free")
     fake.ftdi_usb_close.assert_called_once()
     fake.ftdi_free.assert_called_once()
@@ -456,7 +522,7 @@ def test_null_context_never_freed(monkeypatch):
     fake.ftdi_new.return_value = None
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
     with pytest.raises(usb.CableError, match="allocate"):
-        usb.UsbBlaster()
+        usb.UsbBlaster(_resolved=FIRST)
     fake.ftdi_free.assert_not_called()
 
 
@@ -477,7 +543,7 @@ def test_configuration_control_timeout_fields_follow_outer_budget(monkeypatch, o
         return 0
 
     getattr(fake, operation).side_effect = configure
-    cable = usb.UsbBlaster(deadline=0.025)
+    cable = usb.UsbBlaster(_resolved=FIRST, deadline=0.025)
     try:
         assert seen == [(25, 25)]
     finally:
@@ -520,7 +586,7 @@ def test_constructor_final_list_cleanup_failure_releases_open_cable(monkeypatch,
     fake.ftdi_list_free = cleanup
     error = RuntimeError if failure == "exception" else usb.CableError
     with pytest.raises(error):
-        usb.UsbBlaster(deadline=0.05)
+        usb.UsbBlaster(_resolved=FIRST, deadline=0.05)
     fake.ftdi_usb_close.assert_called_once()
     fake.ftdi_free.assert_called_once()
 
@@ -532,7 +598,7 @@ def test_configuration_deadline_overrun_fail_closes_after_native_return(monkeypa
     clock = use_clock(monkeypatch)
     fake.ftdi_usb_reset.side_effect = lambda *args: setattr(clock, "now", 1.0) or 0
     with pytest.raises(usb.CableError, match="timed out"):
-        usb.UsbBlaster(deadline=0.05)
+        usb.UsbBlaster(_resolved=FIRST, deadline=0.05)
     fake.ftdi_usb_close.assert_called_once()
     fake.ftdi_free.assert_called_once()
     fake.ftdi_set_latency_timer.assert_not_called()
@@ -545,8 +611,9 @@ def test_native_claim_failure_is_busy_and_does_not_leak(monkeypatch):
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
     monkeypatch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
     with pytest.raises(usb.CableError) as raised:
-        usb.UsbBlaster()
+        usb.UsbBlaster(_resolved=FIRST)
     assert raised.value.code == -6
+    assert str(raised.value) == "Cannot open cable: unable to claim usb device"
     fake.ftdi_free.assert_called_once()
 
 
@@ -561,50 +628,62 @@ def test_close_is_idempotent_even_after_native_close_raises(open_cable):
     assert not cable._opened
 
 
-def test_source_canonical_names_utf8_ambiguity_and_missing_serial(open_cable):
+def test_selected_cable_is_opened_among_several_with_a_canonical_utf8_name(open_cable):
     fake = FakeFtdi(
         [(11, 0x6001, b"USB-Blaster", b"A", 1, 2), (12, 0x6002, "Bláster".encode(), b"B", 1, 3)]
     )
-    cable, _ = open_cable(fake, "Bláster".encode())
+    cable, _ = open_cable(fake, 1)
+    assert cable.descriptor == usb.CableDescriptor(0x6002, 1, 3, "Bláster", "B")
     assert cable.cable_name == "USB-Blaster [09fb:6002 serial=B usb=001:003]"
-    assert ("open", 12) in fake.events
-    first = usb.CableDescriptor(0x6001, 1, 2, "USB-Blaster", "A")
-    second = first._replace(address=3, serial="B")
-    for selector in (None, "USB-Blaster"):
-        with pytest.raises(usb.CableError) as raised:
-            usb.resolve_cable(selector, [first, second])
-        assert raised.value.code == -2
-    assert usb.resolve_cable(first.cable_name.encode(), [first, second]) == first
-    assert first._replace(serial="").cable_name == "USB-Blaster [09fb:6001 usb=001:002]"
+    assert [event for event in fake.events if event[0] == "open"] == [("open", 12)]
+    assert FIRST._replace(serial="").cable_name == "USB-Blaster [09fb:6001 usb=001:002]"
 
 
 @pytest.mark.parametrize("changes", [{"address": 3}, {"bus": 2}, {"pid": 0x6002}])
-def test_resolver_never_retargets_stale_identity(changes):
-    cached = usb.CableDescriptor(0x6001, 1, 2, "USB-Blaster", "FIRST")
-    with pytest.raises(usb.CableError) as raised:
-        usb.resolve_cable(cached.cable_name, [cached._replace(**changes)], [cached])
-    assert raised.value.code == -3
-
-
-def test_resolver_only_merges_current_identity_metadata_and_rejects_serial_change():
-    cached = usb.CableDescriptor(0x6001, 1, 2, "USB-Blaster", "FIRST")
-    unavailable = cached._replace(description="", serial="")
-    assert usb.resolve_cable(cached.cable_name, [unavailable], [cached]) == cached
-    with pytest.raises(usb.CableError) as raised:
-        usb.resolve_cable(None, [cached._replace(serial="NEW")], [cached])
+def test_stale_identity_is_never_retargeted_to_another_cable(monkeypatch, changes):
+    fake = FakeFtdi()
+    monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
+    with pytest.raises(usb.CableError, match="disappeared before open") as raised:
+        usb.UsbBlaster(_resolved=FIRST._replace(**changes))
     assert raised.value.code == -4
-    with pytest.raises(usb.CableError):
-        usb.resolve_cable(cached.cable_name, [], [cached])
+    fake.ftdi_usb_open_dev.assert_not_called()
+    fake.ftdi_free.assert_called_once()
+
+
+def test_unreadable_current_strings_keep_the_selected_metadata(open_cable, monkeypatch):
+    # Strings are unavailable while another process holds the cable.
+    fake = FakeFtdi([(11, 0x6001, b"", b"", 1, 2)])
+    with monkeypatch.context() as patch:
+        patch.setattr(usb, "_libraries", lambda: (fake, fake))
+        patch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
+        cable = usb.UsbBlaster(_resolved=FIRST)
+    try:
+        assert cable.descriptor == FIRST
+        assert cable.cable_name == "USB-Blaster [09fb:6001 serial=FIRST usb=001:002]"
+    finally:
+        cable.close()
 
 
 @pytest.mark.parametrize("pid", [0x6010, 0x6810])
 def test_usb_blaster_ii_is_never_opened(monkeypatch, pid):
     fake = FakeFtdi([(11, pid, b"USB-Blaster II", b"II", 1, 2)])
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
-    with pytest.raises(usb.CableError) as raised:
-        usb.UsbBlaster("USB-Blaster II")
+    with pytest.raises(usb.CableError, match="Only USB-Blaster I") as raised:
+        usb.UsbBlaster(_resolved=descriptor_of(fake.devices[0]))
     assert raised.value.code == -3
+    fake.ftdi_new.assert_not_called()
     fake.ftdi_usb_open_dev.assert_not_called()
+
+
+def test_removed_selection_and_context_manager_interfaces_are_gone():
+    # Callers pass a descriptor from enumerate_cables and close explicitly.
+    assert not hasattr(usb, "resolve_cable")
+    assert not hasattr(usb.UsbBlaster, "__enter__") and not hasattr(usb.UsbBlaster, "__exit__")
+    assert not hasattr(atlantic, "discover_nodes")
+    with pytest.raises(TypeError):
+        usb.UsbBlaster()
+    with pytest.raises(TypeError):
+        usb.UsbBlaster("USB-Blaster", _resolved=FIRST)
 
 
 def test_private_resolved_descriptor_revalidates_serial_before_native_open(monkeypatch):
@@ -671,7 +750,7 @@ def test_unsafe_lock_path_fails_before_native_open(monkeypatch, tmp_path, unsafe
     fake = FakeFtdi()
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
     with pytest.raises(usb.CableError) as raised:
-        usb.UsbBlaster()
+        usb.UsbBlaster(_resolved=FIRST)
     assert raised.value.code == -6
     fake.ftdi_usb_open_dev.assert_not_called()
     fake.ftdi_free.assert_called_once()
@@ -825,6 +904,30 @@ def test_tap_discovery_and_bypass_order_nearest_tdo():
 def test_invalid_or_oversized_chain_is_rejected(ids):
     with pytest.raises(jtag.JtagError):
         jtag.JtagChain(TapTransport(ids))
+
+
+@pytest.mark.parametrize("level,name", [(0x00, "low"), (0xFF, "high")])
+def test_stuck_tdo_says_that_no_device_answered(level, name):
+    class StuckTransport:
+        def exchange(self, commands, read_count):
+            return bytes([level]) * read_count
+
+    with pytest.raises(jtag.JtagError) as raised:
+        jtag.JtagChain(StuckTransport())
+    assert str(raised.value) == (
+        "No JTAG device answered (TDO stuck {}); check that the board is powered "
+        "and the cable is connected to it".format(name)
+    )
+    assert raised.value.category == "connection"
+
+
+def test_other_invalid_chains_keep_their_own_diagnostic():
+    with pytest.raises(jtag.JtagError, match="Invalid IDCODE chain") as raised:
+        jtag.JtagChain(TapTransport([0]))
+    assert raised.value.category == "target"
+    with pytest.raises(jtag.JtagError, match="non-Intel/Altera TAP") as raised:
+        jtag.JtagChain(TapTransport([0x12345679]))
+    assert raised.value.category == "target"
 
 
 @pytest.mark.parametrize(
@@ -991,14 +1094,17 @@ def test_sld_nibble_discovery_runtime_id_is_not_hub_address():
     chain = FakeChain([0x123, 0x456])
     chain.hub([node_record(instance=9, node_type=8), node_record(instance=47)])
     chain.hub([node_record(instance=0), node_record(instance=5)], device=2)
-    nodes = atlantic.discover_nodes(chain)
-    assert nodes[0] == endpoint()
+    nodes = atlantic._device_nodes(chain, 1, strict=True)
+    nodes += atlantic._device_nodes(chain, 2, strict=True)
+    assert nodes[1] == endpoint()
     assert [(node.device_nr, node.instance_nr, node.address) for node in nodes] == [
+        (1, 9, 1),
         (1, 47, 2),
         (2, 0, 1),
         (2, 5, 2),
     ]
-    assert nodes[0].manufacturer == 0x6E and nodes[0].node_type == 0x80
+    assert nodes[0].manufacturer == 0x6E and nodes[0].node_type == 0x08
+    assert nodes[1].manufacturer == 0x6E and nodes[1].node_type == 0x80
     assert chain.calls[:3] == [("ir", 1, 0x0E), ("dr", 1, 64, 0), ("ir", 1, 0x0C)]
     assert all(call[2:] == (4, 0) for call in chain.calls[3:27])
     assert not chain.pending
@@ -1008,25 +1114,31 @@ def test_sld_nibble_discovery_runtime_id_is_not_hub_address():
 def test_physical_runtime_ids_not_requested_hdl_ids(word):
     chain = FakeChain()
     chain.hub([word], width=4)
-    assert atlantic.discover_nodes(chain)[0] == atlantic.Node(1, word & 255, 1, 4, 5, 1, 0x4006E)
+    assert atlantic._device_nodes(chain, 1, strict=True) == [
+        atlantic.Node(1, word & 255, 1, 4, 5, 1, 0x4006E)
+    ]
 
 
-def test_valid_empty_hub_is_distinct_from_invalid_or_empty_physical_scan():
+@pytest.mark.parametrize("strict", [False, True])
+def test_valid_empty_hub_is_distinct_from_a_blank_or_foreign_hub_word(strict):
     chain = FakeChain()
-    chain.hub([], width=0)
-    with pytest.raises(atlantic.ProtocolError) as empty:
-        atlantic.discover_nodes(chain)
-    assert empty.value.code == -8
+    chain.hub([], width=5)
+    assert atlantic._device_nodes(chain, 1, strict=strict) == []
     assert not chain.pending
     assert len(chain.calls) == 11
     chain = FakeChain()
     chain.hub([], manufacturer=0x6F)
-    with pytest.raises(atlantic.ProtocolError) as invalid:
-        atlantic.discover_nodes(chain)
-    assert invalid.value.code == -9
-    with pytest.raises(atlantic.ProtocolError) as disconnected:
-        atlantic.discover_nodes(FakeChain([]))
-    assert disconnected.value.code == -5
+    with pytest.raises(atlantic.ProtocolError) as foreign:
+        atlantic._device_nodes(chain, 1, strict=strict)
+    assert foreign.value.code == -9 and not isinstance(foreign.value, atlantic.NoHubError)
+    for blank in (0, 0xFFFFFFFF):
+        chain = FakeChain()
+        chain.expect(1, 64, 0)
+        chain.word(1, blank)
+        with pytest.raises(atlantic.NoHubError) as missing:
+            atlantic._device_nodes(chain, 1, strict=strict)
+        assert missing.value.code == -9
+        assert str(missing.value) == "Device 1 has no valid Altera SLD hub"
 
 
 @pytest.mark.parametrize("version", [0, 2, 31])
@@ -1090,7 +1202,7 @@ def test_nonstrict_source_empty_hub_still_returns_before_width_validation(width)
 def test_nonstrict_source_discovery_retains_root_version_semantics(version):
     chain = FakeChain()
     chain.hub([node_record(instance=47)], version=version)
-    node = atlantic.discover_nodes(chain)[0]
+    (node,) = atlantic._device_nodes(chain, 1)
     assert (node.instance_nr, node.address, node.version) == (47, 1, 1)
     assert not chain.pending
 
@@ -1115,83 +1227,57 @@ def test_source_device_nodes_exposes_unsupported_and_duplicate_records_for_worke
     assert not chain.pending
 
 
-def test_explicit_device_and_instance_filter_never_selects_list_index():
+def test_device_scan_addresses_only_the_requested_device():
     chain = FakeChain([0x123, 0x456])
     chain.hub([node_record(instance=7), node_record(instance=47)], device=2)
-    assert atlantic.discover_nodes(chain, 2, 47)[0].address == 2
+    nodes = atlantic._device_nodes(chain, 2, strict=True)
+    assert [(node.instance_nr, node.address) for node in nodes] == [(7, 1), (47, 2)]
     assert all(call[1] == 2 for call in chain.calls)
 
 
-@pytest.mark.parametrize(
-    "record,code",
-    [
-        (node_record(manufacturer=0x6F), -8),
-        (node_record(node_type=8), -8),
-        (node_record(node_type=0x81), -8),
-        (node_record(version=2), -9),
-        (0, -9),
-        (0xFFFFFFFF, -9),
-    ],
-)
-def test_unsupported_node_records_fail_with_source_error_codes(record, code):
+@pytest.mark.parametrize("record", [0, 0xFFFFFFFF])
+@pytest.mark.parametrize("strict", [False, True])
+def test_blank_node_record_fails_the_device_scan(record, strict):
     chain = FakeChain()
-    chain.hub([record])
-    with pytest.raises(atlantic.ProtocolError) as raised:
-        atlantic.discover_nodes(chain)
-    assert raised.value.code == code
+    chain.hub([node_record(instance=3), record])
+    with pytest.raises(atlantic.ProtocolError, match="invalid SLD node record") as raised:
+        atlantic._device_nodes(chain, 1, strict=strict)
+    assert raised.value.code == -9
     assert raised.value.message == str(raised.value)
+    assert not chain.pending
 
 
 @pytest.mark.parametrize("width", [0, 64, 255])
-def test_invalid_hub_width_stops_before_node_scan(width):
+@pytest.mark.parametrize("strict", [False, True])
+def test_invalid_hub_width_stops_before_node_scan(width, strict):
     chain = FakeChain()
     chain.expect(1, 64, 0)
     chain.word(1, (1 << 27) | (1 << 19) | (0x6E << 8) | width)
     with pytest.raises(atlantic.ProtocolError) as raised:
-        atlantic.discover_nodes(chain)
+        atlantic._device_nodes(chain, 1, strict=strict)
     assert raised.value.code == -9
     assert not chain.pending
 
 
 @pytest.mark.parametrize("response", [-1, 16, True, None])
-def test_corrupt_sld_nibble_is_not_accepted(response):
+@pytest.mark.parametrize("strict", [False, True])
+def test_corrupt_sld_nibble_is_not_accepted(response, strict):
     chain = FakeChain()
     chain.expect(1, 64, 0)
     chain.expect(1, 4, 0, response)
     with pytest.raises(atlantic.ProtocolError) as raised:
-        atlantic.discover_nodes(chain)
+        atlantic._device_nodes(chain, 1, strict=strict)
     assert raised.value.code == -9
 
 
-def test_unrelated_bad_hub_may_be_skipped_but_transport_error_is_not():
-    chain = FakeChain([0x123, 0x456])
-    chain.hub([], manufacturer=0x6F)
-    chain.hub([node_record()], device=2)
-    assert atlantic.discover_nodes(chain)[0].device_nr == 2
+def test_transport_error_during_a_device_scan_is_raised_unchanged():
     chain = FakeChain([0x123, 0x456])
     error = atlantic.ProtocolError(-5, "Transport disconnected")
     chain.expect(1, 64, 0, error)
     with pytest.raises(atlantic.ProtocolError) as raised:
-        atlantic.discover_nodes(chain)
+        atlantic._device_nodes(chain, 1, strict=True)
     assert raised.value is error
     assert not any(call[1] == 2 for call in chain.calls)
-
-
-@pytest.mark.parametrize("device,instance,code", [(0, -1, -8), (2, -1, -8), (-1, 256, -8)])
-def test_invalid_discovery_selection_never_scans(device, instance, code):
-    chain = FakeChain()
-    with pytest.raises(atlantic.ProtocolError) as raised:
-        atlantic.discover_nodes(chain, device, instance)
-    assert raised.value.code == code
-    assert not chain.calls
-
-
-@pytest.mark.parametrize("value", [True, 1.0, "1", None])
-def test_discovery_selector_types_are_strict(value):
-    with pytest.raises(TypeError):
-        atlantic.discover_nodes(FakeChain(), device_nr=value)
-    with pytest.raises(TypeError):
-        atlantic.discover_nodes(FakeChain(), instance_nr=value)
 
 
 @pytest.mark.parametrize(

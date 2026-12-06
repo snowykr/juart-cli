@@ -33,6 +33,23 @@ PARENT_ENV = "JUART_WORKER_PARENT"
 # After the parent dies, time left for the orderly EOF path and native close.
 ORPHAN_GRACE = 5.0
 ORPHANED_STATUS = 126
+# Engine failures use the code names of _quartus_worker._ERRORS so one
+# troubleshooting table serves both drivers. Keys are the engine's
+# jtag_atlantic-style integers; an exception's own ``category`` wins where one
+# integer covers several causes. -9 maps to "target": it marks an SLD hub or UART
+# record this driver cannot use, while "library" here means the libftdi/libusb
+# files.
+_NATIVE_CODES = {
+    -3: "driver",
+    -4: "driver",
+    -5: "connection",
+    -6: "contention",
+    -8: "target",
+    -9: "target",
+}
+# Encoded bytes of one error message. A failed write queues a terminal and a
+# fault record, and both must fit CONTROL_RESERVE.
+MESSAGE_LIMIT = 1100
 _HEX = re.compile(r"(?:[0-9a-f]{2})*\Z")
 _CABLE = re.compile(r"usbblaster:([0-9a-f]{4}):([0-9]+):([0-9]+):(-|(?:[0-9a-f]{2})+)\Z")
 
@@ -47,6 +64,20 @@ def decode_frame(line):
         return result
 
     return json.loads(line, object_pairs_hook=unique_fields)
+
+
+def error_fields(exc):
+    """Wire ``{"code", "message"}`` for a failure raised by the engine."""
+    code = getattr(exc, "code", None)
+    if not isinstance(code, str):
+        code = getattr(exc, "category", None) or _NATIVE_CODES.get(
+            code if type(code) is int else None, "native"
+        )
+    message = (str(exc) or type(exc).__name__)[:1024]
+    # JSON escaping can expand a character up to sixfold.
+    while len(json.dumps(message)) > MESSAGE_LIMIT:
+        message = message[: len(message) // 2]
+    return {"code": code, "message": message}
 
 
 def cable_id(descriptor):
@@ -101,56 +132,85 @@ class NativeEngine:
         self.usb, self.jtag, self.atlantic = usb, jtag, atlantic
         self.transport = None
 
-    def enumerate(self, deadline):
+    def _present(self, deadline):
+        """Every enumerated cable, including the unsupported USB-Blaster II."""
         descriptors = self.usb.enumerate_cables(deadline=deadline)
         identities = [cable_id(item) for item in descriptors]
         if len(set(identities)) != len(identities):
             raise TransportError("Duplicate physical cable tuples in discovery.", code="target")
-        return [item for item in descriptors if item.pid in self.usb.UsbBlaster._PIDS]
+        return descriptors
+
+    def enumerate(self, deadline):
+        return [item for item in self._present(deadline) if item.pid in self.usb.UsbBlaster._PIDS]
+
+    def _select_cable(self, target, deadline):
+        present = self._present(deadline)
+        cables = [item for item in present if item.pid in self.usb.UsbBlaster._PIDS]
+        if target.cable is not None:
+            for item in cables:
+                if cable_id(item) == target.cable:
+                    return item
+            raise TransportError(
+                f"Cable {target.cable} is not connected; "
+                "run --list-cables and select a current ID.",
+                code="target",
+            )
+        if not cables:
+            message = "No JTAG cable found."
+            if any(item.pid in self.usb._UNSUPPORTED_PIDS for item in present):
+                message += (
+                    " A USB-Blaster II was detected; the macOS driver supports "
+                    "USB-Blaster (I) only."
+                )
+            raise TransportError(message, code="target")
+        if len(cables) > 1:
+            listing = ", ".join(cable_id(item) for item in cables)
+            raise TransportError(
+                f"Several JTAG cables found: {listing}. Select one with --cable.", code="target"
+            )
+        return cables[0]
 
     def open(self, target, deadline):
-        descriptors = self.enumerate(deadline)
-        matches = [
-            item for item in descriptors if target.cable is None or cable_id(item) == target.cable
-        ]
-        if len(matches) != 1:
-            raise TransportError(
-                "No unique current cable; use --list-cables and select its exact ID.", code="target"
-            )
-        selected = matches[0]
+        selected = self._select_cable(target, deadline)
         self.transport = self.usb.UsbBlaster(_resolved=selected, deadline=deadline)
-        # No source discover_nodes(): it suppresses failures on individual devices.
         chain = self.jtag.JtagChain(self.transport)
-        candidates = []
-        for device in range(1, len(chain.devices) + 1):
+        count = len(chain.devices)
+        if target.device is not None and target.device > count:
+            raise TransportError(
+                f"--device {target.device} is outside the JTAG chain of {count} device(s).",
+                code="target",
+            )
+        # Only JTAG UART records are candidates. Every other SLD node (processor
+        # debug modules, sources and probes, memory, Signal Tap, ...) is skipped,
+        # as on the Quartus path.
+        #
+        # An explicit --device limits the scan to that device, so the rest of the
+        # chain cannot fail the connection. Without it every device is scanned. A
+        # device whose hub word is blank has no SLD hub (unconfigured FPGA, or a
+        # design without SLD nodes) and holds no UART. Every other scan failure
+        # stays fatal: an unreadable hub could hide a second UART, and the one
+        # that was read would then be selected as if it were unique.
+        scanned = range(1, count + 1) if target.device is None else (target.device,)
+        found = []
+        for device in scanned:
             if time.monotonic() >= deadline:
                 raise TransportError("UART discovery timed out.", code="timeout")
             try:
                 nodes = self.atlantic._device_nodes(chain, device, strict=True)
-            except Exception as exc:
+            except self.atlantic.NoHubError:
+                continue
+            except self.atlantic.ProtocolError as exc:
+                if exc.code != -9:
+                    raise
+                # Only an unusable hub or record is a target problem; cable and
+                # scan failures keep their own error code.
+                hint = "" if target.device is not None else "; select --device to scan one device"
                 raise TransportError(
-                    f"Incomplete UART scan at device {device}: {exc}", code="target"
+                    f"Incomplete UART scan at device {device}: {exc}{hint}", code="target"
                 ) from exc
             ids = set()
             for node in nodes:
                 if node.idcode != self.atlantic.ATLANTIC_IDCODE:
-                    # Documented terminal IP kinds, not guessed child-hub IDs:
-                    # OpenOCD or1k_tap_vjtag.c names Signal Tap, serial flash
-                    # loader, Virtual JTAG, and JTAG-to-Avalon respectively.
-                    # OFS ofs-fim-common scripts/common/syn/README.md also
-                    # identifies 10186E00 as ROM/RAM/Constant (type 0x03).
-                    # Unknown records cannot prove a complete flat UART scan.
-                    if node.manufacturer != 0x06E or node.node_type not in {
-                        0x00,
-                        0x03,
-                        0x04,
-                        0x08,
-                        0x84,
-                    }:
-                        raise TransportError(
-                            "Unclassified SLD node; nested or incomplete topology is unsupported.",
-                            code="target",
-                        )
                     continue
                 if node.version != self.atlantic.ATLANTIC_VERSION:
                     raise TransportError(
@@ -163,13 +223,31 @@ class NativeEngine:
                         code="target",
                     )
                 ids.add(node.instance_nr)
-                if (target.device is None or target.device == device) and (
-                    target.instance is None or target.instance == node.instance_nr
-                ):
-                    candidates.append(node)
-        if len(candidates) != 1:
+                found.append(node)
+        cable = cable_id(self.transport.descriptor)
+        listing = ", ".join(
+            f"device {node.device_nr} instance {node.instance_nr}" for node in found
+        )
+        candidates = [
+            node for node in found if target.instance is None or target.instance == node.instance_nr
+        ]
+        if not found:
+            where = cable if target.device is None else f"{cable} device {target.device}"
             raise TransportError(
-                "No unique current UART; select --device and runtime --instance.", code="target"
+                f"No JTAG UART found on {where}; is the FPGA programmed with a design "
+                "that contains a JTAG UART?",
+                code="target",
+            )
+        if not candidates:
+            raise TransportError(
+                f"No JTAG UART with --instance {target.instance} on {cable}; found: {listing}. "
+                "Select one with --device and --instance.",
+                code="target",
+            )
+        if len(candidates) > 1:
+            raise TransportError(
+                f"Several JTAG UARTs found: {listing}. Select one with --device and --instance.",
+                code="target",
             )
         node = candidates[0]
         link = self.atlantic.AtlanticLink(chain, node)
@@ -298,7 +376,6 @@ class Worker:
             "connect": {"timeout", "target"},
             "write": {"timeout", "data"},
             "credit": {"count"},
-            "cancel": {"request"},
             "close": set(),
         }
         if op not in extras or set(command) != base | extras[op]:
@@ -308,14 +385,6 @@ class Worker:
             if self.link is None or self.credit + count > WINDOW:
                 raise ValueError("excess credit")
             self.credit += count
-            return
-        if op == "cancel":
-            cancelled = _number(command["request"], "cancel request", 2**53 - 1)
-            if self.active is None or self.active["id"] != cancelled:
-                raise ValueError("unknown cancellation")
-            self._finish_write(
-                {"code": "cancelled", "message": "Write cancelled between exchanges."}
-            )
             return
         if op == "close":
             self._finish_write({"code": "closed", "message": "Worker closing between exchanges."})
@@ -368,15 +437,7 @@ class Worker:
                     raise TransportError("Connection timed out.", code="timeout")
                 self._terminal(request_id, result={"target": asdict(actual), "info": info})
         except Exception as exc:
-            self._terminal(
-                request_id,
-                error={
-                    "code": getattr(exc, "code", "native")
-                    if isinstance(getattr(exc, "code", "native"), str)
-                    else "native",
-                    "message": str(exc)[:1024],
-                },
-            )
+            self._terminal(request_id, error=error_fields(exc))
             self.closing = True
 
     def _exchange(self):
@@ -417,7 +478,11 @@ class Worker:
             ):
                 raise ValueError("invalid native exchange result")
         except Exception as exc:
-            self._finish_write({"code": "native", "message": str(exc)[:1024]}, uncertain=True)
+            error = error_fields(exc)
+            self._finish_write(error, uncertain=True)
+            # Always the last record. With no write in progress it is the only
+            # one that tells the client why this worker stops.
+            self._emit(0, "fault", error=error)
             self.closing = True
             return
         if accepted:

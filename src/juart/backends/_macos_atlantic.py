@@ -43,6 +43,10 @@ class ProtocolError(Exception):
         self.message = message
 
 
+class NoHubError(ProtocolError):
+    """The device answered the hub query with a blank word: it has no SLD hub."""
+
+
 @dataclass(frozen=True)
 class Node:
     device_nr: int
@@ -94,7 +98,11 @@ def _device_nodes(chain, device_nr, *, strict=False):
     _scan(chain, device_nr, 64, 0, code=-9)
     chain.ir_scan(device_nr, 0x0C)
     hub = _info_word(chain, device_nr)
-    if hub in (0, 0xFFFFFFFF) or ((hub >> 8) & 0x7FF) != ALTERA_MANUFACTURER:
+    if hub in (0, 0xFFFFFFFF):
+        # Nothing drives the hub data register: an unconfigured FPGA or a
+        # design without SLD nodes. Any other malformed word is a failed read.
+        raise NoHubError(-9, "Device {} has no valid Altera SLD hub".format(device_nr))
+    if ((hub >> 8) & 0x7FF) != ALTERA_MANUFACTURER:
         raise ProtocolError(-9, "Device {} has no valid Altera SLD hub".format(device_nr))
     count = (hub >> 19) & 0xFF
     width = hub & 0xFF
@@ -127,55 +135,6 @@ def _device_nodes(chain, device_nr, *, strict=False):
             )
         )
     return nodes
-
-
-def discover_nodes(chain, device_nr: int = -1, instance_nr: int = -1) -> list:
-    """Return every matching version-1 Atlantic node, using 1-based devices.
-
-    Instance numbers are the node's low-byte identifier, not its hub address.
-    ``-1`` selects all devices/instances. Unrelated hubs may be skipped while
-    searching other devices; if none matches, their diagnostics are preserved.
-    An empty hub is valid, but an empty physical chain is not.
-    """
-    _integer("device_nr", device_nr)
-    _integer("instance_nr", instance_nr)
-    if not chain.devices:
-        raise ProtocolError(-5, "The JTAG chain contains no devices")
-    if device_nr != -1 and not 1 <= device_nr <= len(chain.devices):
-        raise ProtocolError(-8, "No JTAG device matches device_nr {}".format(device_nr))
-    if instance_nr != -1 and not 0 <= instance_nr <= 255:
-        raise ProtocolError(-8, "No SLD instance matches instance_nr {}".format(instance_nr))
-    devices = range(1, len(chain.devices) + 1) if device_nr == -1 else [device_nr]
-    matches = []
-    diagnostics = []
-    for device in devices:
-        try:
-            nodes = _device_nodes(chain, device)
-        except ProtocolError as error:
-            if error.code != -9:
-                raise
-            diagnostics.append(str(error))
-            continue
-        for node in nodes:
-            # Native aji_find_node identifier: type 0x80, not Virtual JTAG 0x08.
-            if node.idcode != ATLANTIC_IDCODE:
-                continue
-            if instance_nr != -1 and node.instance_nr != instance_nr:
-                continue
-            if node.version != ATLANTIC_VERSION:
-                diagnostics.append(
-                    "Device {} instance {} has unsupported Atlantic version {}".format(
-                        device, node.instance_nr, node.version
-                    )
-                )
-                continue
-            matches.append(node)
-    if matches:
-        return matches
-    message = "No UART matches the selected device/instance"
-    if diagnostics:
-        message += ": " + "; ".join(diagnostics)
-    raise ProtocolError(-9 if diagnostics else -8, message)
 
 
 class AtlanticLink:

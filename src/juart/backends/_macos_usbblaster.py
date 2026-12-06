@@ -36,11 +36,20 @@ from collections import namedtuple
 
 
 class CableError(OSError):
-    """Cable failure with the corresponding jtag_atlantic error code."""
+    """Cable failure with the corresponding jtag_atlantic error code.
 
-    def __init__(self, code, message):
+    ``category`` names the juart error code where one integer covers several
+    causes; the worker otherwise derives it from the integer.
+    """
+
+    def __init__(self, code, message, category=None):
         self.code = code
+        self.category = category
         super().__init__(code, message)
+
+    def __str__(self):
+        # The integer is not an errno, so the "[Errno N]" prefix is left out.
+        return self.strerror
 
 
 class _ContextPrefix(ctypes.Structure):
@@ -70,29 +79,51 @@ class _DeviceList(ctypes.Structure):
 _DeviceList._fields_ = [("next", ctypes.POINTER(_DeviceList)), ("dev", ctypes.c_void_p)]
 
 
-def library_paths():
-    """Return matching absolute Homebrew paths after file-only preflight.
+# Each variable replaces one default path with an absolute path to that dylib,
+# for libraries outside the default Homebrew prefixes. They are the user's own
+# environment naming code to load into the user's own process: the same trust as
+# PATH. The worker inherits them, so preflight and loading use the same files.
+LIBRARY_VARIABLES = ("JUART_LIBFTDI", "JUART_LIBUSB")
 
-    No library search, load, or USB access occurs here. The OS loader remains
-    authoritative for the dylib's architecture and transitive dependencies.
+
+def library_paths():
+    """Return the two absolute dylib paths after file-only preflight.
+
+    The matching Homebrew locations are the default. No library search, load,
+    or USB access occurs here. The OS loader remains authoritative for the
+    dylib's architecture and transitive dependencies.
     """
     machine = platform.machine()
     prefixes = {"arm64": "/opt/homebrew", "x86_64": "/usr/local"}
     if machine not in prefixes or ctypes.sizeof(ctypes.c_void_p) != 8:
-        raise CableError(-4, "macOS USB-Blaster requires 64-bit arm64 or x86_64 Python")
+        raise CableError(-4, "macOS USB-Blaster requires 64-bit arm64 or x86_64 Python", "library")
     prefix = prefixes[machine]
-    paths = (
+    defaults = (
         prefix + "/opt/libftdi/lib/libftdi1.dylib",
         prefix + "/opt/libusb/lib/libusb-1.0.dylib",
     )
-    for path in paths:
+    paths = []
+    for variable, default in zip(LIBRARY_VARIABLES, defaults):
+        path = os.environ.get(variable) or default
+        # The macOS rule, whichever host runs this file-only preflight.
+        if not path.startswith("/"):
+            raise CableError(
+                -4,
+                "{} must be an absolute path to the library file, not {!r}".format(variable, path),
+                "library",
+            )
         if not os.path.isfile(path):
             raise CableError(
                 -4,
                 "Missing native library {}; run brew install libftdi libusb "
-                "with Homebrew matching the Python architecture ({})".format(path, machine),
+                "with Homebrew matching the Python architecture ({}), or set {} "
+                "to the absolute paths of the two libraries".format(
+                    path, machine, " and ".join(LIBRARY_VARIABLES)
+                ),
+                "library",
             )
-    return paths
+        paths.append(path)
+    return tuple(paths)
 
 
 def _load_library(name):
@@ -105,6 +136,7 @@ def _load_library(name):
             -4,
             "Cannot load {}: {}; check matching Python/Homebrew "
             "architecture and libftdi/libusb dependencies".format(path, exc),
+            "library",
         ) from exc
 
 
@@ -120,14 +152,14 @@ def _validate_deadline(deadline):
 
 def _check_deadline(deadline):
     if deadline is not None and time.monotonic() >= deadline:
-        raise CableError(-4, "USB-Blaster operation timed out")
+        raise CableError(-4, "USB-Blaster operation timed out", "timeout")
 
 
 def _set_native_timeout(prefix, deadline):
     remaining = 0.1 if deadline is None else min(0.1, deadline - time.monotonic())
     # Native timeouts are integer milliseconds; never round beyond the budget.
     if remaining < 0.001:
-        raise CableError(-4, "USB-Blaster operation timed out")
+        raise CableError(-4, "USB-Blaster operation timed out", "timeout")
     timeout = min(100, int(remaining * 1000))
     prefix.usb_read_timeout = timeout
     prefix.usb_write_timeout = timeout
@@ -156,7 +188,9 @@ def _libraries():
     list_pointer = ctypes.POINTER(ctypes.POINTER(_DeviceList))
     _bind(ftdi, "ftdi_get_library_version", _Version, [])
     if ftdi.ftdi_get_library_version().major != 1:
-        raise CableError(-4, "Unsupported libftdi ABI; libftdi1 major version 1 is required")
+        raise CableError(
+            -4, "Unsupported libftdi ABI; libftdi1 major version 1 is required", "library"
+        )
     _bind(ftdi, "ftdi_new", pointer, [])
     _bind(ftdi, "ftdi_free", None, [pointer])
     _bind(ftdi, "ftdi_usb_find_all", integer, [pointer, list_pointer, integer, integer])
@@ -289,79 +323,28 @@ def enumerate_cables(*, deadline=None):
     return descriptors
 
 
-def resolve_cable(cable_name, descriptors, cached=()):
-    """Resolve only current physical devices, supplementing missing metadata.
-
-    Cached strings are used only for exact physical identity. A changed known
-    serial is a different device and must never inherit the old metadata.
-    """
-    if isinstance(cable_name, bytes):
-        cable_name = cable_name.decode("utf-8")
-    if cable_name is not None and not isinstance(cable_name, str):
-        raise TypeError("cable_name must be text, UTF-8 bytes, or None")
-    old = {item.identity: item for item in cached}
-    candidates = []
-    current_names = {}
-    for item in descriptors:
-        current_names[item.identity] = item.cable_name
-        previous = old.get(item.identity)
-        if previous is not None:
-            if item.serial and previous.serial and item.serial != previous.serial:
-                raise CableError(-4, "USB-Blaster identity changed at {}".format(item.identity))
-            item = item._replace(
-                description=item.description or previous.description,
-                serial=item.serial or previous.serial,
-            )
-        candidates.append(item)
-    if cable_name is None:
-        matches = [item for item in candidates if item.pid in _PIDS]
-    else:
-        matches = [
-            item
-            for item in candidates
-            if item.cable_name == cable_name or current_names[item.identity] == cable_name
-        ]
-        if not matches:
-            matches = [
-                item for item in candidates if item.description and item.description == cable_name
-            ]
-    if not matches:
-        raise CableError(-3, "No matching USB-Blaster I (09fb:6001/6002/6003) cable")
-    if len(matches) != 1:
-        raise CableError(
-            -2,
-            "Ambiguous USB-Blaster cable; use a canonical name: "
-            + ", ".join(item.cable_name for item in matches),
-        )
-    if matches[0].pid not in _PIDS:
-        raise CableError(-3, "USB-Blaster II is unsupported; only USB-Blaster I is supported")
-    return matches[0]
-
-
 class UsbBlaster:
     """Exclusive, exact-I/O connection to one original USB-Blaster.
 
-    Names are ``USB-Blaster [09fb:PPPP serial=SERIAL usb=BBB:AAA]``;
-    serial is omitted when unavailable. A unique USB product description is
-    also accepted. A missing name selects a cable only when exactly one
-    supported cable exists. Names may be UTF-8 bytes or text.
+    ``_resolved`` is a descriptor from ``enumerate_cables``; the cable at that
+    physical identity is enumerated again and opened. ``cable_name`` is
+    ``USB-Blaster [09fb:PPPP serial=SERIAL usb=BBB:AAA]``, with the serial
+    omitted when unavailable.
     """
 
     _TIMEOUT = 2.0
     _PIDS = _PIDS
     _UNSUPPORTED_PIDS = _UNSUPPORTED_PIDS  # USB-Blaster II, never opened.
 
-    def __init__(self, cable_name=None, *, _resolved=None, deadline=None):
-        if isinstance(cable_name, bytes):
-            cable_name = cable_name.decode("utf-8")
-        if cable_name is not None and not isinstance(cable_name, str):
-            raise TypeError("cable_name must be text, UTF-8 bytes, or None")
+    def __init__(self, *, _resolved, deadline=None):
         self.cable_name = ""
         self._ctx = None
         self._opened = False
         self._lock_fd = None
         self._mutex = threading.RLock()
         self._deadline = _validate_deadline(deadline)
+        if _resolved.pid not in _PIDS:
+            raise CableError(-3, "Only USB-Blaster I (09fb:6001/6002/6003) is supported")
         _check_deadline(self._deadline)
         self._ftdi, self._usb = _libraries()
         lists = []
@@ -373,17 +356,20 @@ class UsbBlaster:
             self._prefix = ctypes.cast(self._ctx, ctypes.POINTER(_ContextPrefix)).contents
             _set_native_timeout(self._prefix, self._deadline)
             candidates = _enumerate_devices(self._ftdi, self._usb, self._ctx, lists, self._deadline)
-            descriptors = [item for item, dev in candidates]
-            if _resolved is None:
-                selected = resolve_cable(cable_name, descriptors)
-            else:
-                # Re-enumerate, never reuse a borrowed pointer or substitute a
-                # different physical cable after selection/open races.
-                present = [item for item in descriptors if item.identity == _resolved.identity]
-                if len(present) != 1:
-                    raise CableError(-4, "Selected USB-Blaster disappeared before open")
-                selected = resolve_cable(None, present, [_resolved])
-            device = next(dev for item, dev in candidates if item.identity == selected.identity)
+            # Re-enumerate, never reuse a borrowed pointer or substitute a
+            # different physical cable after selection/open races.
+            present = [pair for pair in candidates if pair[0].identity == _resolved.identity]
+            if len(present) != 1:
+                raise CableError(-4, "Selected USB-Blaster disappeared before open")
+            current, device = present[0]
+            if current.serial and _resolved.serial and current.serial != _resolved.serial:
+                # A changed known serial is a different cable at the same address.
+                raise CableError(-4, "USB-Blaster identity changed at {}".format(current.identity))
+            # Strings can be unreadable while another process holds the cable.
+            selected = current._replace(
+                description=current.description or _resolved.description,
+                serial=current.serial or _resolved.serial,
+            )
             self.descriptor = selected
             self.cable_name = selected.cable_name
             try:
@@ -461,7 +447,7 @@ class UsbBlaster:
         if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
             raise CableError(-6, "USB-Blaster lock inode changed: " + path)
 
-    def _check(self, result, operation):
+    def _check(self, result, operation, category=None):
         if result >= 0:
             return result
         message = self._ftdi.ftdi_get_error_string(self._ctx)
@@ -469,7 +455,9 @@ class UsbBlaster:
         busy = any(
             word in message.lower() for word in ("busy", "claim", "in use", "access", "permission")
         )
-        raise CableError(-6 if busy else -4, "Cannot {}: {}".format(operation, message))
+        if busy:
+            raise CableError(-6, "Cannot {}: {}".format(operation, message))
+        raise CableError(-4, "Cannot {}: {}".format(operation, message), category)
 
     def set_deadline(self, deadline):
         """Set the next outer operation's absolute monotonic deadline.
@@ -481,7 +469,7 @@ class UsbBlaster:
         with self._mutex:
             self._deadline = deadline
 
-    def exchange(self, commands, read_count, *, deadline=None):
+    def exchange(self, commands, read_count):
         """Write every command byte and read exactly read_count payload bytes.
 
         libftdi strips FTDI modem status bytes. Write/read share a two-second
@@ -493,13 +481,14 @@ class UsbBlaster:
             raise TypeError("commands must be bytes")
         if not isinstance(read_count, int) or isinstance(read_count, bool) or read_count < 0:
             raise ValueError("read_count must be a nonnegative integer")
-        deadline = _validate_deadline(deadline)
         with self._mutex:
             if not self._opened:
-                raise CableError(-4, "USB-Blaster connection is closed or disconnected")
-            deadlines = [time.monotonic() + self._TIMEOUT]
-            deadlines.extend(value for value in (self._deadline, deadline) if value is not None)
-            deadline = min(deadlines)
+                raise CableError(
+                    -4, "USB-Blaster connection is closed or disconnected", "connection"
+                )
+            deadline = time.monotonic() + self._TIMEOUT
+            if self._deadline is not None:
+                deadline = min(deadline, self._deadline)
             try:
                 _check_deadline(deadline)
                 self._transfer(commands, len(commands), False, deadline)
@@ -521,6 +510,7 @@ class UsbBlaster:
                     "USB-Blaster {} timed out after {}/{} bytes".format(
                         "read" if reading else "write", offset, count
                     ),
+                    "timeout",
                 )
             _set_native_timeout(self._prefix, deadline)
             # ftdi_read_data may perform multiple bulk reads to fill a
@@ -532,8 +522,11 @@ class UsbBlaster:
             if not reading:
                 buffer[:] = data[offset : offset + size]
             function = self._ftdi.ftdi_read_data if reading else self._ftdi.ftdi_write_data
+            # A failed transfer on an open cable is a broken link, not a missing one.
             transferred = self._check(
-                function(self._ctx, buffer, size), "read cable" if reading else "write cable"
+                function(self._ctx, buffer, size),
+                "read cable" if reading else "write cable",
+                "connection",
             )
             _check_deadline(deadline)
             if transferred > size:
@@ -562,12 +555,6 @@ class UsbBlaster:
                 if self._lock_fd is not None:
                     descriptor, self._lock_fd = self._lock_fd, None
                     os.close(descriptor)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
 
     def __del__(self):
         if getattr(self, "_ctx", None) or getattr(self, "_lock_fd", None) is not None:

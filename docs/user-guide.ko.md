@@ -146,7 +146,7 @@ uv run juart --list-drivers
 uv run juart --list-cables
 ```
 
-macOS는 다음 절대 경로의 라이브러리를 사용합니다. 일반 `PATH` / `DYLD` 검색이나 작업 디렉터리의 라이브러리로 대체하지 않습니다.
+macOS는 기본적으로 다음 절대 경로의 라이브러리를 사용합니다. 다른 위치의 라이브러리를 쓰려면 환경 변수 `JUART_LIBFTDI`와 `JUART_LIBUSB`에 각 dylib의 절대 경로를 지정하세요. 일반 `PATH` / `DYLD` 검색이나 작업 디렉터리의 라이브러리로 대체하지 않습니다.
 
 | Python 아키텍처 | libftdi1 | libusb |
 | --- | --- | --- |
@@ -179,7 +179,7 @@ macOS `--device`는 양수로, TDO에 가장 가까운 디바이스가 `1`입니
 uv run juart --driver macos --cable 'usbblaster:6001:1:2:-' --device 1 --instance 0
 ```
 
-macOS에서 선택자를 생략하면 일치하는 지원 대상이 유일한 경우에만 선택합니다. 명시적으로 지정해도 실제 탐색 검증을 생략하지 않습니다. 불완전한 스캔, 모호한 대상, 중첩 계층 또는 중복 런타임 ID는 거부하며 명시적 지정으로 우회하지 않습니다. 실장비 확인 범위는 DE0-CV(5CEBA4F23C7)·USB-Blaster I(serial `91d28408`)·macOS arm64 구성입니다(§7.4). 임의의 하드웨어·토폴로지 지원을 뜻하지 않습니다.
+macOS에서 선택자를 생략하면 일치하는 지원 대상이 유일한 경우에만 선택합니다. 명시적으로 지정해도 실제 탐색 검증을 생략하지 않습니다. `--device`를 명시하면 해당 디바이스만 스캔합니다. 스캔한 디바이스의 불완전한 스캔, 모호한 대상 또는 중복 런타임 ID는 거부합니다. 중첩 계층은 지원하지 않습니다. 실장비 확인 범위는 DE0-CV(5CEBA4F23C7)·USB-Blaster I(serial `91d28408`)·macOS arm64 구성입니다(§7.4). 임의의 하드웨어·토폴로지 지원을 뜻하지 않습니다.
 
 Windows/Linux에서 탐색 결과가 모호하거나 불완전하면 동일한 Quartus 설치의 `jtagconfig`로 체인을 직접 점검하세요.
 
@@ -445,7 +445,7 @@ macOS 추가 진단:
 | 라이브러리 누락·로드 실패·종속성 또는 아키텍처 오류 | §2.1의 두 절대 경로와 Python/Homebrew 아키텍처를 확인하고 `brew install libftdi libusb`로 설치하세요. 파일 검사 성공만으로 OS 로더의 종속성 검사가 통과한 것은 아닙니다. |
 | USB 권한·드라이버 충돌·소유권 오류 | 직접 USB 접근 권한을 확인하고 케이블을 점유한 OS 드라이버나 다른 도구를 해제하세요. 다른 `juart` 또는 원본 엔진 소비자의 점유는 먼저 종료하세요. 잠금 파일 삭제로 우회하지 마세요. |
 | 분리·오래된 케이블 ID | 연결을 복구한 뒤 `--list-cables`의 현재 식별자로 다시 시작하세요. 검증 구성에서는 USB 분리 시 보드 전원도 상실하므로 재연결만으로 SRAM 디자인이 남아 있다고 가정하지 말고 신원을 재확인해 정상 이미지를 복원하세요. 순서나 serial에 의존해 자동 대체하지 않으며 불확실한 데이터를 재전송하지 않습니다. |
-| 대상 모호성·불완전 스캔·중첩 계층·중복 런타임 ID | 지원되는 단일 대상을 확인하세요. 명시적 선택자도 안전 검증을 우회하지 않으며 중첩 계층은 지원하지 않습니다. |
+| 대상 모호성·불완전 스캔·중첩 계층·중복 런타임 ID | 지원되는 단일 대상을 확인하세요. `--device`를 명시하면 해당 디바이스만 스캔하며, 그 디바이스의 안전 검증은 생략하지 않습니다. 중첩 계층은 지원하지 않습니다. |
 | `--quartus-root` 거부 | `macos` 드라이버는 Quartus를 사용하지 않습니다. 옵션을 빼고 실행하세요. 환경의 `QUARTUS_ROOTDIR`는 무시합니다. |
 | 메모리 사전 검사에서 `this Python has no Tcl (tkinter) for memory scripts; …` | `juart`를 실행하는 Python에 Tcl(tkinter)이 없습니다. UART 연결은 유지됩니다. uv가 관리하는 Python(Tcl 포함, 예: 소스 체크아웃에서 `uv run juart`)으로 `juart`를 실행하거나, tkinter가 포함된 Python(대응하는 `python-tk` formula를 설치한 Homebrew Python 등)을 사용한 뒤 `python -c "import tkinter; tkinter.Tcl()"`로 확인하세요. |
 | 버전 0 메모리 노드 거부 | 디자인에 버전 0 SLD 메모리 노드가 있습니다(지원 버전은 1과 2). 최신 Quartus(버전 2 생성)로 디자인을 다시 빌드하세요. |

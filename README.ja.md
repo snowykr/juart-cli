@@ -32,7 +32,7 @@ Intel/Altera Quartus FPGA 環境向けの対話型 JTAG UART ターミナルで�
 - **Windows/Linux のベンダー環境**: Python ランタイムのアーキテクチャと一致する Intel/Altera Quartus（または Quartus Programmer）
   - ネイティブ Windows x64 Python + Quartus `bin64`（`jtag_client.dll`, `jtag_atlantic.dll`, `jtagconfig.exe`）
   - Linux x64 Python + Quartus `linux64`（`libjtag_client.so`, `libjtag_atlantic.so`, `jtagconfig`）
-- **macOS**: Python とアーキテクチャが一致する Homebrew ライブラリ（`brew install libftdi libusb`）。arm64 では `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` と `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib`、x86_64 では `/usr/local/opt/libftdi/lib/libftdi1.dylib` と `/usr/local/opt/libusb/lib/libusb-1.0.dylib` を使用します。元エンジンの Python フォークパッケージや別の Python バインディングは不要で、標準の `ctypes` を子ワーカー内でのみ使用します。wheel/sdist は自前の Python モジュールを含みますが、ネイティブ dylib は同梱しません。macOS の UART 接続とメモリ操作に Quartus の導入は不要です。
+- **macOS**: Python とアーキテクチャが一致する Homebrew ライブラリ（`brew install libftdi libusb`）。arm64 では `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` と `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib`、x86_64 では `/usr/local/opt/libftdi/lib/libftdi1.dylib` と `/usr/local/opt/libusb/lib/libusb-1.0.dylib` を使用します。別の場所にあるライブラリを使う場合は、環境変数 `JUART_LIBFTDI` と `JUART_LIBUSB` にそれぞれの dylib の絶対パスを指定します。元エンジンの Python フォークパッケージや別の Python バインディングは不要で、標準の `ctypes` を子ワーカー内でのみ使用します。wheel/sdist は自前の Python モジュールを含みますが、ネイティブ dylib は同梱しません。macOS の UART 接続とメモリ操作に Quartus の導入は不要です。
 - **ハードウェア**: JTAG UART 回路が書き込み済みの FPGA。Windows/Linux はケーブル OS ドライバと稼働中の JTAG サーバーが必要です。macOS は JTAG サーバーを介さず直接 USB にアクセスするため、OS の権限と USB を占有するドライバ・他ツールを確認してください。
   - macOS の実機確認範囲は **DE0-CV（5CEBA4F23C7）・USB-Blaster I（serial `91d28408`）・macOS arm64** の構成です。任意のハードウェア・トポロジーへの対応を意味せず、入れ子の階層は未対応です。確認内容と制限は[ユーザーガイド §7.4](docs/user-guide.ja.md#74-macos-統合バックエンドの実機確認範囲)を参照してください。
   - Tcl サンプルスクリプトと FPGA デザインのソースは同梱しますが、Quartus ツール、ベンダーライブラリ/IP 実装、ケーブルドライバの導入と FPGA の書き込みは別途必要です。ビルド済み `.sof` ビットストリームを提供する場合は、wheel ではなく個別のリリースアセットとして配布します。呼び出す外部コマンド・Tcl スクリプトはユーザー権限で動作し、サンドボックス化されていません。
@@ -115,7 +115,7 @@ uv run juart --driver macos
 
 デフォルトの `--driver auto` は Darwin で `macos`、対応する Windows/Linux で `quartus` を選びます。互換性のないドライバを明示するとエラーになり、他のドライバには切り替えません。`--list-drivers` はタブ区切りで `quartus` と `macos` の 2 行を表示し、ファイル・プラットフォームのメタデータのみを検査します。ライブラリのロードや USB スキャンは行いません。`auto` は選択規則であり、独立したドライバ行ではありません。macOS では明示的な `--quartus-root` をハードウェアアクセス前に拒否し、環境の `QUARTUS_ROOTDIR` は無視します。メモリコマンド（`:mset`/`:memeset`、`:mget`/`:memget`）は macOS でも Quartus なしでネイティブに動作します（[メモリの読み書き](#メモリの読み書き)を参照）。
 
-macOS の `--cable` には、現在の `--list-cables` が表示する正確な `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` 識別子を指定します。PID は 4 桁の 16 進数、bus/address は 10 進数、serial は UTF-8 バイトの 16 進数（なければ `-`）です。抜き差しで bus/address は変わることがあり、古い識別子から別のケーブルへ自動的に接続し直すことはありません。`--device` は正の番号で、TDO に最も近いデバイスが `1` です。`--instance` は実際に検出したランタイム ID `0`〜`255` であり、HDL の要求 ID・ハブアドレス・一覧の添字ではありません。省略した指定は対応対象が一意な場合だけ補完し、不完全なスキャン・曖昧な対象・入れ子の階層・重複ランタイム ID は拒否します。
+macOS の `--cable` には、現在の `--list-cables` が表示する正確な `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` 識別子を指定します。PID は 4 桁の 16 進数、bus/address は 10 進数、serial は UTF-8 バイトの 16 進数（なければ `-`）です。抜き差しで bus/address は変わることがあり、古い識別子から別のケーブルへ自動的に接続し直すことはありません。`--device` は正の番号で、TDO に最も近いデバイスが `1` です。`--instance` は実際に検出したランタイム ID `0`〜`255` であり、HDL の要求 ID・ハブアドレス・一覧の添字ではありません。省略した指定は対応対象が一意な場合だけ補完し、不完全なスキャン・曖昧な対象・重複ランタイム ID は拒否します。入れ子の階層は未対応です。
 
 一度に選択する対象は一つです。同じ OS アカウント・状態ディレクトリの共通ロックと、元エンジン互換のケーブルロックを併用し、ワーカーの終了・回収を確認するまで所有を維持します。別の UART を選ぶ前や `:!` でシェルを開く前に、`:d` で解放を完了してください。ケーブルロックのキーは固定 VID と PID/bus/address であり、serial は選択用メタデータにすぎません。
 

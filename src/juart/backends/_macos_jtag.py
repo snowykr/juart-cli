@@ -25,7 +25,15 @@ No programming instructions are issued by discovery.
 
 
 class JtagError(OSError):
-    """The connected chain cannot be scanned safely by this implementation."""
+    """The connected chain cannot be scanned safely by this implementation.
+
+    ``category`` is the juart error code: "target" for a chain this driver does
+    not support, "connection" when the board or cable does not answer.
+    """
+
+    def __init__(self, message, category="target"):
+        super().__init__(message)
+        self.category = category
 
 
 class JtagChain:
@@ -45,6 +53,13 @@ class JtagChain:
         self._tms((1, 0, 0))  # IDLE -> SELECT-DR -> CAPTURE-DR -> SHIFT-DR.
         bits = 32 * (self._MAX_DEVICES + 1)
         captured = self._shift(bits, (1 << bits) - 1, read=True)
+        if captured in (0, (1 << bits) - 1):
+            # TDO never changed: no TAP shifted an IDCODE or the injected ones out.
+            raise JtagError(
+                "No JTAG device answered (TDO stuck {}); check that the board is powered "
+                "and the cable is connected to it".format("low" if captured == 0 else "high"),
+                "connection",
+            )
         for index in range(self._MAX_DEVICES + 1):
             device = (captured >> (32 * index)) & 0xFFFFFFFF
             if device == 0xFFFFFFFF:
@@ -57,7 +72,9 @@ class JtagChain:
                 raise JtagError("Unsupported non-Intel/Altera TAP IDCODE 0x{:08x}".format(device))
             self.devices.append(device)
         if not self.devices:
-            raise JtagError("No JTAG devices detected (TDO stuck high or disconnected)")
+            raise JtagError(
+                "No JTAG devices detected (TDO stuck high or disconnected)", "connection"
+            )
         self._validate_ir()
         self.ir_lengths = [self._IR_BITS] * len(self.devices)
 
@@ -70,7 +87,7 @@ class JtagChain:
             return b""
         result = self.transport.exchange(bytes(commands), read_count)
         if not isinstance(result, bytes) or len(result) != read_count:
-            raise JtagError("USB-Blaster returned an incomplete scan response")
+            raise JtagError("USB-Blaster returned an incomplete scan response", "connection")
         return result
 
     def _tms(self, sequence):

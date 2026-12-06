@@ -11,19 +11,22 @@ from types import SimpleNamespace
 
 import pytest
 from test_macos import CABLE, FinitePeer, WorkerHarness
-from test_macos_engine import Clock, FakeFtdi
+from test_macos_engine import FIRST, Clock, FakeChain, FakeFtdi, node_record
 
 from juart.backends import _macos_atlantic as atlantic
 from juart.backends import _macos_jtag as jtag
 from juart.backends import _macos_usbblaster as usb
 from juart.backends._macos_worker import (
     CONTROL_LIMIT,
+    CONTROL_RESERVE,
     LINE_LIMIT,
+    MESSAGE_LIMIT,
     OUTPUT_LIMIT,
     WINDOW,
     NativeEngine,
     Worker,
     cable_id,
+    error_fields,
     parse_cable,
     validate_target,
 )
@@ -138,36 +141,274 @@ def test_duplicate_runtime_ids_fail_even_with_explicit_selection(native):
         native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
 
 
-def test_incomplete_scan_not_suppressed_when_another_device_matches(native, monkeypatch):
+def test_unreadable_hub_on_another_device_fails_only_the_whole_chain_scan(native, monkeypatch):
+    scanned = []
+
     def scan(chain, device, *, strict):
         assert strict
+        scanned.append(device)
         if device == 2:
             raise atlantic.ProtocolError(-9, "unreadable hub")
         return native.records[1]
 
     monkeypatch.setattr(atlantic, "_device_nodes", scan)
-    with pytest.raises(TransportError, match="Incomplete UART scan"):
-        native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
+    # Without --device the unreadable hub could hide a second UART.
+    with pytest.raises(TransportError, match="Incomplete UART scan at device 2.*--device"):
+        native.engine.open(Target(CABLE, None, 7), time.monotonic() + 1)
+    scanned.clear()
+    _, actual, _ = native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
+    assert actual == Target(CABLE, 1, 7)
+    assert scanned == [1]
 
 
 def test_unsupported_atlantic_version_is_not_silently_skipped(native):
     native.records[2] = [replace(native.node, device_nr=2, version=2)]
     with pytest.raises(TransportError, match="Unsupported Atlantic"):
+        native.engine.open(Target(CABLE, None, 7), time.monotonic() + 1)
+    native.records[1].append(replace(native.node, instance_nr=8, address=2, version=2))
+    with pytest.raises(TransportError, match="Unsupported Atlantic"):
         native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
 
 
-@pytest.mark.parametrize("node_type", [0x01, 0x7F, 0xFF])
-def test_unclassified_record_rejects_even_explicit_visible_uart(native, node_type):
-    native.records[1].append(replace(native.node, address=2, idcode=(node_type << 11) | 0x06E))
-    with pytest.raises(TransportError, match="Unclassified SLD node"):
-        native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
+@pytest.mark.parametrize(
+    "idcode",
+    [(node_type << 11) | 0x06E for node_type in (0x00, 0x01, 0x03, 0x04, 0x08, 0x7F, 0x84, 0xFF)]
+    + [(0x22 << 11) | 0x046, (0x80 << 11) | 0x06F],
+)
+def test_other_sld_nodes_do_not_hide_or_block_the_uart(native, idcode):
+    native.records[1].append(replace(native.node, address=2, idcode=idcode))
+    for target in (Target(CABLE, 1, 7), Target()):
+        _, actual, _ = native.engine.open(target, time.monotonic() + 1)
+        assert actual == Target(CABLE, 1, 7)
 
 
-@pytest.mark.parametrize("node_type", [0x00, 0x03, 0x04, 0x08, 0x84])
-def test_documented_terminal_leaf_does_not_hide_visible_uart(native, node_type):
-    native.records[1].append(replace(native.node, address=2, idcode=(node_type << 11) | 0x06E))
-    _, actual, _ = native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
-    assert actual == Target(CABLE, 1, 7)
+def test_explicit_device_outside_the_chain_is_rejected_before_any_scan(native, monkeypatch):
+    monkeypatch.setattr(atlantic, "_device_nodes", lambda *args, **kwargs: pytest.fail("scanned"))
+    with pytest.raises(TransportError, match="--device 3 is outside the JTAG chain of 2"):
+        native.engine.open(Target(CABLE, 3, 7), time.monotonic() + 1)
+
+
+# Published SLD node records: Nios II debug module, In-System Sources and
+# Probes, and Nios V debug module.
+NIOS2_DEBUG = 0x11104600
+SOURCES_PROBES = 0x00486E00
+NIOSV_DEBUG = 0x08986E00
+BLANK_HUBS = [0, 0xFFFFFFFF]
+
+
+class SldSimulator:
+    """Real SLD scan and Atlantic setup over queued wire vectors."""
+
+    def __init__(self, monkeypatch, devices=1):
+        descriptor = SimpleNamespace(pid=0x6001, bus=1, address=2, serial="fake")
+        transport = SimpleNamespace(
+            descriptor=descriptor, close=lambda: None, set_deadline=lambda deadline: None
+        )
+
+        class Cable:
+            _PIDS = (0x6001, 0x6002, 0x6003)
+
+            def __new__(cls, **kwargs):
+                return transport
+
+        self.chain = FakeChain([0x02B050DD] * devices)
+        monkeypatch.setattr(usb, "enumerate_cables", lambda **kwargs: [descriptor])
+        monkeypatch.setattr(usb, "UsbBlaster", Cable)
+        monkeypatch.setattr(jtag, "JtagChain", lambda cable: self.chain)
+        self.engine = NativeEngine()
+
+    def hub(self, device, records):
+        self.chain.hub(records, device=device)
+
+    def raw_hub(self, device, word):
+        self.chain.expect(device, 64, 0)
+        self.chain.word(device, word)
+
+    def link(self, device, address, records, delay=3):
+        # Setup scans for the UART at this hub address among ``records`` nodes.
+        total = 5 + records.bit_length()
+        select = address << 5
+        self.chain.expect(device, total, select)
+        self.chain.expect(device, 128, 9, 1 << delay)
+        self.chain.expect(device, total, select | 1)
+        self.chain.expect(device, 8 + delay - 1, 0, 0x44 << (delay - 1))
+        self.chain.expect(device, total, select)
+
+    def open(self, target=Target()):
+        _, actual, info = self.engine.open(target, time.monotonic() + 1)
+        assert not self.chain.pending
+        return actual, info
+
+
+@pytest.mark.parametrize("target", [Target(), Target(CABLE, 1, 3)])
+def test_uart_next_to_nios2_debug_node_connects(monkeypatch, target):
+    simulator = SldSimulator(monkeypatch)
+    simulator.hub(1, [NIOS2_DEBUG, node_record(instance=3)])
+    simulator.link(1, 2, 2)
+    actual, info = simulator.open(target)
+    assert actual == Target(CABLE, 1, 3)
+    assert info["node"]["address"] == 2 and info["tx_fifo_size"] == 16
+
+
+@pytest.mark.parametrize("target", [Target(), Target(CABLE, 1, 0)])
+def test_uart_next_to_sources_probes_and_niosv_debug_nodes_connects(monkeypatch, target):
+    simulator = SldSimulator(monkeypatch)
+    simulator.hub(1, [node_record(), SOURCES_PROBES, NIOSV_DEBUG])
+    simulator.link(1, 1, 3)
+    actual, info = simulator.open(target)
+    assert actual == Target(CABLE, 1, 0)
+    assert info["node"]["address"] == 1
+
+
+def test_explicit_device_scans_only_that_device(monkeypatch):
+    # Device 2 queues no vectors: any scan of it fails as an unexpected DR scan.
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=5)])
+    simulator.link(1, 1, 1)
+    actual, _ = simulator.open(Target(CABLE, 1, None))
+    assert actual == Target(CABLE, 1, 5)
+    assert all(call[1] == 1 for call in simulator.chain.calls)
+
+
+@pytest.mark.parametrize("blank", BLANK_HUBS)
+def test_device_without_sld_hub_contributes_no_candidates(monkeypatch, blank):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=5)])
+    simulator.raw_hub(2, blank)
+    simulator.link(1, 1, 1)
+    actual, _ = simulator.open(Target())
+    assert actual == Target(CABLE, 1, 5)
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        (1 << 27) | (0x6F << 8) | 5,  # not an Altera hub
+        (2 << 27) | (0x6E << 8) | 5,  # unsupported hub version
+        (1 << 27) | (0x6E << 8),  # zero instruction width
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_corrupt_hub_word_on_a_scanned_device_stays_fatal(monkeypatch, word, explicit):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    if not explicit:
+        simulator.hub(1, [node_record(instance=5)])
+    simulator.raw_hub(2, word)
+    with pytest.raises(TransportError, match="Incomplete UART scan at device 2") as error:
+        simulator.open(Target(CABLE, 2, None) if explicit else Target())
+    assert error.value.code == "target"
+    assert ("--device" in str(error.value)) is not explicit
+
+
+@pytest.mark.parametrize(
+    "failure,code",
+    [
+        (usb.CableError(-4, "Cannot read cable: device disconnected", "connection"), "connection"),
+        (atlantic.ProtocolError(-5, "Invalid 64-bit JTAG scan response"), "connection"),
+        (
+            jtag.JtagError("USB-Blaster returned an incomplete scan response", "connection"),
+            "connection",
+        ),
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_transport_failure_during_a_scan_stays_fatal_with_its_own_code(
+    monkeypatch, failure, code, explicit
+):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    if not explicit:
+        simulator.hub(1, [node_record(instance=5)])
+    simulator.chain.expect(2, 64, 0, failure)
+    with pytest.raises(type(failure)) as error:
+        simulator.open(Target(CABLE, 2, None) if explicit else Target())
+    assert error.value is failure
+    assert error_fields(error.value) == {"code": code, "message": failure.args[-1]}
+
+
+@pytest.mark.parametrize("blank", BLANK_HUBS)
+def test_explicit_device_without_sld_hub_has_no_uart(monkeypatch, blank):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.raw_hub(2, blank)
+    with pytest.raises(TransportError) as error:
+        simulator.open(Target(CABLE, 2, None))
+    assert error.value.code == "target"
+    assert "Incomplete" not in str(error.value)
+
+
+def test_auto_selection_still_refuses_two_uarts(monkeypatch):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=0), NIOS2_DEBUG])
+    simulator.hub(2, [node_record(instance=0)])
+    with pytest.raises(TransportError) as error:
+        simulator.open(Target())
+    assert error.value.code == "target"
+    simulator = SldSimulator(monkeypatch)
+    simulator.hub(1, [node_record(instance=0), node_record(instance=1)])
+    with pytest.raises(TransportError) as error:
+        simulator.open(Target())
+    assert error.value.code == "target"
+
+
+def test_cable_selection_messages_name_the_cause_and_the_candidates(native):
+    usb.UsbBlaster.__new__ = lambda cls, **kwargs: pytest.fail("opened a cable")
+    first = native.descriptors[0]
+    stale = CABLE.replace(":1:2:", ":1:3:")
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(stale, 1, 7), time.monotonic() + 1)
+    assert str(error.value) == (
+        f"Cable {stale} is not connected; run --list-cables and select a current ID."
+    )
+    native.descriptors.append(SimpleNamespace(pid=0x6002, bus=1, address=3, serial=""))
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == (
+        f"Several JTAG cables found: {CABLE}, usbblaster:6002:1:3:-. Select one with --cable."
+    )
+    native.descriptors[:] = []
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == "No JTAG cable found."
+    assert error.value.code == "target"
+    native.descriptors[:] = [first]
+    with pytest.raises(pytest.fail.Exception, match="opened a cable"):
+        native.engine.open(Target(), time.monotonic() + 1)
+
+
+@pytest.mark.parametrize("pid", [0x6010, 0x6810])
+def test_usb_blaster_ii_is_reported_as_detected_but_unsupported(native, pid):
+    native.descriptors[:] = [SimpleNamespace(pid=pid, bus=1, address=4, serial="II")]
+    assert native.engine.enumerate(time.monotonic() + 1) == []
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == (
+        "No JTAG cable found. A USB-Blaster II was detected; "
+        "the macOS driver supports USB-Blaster (I) only."
+    )
+
+
+def test_uart_selection_messages_name_the_cause_and_the_candidates(native):
+    native.records[2] = [replace(native.node, device_nr=2, instance_nr=0)]
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == (
+        "Several JTAG UARTs found: device 1 instance 7, device 2 instance 0. "
+        "Select one with --device and --instance."
+    )
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(CABLE, 2, 7), time.monotonic() + 1)
+    assert str(error.value) == (
+        f"No JTAG UART with --instance 7 on {CABLE}; found: device 2 instance 0. "
+        "Select one with --device and --instance."
+    )
+    native.records[1] = native.records[2] = []
+    question = "is the FPGA programmed with a design that contains a JTAG UART?"
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == f"No JTAG UART found on {CABLE}; {question}"
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(CABLE, 2, None), time.monotonic() + 1)
+    assert str(error.value) == f"No JTAG UART found on {CABLE} device 2; {question}"
+    assert error.value.code == "target"
 
 
 def test_stale_identity_and_duplicate_full_tuples_fail(native):
@@ -176,6 +417,47 @@ def test_stale_identity_and_duplicate_full_tuples_fail(native):
     native.descriptors.append(native.descriptors[0])
     with pytest.raises(TransportError, match="Duplicate physical"):
         native.engine.enumerate(time.monotonic() + 1)
+
+
+@pytest.mark.parametrize(
+    "failure,code",
+    [
+        (usb.CableError(-6, "Cannot open cable: unable to claim usb device"), "contention"),
+        (usb.CableError(-6, "USB-Blaster cable is already in use: USB-Blaster"), "contention"),
+        (usb.CableError(-4, "Selected USB-Blaster disappeared before open"), "driver"),
+        (usb.CableError(-3, "No matching USB-Blaster I cable"), "driver"),
+        (usb.CableError(-4, "Cannot read cable: usb bulk read failed", "connection"), "connection"),
+        (usb.CableError(-4, "Cannot load /x/libftdi1.dylib: no such file", "library"), "library"),
+        (usb.CableError(-4, "USB-Blaster operation timed out", "timeout"), "timeout"),
+        (usb.CableError(-99, "unrecognized"), "native"),
+        (
+            atlantic.ProtocolError(-5, "Atlantic response is missing its framing marker"),
+            "connection",
+        ),
+        (atlantic.ProtocolError(-8, "Atlantic node device/instance is out of range"), "target"),
+        (atlantic.ProtocolError(-9, "Unsupported Atlantic node identifier/version"), "target"),
+        (jtag.JtagError("Unsupported non-Intel/Altera TAP IDCODE 0x12345679"), "target"),
+        (jtag.JtagError("No JTAG device answered", "connection"), "connection"),
+        (
+            TransportError("Cable identity changed during open.", code="target_mismatch"),
+            "target_mismatch",
+        ),
+        (OSError("plain"), "native"),
+        (ValueError("invalid native exchange result"), "native"),
+    ],
+)
+def test_engine_failures_map_to_the_shared_error_codes(failure, code):
+    assert error_fields(failure) == {"code": code, "message": failure.args[-1]}
+    assert "Errno" not in str(failure)
+
+
+def test_error_message_is_never_empty_and_bounded_after_json_escaping():
+    assert error_fields(RuntimeError()) == {"code": "native", "message": "RuntimeError"}
+    assert error_fields(OSError("x" * 5000))["message"] == "x" * 1024
+    for text in ("日" * 5000, '"' * 5000, "\x00" * 5000):
+        message = error_fields(OSError(text))["message"]
+        assert message and text.startswith(message)
+        assert len(json.dumps(message)) <= MESSAGE_LIMIT
 
 
 class RawScheduler:
@@ -292,6 +574,20 @@ async def test_control_flood_is_processed_in_bounded_turns():
                 await asyncio.sleep(0.001)
         assert raw.worker.high_water["controls"] <= CONTROL_LIMIT
         assert raw.worker.high_water["assembly"] <= LINE_LIMIT
+
+
+async def test_only_operations_the_client_sends_are_accepted():
+    # A write stays active between exchanges; the client stops one with "close".
+    peer = FinitePeer(capacity=0)
+    async with RawScheduler(peer) as raw:
+        raw.send(1, "connect", target=vars(Target()), timeout=1)
+        raw.send(2, "write", data="00", timeout=1)
+        async with asyncio.timeout(1):
+            while raw.worker.active is None:
+                await asyncio.sleep(0.001)
+        raw.send(3, "cancel", request=2)
+        assert await asyncio.to_thread(raw.done.wait, 1)
+        assert isinstance(raw.error, ValueError) and "invalid command schema" in str(raw.error)
 
 
 async def test_duplicate_command_id_rejected():
@@ -416,7 +712,7 @@ def exchange_clock(monkeypatch):
     fake = FakeFtdi()
     monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
     monkeypatch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
-    cable = usb.UsbBlaster()
+    cable = usb.UsbBlaster(_resolved=FIRST)
     fake.tick = lambda: setattr(clock, "now", clock.now + 0.02)
     fake.read_plan = [b"r"] * 6
     engine = NativeEngine()
@@ -513,11 +809,17 @@ def test_short_request_deadline_still_fail_closes_composed_exchange(exchange_clo
     assert state.cable._deadline == 0.09
     assert state.clock.now == pytest.approx(0.10)
     assert state.worker.link.completed == 2
-    (terminal,) = state.frames()
+    terminal, fault = state.frames()
     assert terminal["event"] == "terminal" and not terminal["ok"]
     assert terminal["accepted"] == 0 and terminal["uncertain"]
-    assert terminal["error"]["code"] == "native"
-    assert "timed out" in terminal["error"]["message"]
+    assert terminal["error"] == {"code": "timeout", "message": "USB-Blaster operation timed out"}
+    assert fault == {
+        "v": 1,
+        "epoch": state.worker.epoch,
+        "id": 0,
+        "event": "fault",
+        "error": terminal["error"],
+    }
     assert state.worker.active is None
     assert state.worker.closing and not state.cable._opened
     state.fake.ftdi_usb_close.assert_called_once()
@@ -542,11 +844,12 @@ def test_partial_acceptance_keeps_original_deadline_for_next_batch(exchange_cloc
     assert state.worker.link.calls == [(b"a", 0), (b"b", 0)]
     assert state.worker.link.completed < 6
     assert all(1 <= timeout <= 100 for _, _, timeout in state.fake.io_calls)
-    progress, terminal = state.frames()
+    progress, terminal, fault = state.frames()
     assert progress["event"] == "accepted" and progress["accepted"] == 1
     assert terminal["event"] == "terminal" and not terminal["ok"]
     assert terminal["accepted"] == 1 and terminal["uncertain"]
     assert "timed out" in terminal["error"]["message"]
+    assert fault["event"] == "fault" and fault["error"] == terminal["error"]
     assert state.worker.active is None
     assert state.worker.closing and not state.cable._opened
     state.fake.ftdi_usb_close.assert_called_once()
@@ -577,6 +880,46 @@ def test_idle_rx_gets_fresh_finite_operation_deadline(exchange_clock):
     assert not state.worker.closing and state.cable._opened
     assert all(size == 1 for kind, size, _ in state.fake.io_calls if kind == "read")
     assert all(1 <= timeout <= 100 for _, _, timeout in state.fake.io_calls)
+
+
+def test_idle_native_failure_emits_a_fault_record_and_fail_closes(exchange_clock):
+    state = exchange_clock
+    state.worker.credit = 1
+    state.fake.read_plan = [-1]
+
+    state.worker._exchange()
+
+    assert state.frames() == [
+        {
+            "v": 1,
+            "epoch": state.worker.epoch,
+            "id": 0,
+            "event": "fault",
+            "error": {"code": "connection", "message": "Cannot read cable: device disconnected"},
+        }
+    ]
+    assert state.worker.closing and not state.cable._opened
+    state.fake.ftdi_usb_close.assert_called_once()
+
+
+def test_terminal_and_fault_records_fit_the_control_reserve(exchange_clock):
+    state = exchange_clock
+    state.write(b"a", 0.5)
+
+    def fail(tx, read_capacity):
+        raise OSError("é" * 5000)
+
+    state.worker.link.exchange = fail
+    # The largest backlog with which the scheduler still enters native code.
+    state.worker.output_size = OUTPUT_LIMIT - CONTROL_RESERVE
+
+    state.worker._exchange()
+
+    terminal, fault = state.frames()
+    assert terminal["event"] == "terminal" and fault["event"] == "fault"
+    assert terminal["error"] == fault["error"] and terminal["error"]["code"] == "native"
+    assert state.worker.output_size <= OUTPUT_LIMIT
+    assert all(len(frame) <= LINE_LIMIT for frame in state.worker.output)
 
 
 def test_expired_write_does_not_enter_engine_or_native_exchange(exchange_clock):
