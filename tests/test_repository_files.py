@@ -44,3 +44,27 @@ def test_changelog_keeps_unreleased_above_the_versions():
 def test_changelog_ships_in_the_source_distribution():
     include = _PYPROJECT["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
     assert "/CHANGELOG.md" in include
+
+
+def _leftover_prereleases(changelog: str, version: str) -> list[str]:
+    """Return the prerelease sections that .github/workflows/release.yml refuses."""
+    if re.search(r"(a|b|rc)\d+$", version):
+        return []
+    pattern = rf"^## \[({re.escape(version)}(?:a|b|rc)\d+)\]"
+    return re.findall(pattern, changelog, flags=re.MULTILINE)
+
+
+def test_final_version_has_no_leftover_prerelease_sections():
+    # The final section becomes the release notes, so it carries the prerelease entries.
+    version = _PYPROJECT["project"]["version"]
+    assert _leftover_prereleases(_CHANGELOG, version) == []
+
+
+def test_leftover_prerelease_sections_are_found():
+    changelog = (
+        "## [Unreleased]\n\n## [1.2.0] - d\n\n- b\n\n## [1.2.0rc1] - d\n\n- a\n\n## [1.1.0]\n"
+    )
+    assert _leftover_prereleases(changelog, "1.2.0") == ["1.2.0rc1"]
+    assert _leftover_prereleases(changelog, "1.2.0rc1") == []
+    assert _leftover_prereleases(changelog, "1.1.0") == []
+    assert _leftover_prereleases(changelog.replace("1.2.0rc1", "1.2.10rc1"), "1.2.0") == []

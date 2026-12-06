@@ -30,7 +30,7 @@ A version is `X.Y.Z`, or `X.Y.ZaN`, `X.Y.ZbN` or `X.Y.ZrcN` for a prerelease. Th
    - Add a new, empty `## [Unreleased]` section above it.
    - Update the link definitions at the end of the file: `[Unreleased]` compares `vX.Y.Z...HEAD`, and `[X.Y.Z]` compares the previous tag with `vX.Y.Z`.
    - Write each entry on one line. The section becomes the release notes, and GitHub renders a line break inside a release note as a line break.
-   - A prerelease has its own section, `## [X.Y.ZrcN]`. For the final version, rename that section to `## [X.Y.Z]` so the final section carries all entries since the last final release.
+   - A prerelease has its own section, `## [X.Y.ZrcN]`. For the final version, merge the entries of every prerelease section of that version (`aN`, `bN`, `rcN`) into `## [X.Y.Z]` and remove those sections, so the final section carries all entries since the last final release. **Prepare release** and `tests/test_repository_files.py` stop when a prerelease section of the final version remains.
 5. Run the checks from [AGENTS.md](AGENTS.md). `tests/test_repository_files.py` fails when `CHANGELOG.md` has no entries for the new version.
 6. Open a pull request to `main` titled `chore: prepare X.Y.Z release`, and squash-merge it after the required checks pass.
 7. Run **Actions → Prepare release → Run workflow** on `main` (or `gh workflow run release.yml --ref main`). On any other branch the workflow skips its jobs. On `main` it:
@@ -61,4 +61,4 @@ Use **Re-run failed jobs** on the workflow run. It keeps the packages that the r
 - **`publish` fails.** Look at the [files on PyPI](https://pypi.org/project/juart-cli/#files) first. A file on PyPI cannot be replaced, and the workflow does not set `skip-existing`.
   - No file of this version is on PyPI: re-run the failed jobs.
   - Some files are on PyPI: re-run the failed jobs, which uploads the same files again. If PyPI rejects them, release the next patch version to publish a complete set.
-- **`assets` fails.** The PyPI upload is complete. Re-run the failed job: it downloads the packages that this run built, writes `SHA256SUMS` again and replaces assets that were already attached (`gh release upload --clobber`). The built packages stay available to the run for 14 days.
+- **`assets` fails.** The PyPI upload is complete. Re-run the failed job: it downloads the packages that this run built, writes `SHA256SUMS` again and uploads the assets that are missing. An attached asset with the same name, size and SHA-256 digest stays in place; an incomplete or different one is replaced. The built packages stay available to the run for 14 days.

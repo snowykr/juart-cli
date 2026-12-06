@@ -64,4 +64,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/* --clobber
+        run: |
+          # An asset that is already attached and identical stays in place, so a re-run
+          # uploads only what is missing. --clobber replaces only an asset whose name
+          # matches but whose upload is incomplete or whose content differs.
+          attached="$(gh api "repos/$GH_REPO/releases/tags/$TAG" \
+            --jq '.assets[] | select(.state == "uploaded") | [.name, (.size | tostring), (.digest // "")] | @tsv')"
+          for file in dist/*; do
+            name="$(basename "$file")"
+            size="$(stat --format=%s "$file")"
+            digest="sha256:$(sha256sum "$file" | cut -d " " -f 1)"
+            if printf '%s\n' "$attached" | grep -Fxq "$(printf '%s\t%s\t%s' "$name" "$size" "$digest")"; then
+              echo "$name is already attached with the same content."
+              continue
+            fi
+            gh release upload "$TAG" "$file" --clobber
+          done

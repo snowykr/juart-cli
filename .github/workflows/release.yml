@@ -48,6 +48,14 @@ jobs:
             echo "$existing"
             exit 1
           fi
+          version="${TAG#v}"
+          # The final section carries every entry since the last final release, so no
+          # prerelease section of the same version may remain beside it.
+          if [[ "$PRERELEASE" != "true" ]] &&
+            grep -Eq "^## \[${version//./\\.}(a|b|rc)[0-9]+\]" CHANGELOG.md; then
+            echo "CHANGELOG.md still has a prerelease section of $version; merge its entries into ## [$version]."
+            exit 1
+          fi
           notes="$RUNNER_TEMP/release-notes.md"
           awk -v heading="## [${TAG#v}]" '
             index($0, heading) == 1 { found = 1; next }
