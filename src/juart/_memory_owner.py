@@ -813,6 +813,11 @@ def assert_hardware_clear() -> None:
         lease.close()
 
 
+# Another juart process (or its tool) holds the lease and may still own the record; it
+# stays in place and keeps blocking hardware access until then.
+_HELD = "Another juart process holds the hardware; its memory operation record remains."
+
+
 def reconcile() -> str | None:
     """Explicit recovery only; a free lease alone does not erase process evidence."""
     path = _state_path()
@@ -825,9 +830,21 @@ def reconcile() -> str | None:
         if sys.platform == "darwin" and record["platform"] == "darwin":
             return _reconcile_darwin(path)
         raise _error("Memory recovery requires the original native platform.")
-    path, lease = _reserve(path)
+    path = _directory(path)
+    # A session that owns nothing has nothing to recover, whoever holds the lease.
+    if _read(path) is None:
+        return None
+    try:
+        lease = _Lease(path.with_suffix(path.suffix + ".lock"))
+    except OSError as exc:
+        # flock reports a held lease as EWOULDBLOCK, CreateFileW as ERROR_SHARING_VIOLATION.
+        if isinstance(exc, BlockingIOError) or getattr(exc, "winerror", None) == 32:
+            return _HELD
+        raise _error("Hardware is in use or its lease cannot be acquired.") from exc
     job = None
     try:
+        # The record read above may have been finished or replaced before the lease was
+        # granted; only one read under the lease is evidence.
         record = _read(path)
         if record is None:
             return None
@@ -861,9 +878,7 @@ def _reconcile_darwin(path: Path) -> str | None:
     try:
         lease = _Lease(path.with_suffix(path.suffix + ".lock"))
     except BlockingIOError:
-        # Another juart process (or its tool) holds the lease and may still own this
-        # record; it stays in place and keeps blocking hardware access until then.
-        return "Another juart process holds the hardware; its memory operation record remains."
+        return _HELD
     except OSError as exc:
         raise _error("Hardware is in use or its lease cannot be acquired.") from exc
     try:
