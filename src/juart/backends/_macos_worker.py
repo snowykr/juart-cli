@@ -101,23 +101,46 @@ class NativeEngine:
         self.usb, self.jtag, self.atlantic = usb, jtag, atlantic
         self.transport = None
 
-    def enumerate(self, deadline):
+    def _present(self, deadline):
+        """Every enumerated cable, including the unsupported USB-Blaster II."""
         descriptors = self.usb.enumerate_cables(deadline=deadline)
         identities = [cable_id(item) for item in descriptors]
         if len(set(identities)) != len(identities):
             raise TransportError("Duplicate physical cable tuples in discovery.", code="target")
-        return [item for item in descriptors if item.pid in self.usb.UsbBlaster._PIDS]
+        return descriptors
+
+    def enumerate(self, deadline):
+        return [item for item in self._present(deadline) if item.pid in self.usb.UsbBlaster._PIDS]
+
+    def _select_cable(self, target, deadline):
+        present = self._present(deadline)
+        cables = [item for item in present if item.pid in self.usb.UsbBlaster._PIDS]
+        if target.cable is not None:
+            for item in cables:
+                if cable_id(item) == target.cable:
+                    return item
+            raise TransportError(
+                f"Cable {target.cable} is not connected; "
+                "run --list-cables and select a current ID.",
+                code="target",
+            )
+        if not cables:
+            message = "No JTAG cable found."
+            if any(item.pid in self.usb._UNSUPPORTED_PIDS for item in present):
+                message += (
+                    " A USB-Blaster II was detected; the macOS driver supports "
+                    "USB-Blaster (I) only."
+                )
+            raise TransportError(message, code="target")
+        if len(cables) > 1:
+            listing = ", ".join(cable_id(item) for item in cables)
+            raise TransportError(
+                f"Several JTAG cables found: {listing}. Select one with --cable.", code="target"
+            )
+        return cables[0]
 
     def open(self, target, deadline):
-        descriptors = self.enumerate(deadline)
-        matches = [
-            item for item in descriptors if target.cable is None or cable_id(item) == target.cable
-        ]
-        if len(matches) != 1:
-            raise TransportError(
-                "No unique current cable; use --list-cables and select its exact ID.", code="target"
-            )
-        selected = matches[0]
+        selected = self._select_cable(target, deadline)
         self.transport = self.usb.UsbBlaster(_resolved=selected, deadline=deadline)
         chain = self.jtag.JtagChain(self.transport)
         count = len(chain.devices)
@@ -136,9 +159,9 @@ class NativeEngine:
         # design without SLD nodes) and holds no UART. Every other scan failure
         # stays fatal: an unreadable hub could hide a second UART, and the one
         # that was read would then be selected as if it were unique.
-        selected = range(1, count + 1) if target.device is None else (target.device,)
-        candidates = []
-        for device in selected:
+        scanned = range(1, count + 1) if target.device is None else (target.device,)
+        found = []
+        for device in scanned:
             if time.monotonic() >= deadline:
                 raise TransportError("UART discovery timed out.", code="timeout")
             try:
@@ -165,11 +188,31 @@ class NativeEngine:
                         code="target",
                     )
                 ids.add(node.instance_nr)
-                if target.instance is None or target.instance == node.instance_nr:
-                    candidates.append(node)
-        if len(candidates) != 1:
+                found.append(node)
+        cable = cable_id(self.transport.descriptor)
+        listing = ", ".join(
+            f"device {node.device_nr} instance {node.instance_nr}" for node in found
+        )
+        candidates = [
+            node for node in found if target.instance is None or target.instance == node.instance_nr
+        ]
+        if not found:
+            where = cable if target.device is None else f"{cable} device {target.device}"
             raise TransportError(
-                "No unique current UART; select --device and runtime --instance.", code="target"
+                f"No JTAG UART found on {where}; is the FPGA programmed with a design "
+                "that contains a JTAG UART?",
+                code="target",
+            )
+        if not candidates:
+            raise TransportError(
+                f"No JTAG UART with --instance {target.instance} on {cable}; found: {listing}. "
+                "Select one with --device and --instance.",
+                code="target",
+            )
+        if len(candidates) > 1:
+            raise TransportError(
+                f"Several JTAG UARTs found: {listing}. Select one with --device and --instance.",
+                code="target",
             )
         node = candidates[0]
         link = self.atlantic.AtlanticLink(chain, node)

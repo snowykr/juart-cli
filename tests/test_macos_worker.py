@@ -329,6 +329,68 @@ def test_auto_selection_still_refuses_two_uarts(monkeypatch):
     assert error.value.code == "target"
 
 
+def test_cable_selection_messages_name_the_cause_and_the_candidates(native):
+    usb.UsbBlaster.__new__ = lambda cls, **kwargs: pytest.fail("opened a cable")
+    first = native.descriptors[0]
+    stale = CABLE.replace(":1:2:", ":1:3:")
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(stale, 1, 7), time.monotonic() + 1)
+    assert str(error.value) == (
+        f"Cable {stale} is not connected; run --list-cables and select a current ID."
+    )
+    native.descriptors.append(SimpleNamespace(pid=0x6002, bus=1, address=3, serial=""))
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == (
+        f"Several JTAG cables found: {CABLE}, usbblaster:6002:1:3:-. Select one with --cable."
+    )
+    native.descriptors[:] = []
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == "No JTAG cable found."
+    assert error.value.code == "target"
+    native.descriptors[:] = [first]
+    with pytest.raises(pytest.fail.Exception, match="opened a cable"):
+        native.engine.open(Target(), time.monotonic() + 1)
+
+
+@pytest.mark.parametrize("pid", [0x6010, 0x6810])
+def test_usb_blaster_ii_is_reported_as_detected_but_unsupported(native, pid):
+    native.descriptors[:] = [SimpleNamespace(pid=pid, bus=1, address=4, serial="II")]
+    assert native.engine.enumerate(time.monotonic() + 1) == []
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == (
+        "No JTAG cable found. A USB-Blaster II was detected; "
+        "the macOS driver supports USB-Blaster (I) only."
+    )
+
+
+def test_uart_selection_messages_name_the_cause_and_the_candidates(native):
+    native.records[2] = [replace(native.node, device_nr=2, instance_nr=0)]
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == (
+        "Several JTAG UARTs found: device 1 instance 7, device 2 instance 0. "
+        "Select one with --device and --instance."
+    )
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(CABLE, 2, 7), time.monotonic() + 1)
+    assert str(error.value) == (
+        f"No JTAG UART with --instance 7 on {CABLE}; found: device 2 instance 0. "
+        "Select one with --device and --instance."
+    )
+    native.records[1] = native.records[2] = []
+    question = "is the FPGA programmed with a design that contains a JTAG UART?"
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(), time.monotonic() + 1)
+    assert str(error.value) == f"No JTAG UART found on {CABLE}; {question}"
+    with pytest.raises(TransportError) as error:
+        native.engine.open(Target(CABLE, 2, None), time.monotonic() + 1)
+    assert str(error.value) == f"No JTAG UART found on {CABLE} device 2; {question}"
+    assert error.value.code == "target"
+
+
 def test_stale_identity_and_duplicate_full_tuples_fail(native):
     with pytest.raises(TransportError):
         native.engine.open(Target(CABLE.replace(":1:2:", ":1:3:"), 1, 7), time.monotonic() + 1)
