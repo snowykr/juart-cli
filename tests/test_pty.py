@@ -275,8 +275,10 @@ def test_log_keeps_recording_across_shell_ctrl_c(tmp_path):
         juart.close()
 
 
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
-def test_termination_signal_restores_terminal_and_finishes_log(tmp_path, signum):
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_termination_signal_restores_terminal_and_finishes_log(tmp_path, name):
+    # Looked up here: Windows has no SIGHUP, and this module is still collected there.
+    signum = getattr(signal, name)
     log = tmp_path / "session.jsonl"
     juart = _Juart(tmp_path)
     try:
