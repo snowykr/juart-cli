@@ -1,10 +1,14 @@
 """Observable session behavior with bounded, explicitly injected transport fakes."""
 
 import asyncio
+import errno
+import os
 from collections import deque
 
 import pytest
 
+from juart import cli
+from juart import logging as logging_module
 from juart import memory as memory_module
 from juart import session as session_module
 from juart.backends import quartus
@@ -1676,3 +1680,95 @@ async def test_backend_timeout_message_arrives_before_the_session_deadline(
     assert ("ERROR", expected) in state_codes(logger)
     await session.disconnect()
     assert session.state == "DISCONNECTED"
+
+
+@pytest.fixture
+async def real_log(tmp_path):
+    # The CLI's own wiring: logger diagnostics and command results share one sink.
+    session = cli.create_session(FakeTransport(), Target(), None, concurrent_io=False)
+    messages = []
+    session.notify = messages.append
+    yield session, messages, tmp_path
+    await session.shutdown()
+
+
+async def test_log_start_confirms_the_resolved_path_and_stop_reports_once(real_log, monkeypatch):
+    session, messages, tmp_path = real_log
+    monkeypatch.chdir(tmp_path)
+    assert (await session.execute(":log start relative.jsonl")).ok
+    shown = os.path.abspath("relative.jsonl")
+    assert os.path.isabs(shown) and os.path.samefile(shown, tmp_path / "relative.jsonl")
+    assert messages == [f"Logging to {shown}."]
+    assert session.logger.active
+    assert (await session.execute(":log stop")).ok
+    assert messages[1:] == ["Log stopped: last sequence 1, unwritten 0."]
+    assert (tmp_path / "relative.jsonl").read_text(encoding="utf-8").count("log_started") == 1
+
+
+async def test_log_start_expands_the_home_directory(real_log, monkeypatch):
+    session, messages, tmp_path = real_log
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert (await session.execute(":log start ~/home.jsonl")).ok
+    assert messages == [f"Logging to {tmp_path / 'home.jsonl'}."]
+    assert (await session.execute(":log stop")).ok
+    assert (tmp_path / "home.jsonl").is_file()
+
+
+async def test_log_start_failure_is_one_clean_notice_and_quit_adds_none(real_log):
+    session, messages, tmp_path = real_log
+    path = tmp_path / "existing.jsonl"
+    path.write_text("kept\n", encoding="utf-8")
+    assert not (await session.execute(f':log start "{path}"')).ok
+    expected = FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+    assert messages == [f"Log command failed: {expected}"]
+    assert path.read_text(encoding="utf-8") == "kept\n"
+    await session.shutdown()
+    assert messages[1:] == ["Already disconnected.", "Discarded 0 pending byte(s)."]
+
+
+async def test_log_stop_while_idle_says_logging_is_not_active(real_log):
+    session, messages, tmp_path = real_log
+    assert (await session.execute(":log stop")).ok
+    assert messages == ["Logging is not active."]
+
+
+async def test_log_failure_while_running_is_reported_once_then_stop_is_idle(real_log):
+    session, messages, tmp_path = real_log
+    await session.execute(f':log start "{tmp_path / "broken.jsonl"}"')
+    del messages[:]
+    session.logger.emit("shell", command="never logged")
+    assert messages == ["invalid log record: unsupported log event; last_written=0"]
+    assert (await session.execute(":log stop")).ok
+    await session.shutdown()
+    assert messages[1:] == [
+        "Logging is not active.",
+        "Already disconnected.",
+        "Discarded 0 pending byte(s).",
+    ]
+
+
+@pytest.mark.parametrize("action", ["stop", "quit"])
+async def test_log_stop_failure_is_one_notice_with_the_reason(real_log, monkeypatch, action):
+    session, messages, tmp_path = real_log
+    worker = tmp_path / "stalled_worker.py"
+    worker.write_text(
+        "import json, sys, time\n"
+        "open(sys.argv[1], 'x').close()\n"
+        "print(json.dumps({'kind': 'ready'}), flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(logging_module, "_WORKER_PATH", worker)
+    session.logger._timeout = 0.25
+    await session.execute(f':log start "{tmp_path / "stalled.jsonl"}"')
+    del messages[:]
+    if action == "stop":
+        assert not (await session.execute(":log stop")).ok
+    else:
+        await session.shutdown()
+    report = "Log stopped: last sequence 0, unwritten 1. Error: log shutdown timed out."
+    lifecycle = (
+        [] if action == "stop" else ["Already disconnected.", "Discarded 0 pending byte(s)."]
+    )
+    assert messages == [*lifecycle, report]

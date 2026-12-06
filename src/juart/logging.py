@@ -127,7 +127,9 @@ class JsonLogger:
                     if reply.get("kind") == "startup_error":
                         if reply.get("invalid"):
                             raise ValueError(reply["message"])
-                        raise OSError(reply.get("errno"), reply["message"], str(path))
+                        if reply.get("errno") is None:
+                            raise OSError(reply["message"])
+                        raise OSError(reply["errno"], reply["message"], str(path))
                     if reply.get("kind") != "ready":
                         raise OSError("invalid log worker startup acknowledgement")
             except (OSError, ValueError, TimeoutError) as exc:

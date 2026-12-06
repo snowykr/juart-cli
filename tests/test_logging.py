@@ -1,6 +1,7 @@
 """Filesystem isolation and structured-record contracts, without UART hardware."""
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -52,6 +53,19 @@ async def test_exclusive_creation_preserves_existing_file(tmp_path):
     assert errors and "last_written=0" in errors[-1]
     assert (await logger.stop())["unwritten"] == 0
     assert logger._process is None
+
+
+async def test_startup_error_names_errno_and_path_once(tmp_path):
+    path = tmp_path / "existing.jsonl"
+    path.write_text("", encoding="utf-8")
+    logger = JsonLogger()
+    with pytest.raises(FileExistsError) as raised:
+        await logger.start(path)
+    expected = FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+    assert str(raised.value) == str(expected)
+    assert raised.value.filename == str(path)
+    assert logger.error == f"log startup failed: {expected}"
+    await logger.stop()
 
 
 @pytest.mark.parametrize("kind", ["missing_parent", "directory", "empty", "nul"])

@@ -20,7 +20,8 @@ def run(path, source, replies, *, opener=open):
             replies,
             kind="startup_error",
             errno=getattr(exc, "errno", None),
-            message=str(exc),
+            # The parent rebuilds the exception; str(exc) would repeat errno and path.
+            message=getattr(exc, "strerror", None) or str(exc),
             invalid=isinstance(exc, ValueError),
         )
         return 1

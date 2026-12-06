@@ -248,3 +248,18 @@ def test_module_entry_point_rejects_noninteractive_input():
     )
     assert result.returncode == 2
     assert "interactive terminal" in result.stderr
+
+
+async def test_session_logger_diagnostics_reach_the_session_or_stderr(capsys):
+    from juart.backends.base import Target
+
+    session = cli.create_session(object(), Target(), None, concurrent_io=True)
+    assert session.concurrent_io and session.memory is None
+    report = session.logger._on_error
+    report("log write failed")
+    assert capsys.readouterr().err == "juart: log write failed\n"
+    messages = []
+    session.notify = messages.append
+    report("log write failed")
+    assert messages == ["log write failed"]
+    assert capsys.readouterr().err == ""

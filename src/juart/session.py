@@ -1,6 +1,7 @@
 """Session/editor state and bounded, serialized byte transport orchestration."""
 
 import asyncio
+import os
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -97,6 +98,7 @@ class Session:
         self._send_kind: str | None = None
         self._stop_io = False
         self._owns_transport = False
+        self._log_reporting = 0
         self._generation = 0
         self._history_position = 0
         self._history_draft = ""
@@ -153,6 +155,48 @@ class Session:
             },
             **fields,
         )
+
+    def log_error(self, message: str) -> None:
+        """Show a diagnostic the logger raised on its own (its ``on_error`` hook)."""
+        # A :log command or shutdown in progress reports the same failure itself.
+        if not self._log_reporting:
+            self._notice(message)
+
+    async def _reported(self, logger_call):
+        self._log_reporting += 1
+        try:
+            return await logger_call
+        finally:
+            self._log_reporting -= 1
+
+    @staticmethod
+    def _log_stopped(report: dict) -> str:
+        message = (
+            f"Log stopped: last sequence {report.get('last_written', 0)}, "
+            f"unwritten {report.get('unwritten', 0)}."
+        )
+        if report.get("error"):
+            message += f" Error: {report['error']}."
+        return message
+
+    async def _start_log(self, path: str) -> None:
+        path = os.path.expanduser(path)
+        if not self.logger.active:
+            # Settle a log that failed earlier, outside the window that hides
+            # this command's own diagnostics.
+            await self.logger.stop()
+        await self._reported(self.logger.start(path))
+        self._log("state", state=self.state, code="log_started")
+        self._notice(f"Logging to {os.path.abspath(path)}.")
+
+    async def _stop_log(self) -> CommandResult:
+        if not self.logger.active:
+            await self.logger.stop()
+            self._notice("Logging is not active.")
+            return CommandResult()
+        report = await self._reported(self.logger.stop())
+        self._notice(self._log_stopped(report))
+        return CommandResult(ok=not (report.get("error") or report.get("unwritten")))
 
     def _state(self, state: str, code: str) -> None:
         self.state = state
@@ -344,12 +388,13 @@ class Session:
         self._notice(f"Discarded {discarded} pending byte(s).")
         if self.logger is not None:
             try:
-                report = await self.logger.stop()
-                if report.get("unwritten") or report.get("error"):
-                    self._notice(
-                        f"Log stopped: last sequence {report.get('last_written', 0)}, "
-                        f"unwritten {report.get('unwritten', 0)}."
-                    )
+                # A log that already failed or never started was reported then.
+                active = self.logger.active
+                report = await (
+                    self._reported(self.logger.stop()) if active else self.logger.stop()
+                )
+                if active and (report.get("unwritten") or report.get("error")):
+                    self._notice(self._log_stopped(report))
             except Exception as error:
                 self._error(f"Log shutdown failed: {error}")
         self._changed()
@@ -846,16 +891,9 @@ class Session:
                 if self.logger is None:
                     return self._error("Logging is unavailable.")
                 if action == "start":
-                    await self.logger.start(path)
-                    self._log("state", state=self.state, code="log_started")
+                    await self._start_log(path)
                 else:
-                    report = await self.logger.stop()
-                    self._notice(
-                        f"Log stopped: last sequence {report.get('last_written', 0)}, "
-                        f"unwritten {report.get('unwritten', 0)}."
-                    )
-                    if report.get("error") or report.get("unwritten"):
-                        result = CommandResult(ok=False)
+                    result = await self._stop_log()
             except (OSError, ValueError) as error:
                 return self._error(f"Log command failed: {error}")
         if result.ok and history_allowed(parsed):

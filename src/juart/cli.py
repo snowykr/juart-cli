@@ -68,6 +68,27 @@ def resolve_driver(driver: str, system: str | None = None) -> str:
     return expected
 
 
+def create_session(transport, target, memory, *, concurrent_io: bool):
+    """Build a session whose logger reports its own failures as session notices."""
+    from juart.logging import JsonLogger
+    from juart.session import Session
+
+    def log_error(message: str) -> None:
+        if session.notify is None:
+            print(f"juart: {message}", file=sys.stderr)
+        else:
+            session.log_error(message)
+
+    session = Session(
+        transport,
+        target,
+        logger=JsonLogger(on_error=log_error),
+        memory=memory,
+        concurrent_io=concurrent_io,
+    )
+    return session
+
+
 async def run(args: argparse.Namespace) -> int:
     if args.copy_examples is not None:
         source = (Path(__file__).resolve().parent / "examples").resolve()
@@ -116,28 +137,16 @@ async def run(args: argparse.Namespace) -> int:
         )
         return 2
 
-    from juart.logging import JsonLogger
     from juart.memory import MacOSMemory, QuartusMemory
-    from juart.session import Session
     from juart.terminal import run_terminal
 
     transport = (
         macos.MacOSTransport() if driver == "macos" else quartus.QuartusTransport(args.quartus_root)
     )
-
-    def log_error(message: str) -> None:
-        if session.notify is not None:
-            session.notify(message)
-        else:
-            print(f"juart: {message}", file=sys.stderr)
-        if session.on_change is not None:
-            session.on_change()
-
-    session = Session(
+    session = create_session(
         transport,
         Target(args.cable, args.device, args.instance),
-        logger=JsonLogger(on_error=log_error),
-        memory=(
+        (
             MacOSMemory(args.hdl_dir)
             if driver == "macos"
             else QuartusMemory(args.quartus_root, args.hdl_dir)
