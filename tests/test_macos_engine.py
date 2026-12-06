@@ -793,6 +793,11 @@ class TapTransport:
         self.calls = []
         self.edges = []
         self.byte_headers = []
+        self.deadlines = []
+        self.released = False
+
+    def set_deadline(self, deadline):
+        self.deadlines.append(deadline)
 
     @staticmethod
     def unpack(value, width):
@@ -845,6 +850,8 @@ class TapTransport:
         reply = bytearray()
         index = 0
         while index < len(commands):
+            if self.released:
+                raise AssertionError("no command may follow the release of the outputs")
             command = commands[index]
             index += 1
             if command & 0x80:
@@ -863,8 +870,14 @@ class TapTransport:
                     if command & 0x40:
                         reply.append(captured)
             else:
-                if command & 0x2C != 0x2C:
+                if command & 0x0C != 0x0C:
                     raise AssertionError("programming pins must remain deasserted")
+                if not command & 0x20:
+                    # Outputs disabled: only as a byte that changes no other level.
+                    if command != 0x0C or self.tck or self.tms:
+                        raise AssertionError("the release byte must keep TCK, TMS and TDI low")
+                    self.released = True
+                    continue
                 high = command & 1
                 rising = high and not self.tck
                 self.tms = (command >> 1) & 1
@@ -1584,3 +1597,145 @@ def test_batched_write_validates_before_any_command():
     with pytest.raises(ValueError):
         chain.dr_write_many(1, 8, [1, 256])
     assert len(transport.calls) == count
+
+
+def _released_after(last):
+    transport = TapTransport([0x02B050DD, 0x031820DD])
+    chain = jtag.JtagChain(transport)
+    if last != "open":
+        chain.ir_scan(2, 0x0C)
+    if last == "dr_scan":
+        transport.data[1] = (13, 0x1A65)
+        assert chain.dr_scan(2, 13, 0x1234) == 0x1A65
+    elif last == "dr_write_many":
+        assert chain.dr_write_many(2, 32, list(range(5))) == 5
+    return transport
+
+
+def test_release_byte_is_the_idle_level_with_only_the_output_enable_cleared():
+    assert jtag.JtagChain._BASE == 0x2C
+    assert jtag._RELEASE == b"\x0c" == bytes([jtag.JtagChain._BASE & ~0x20])
+
+
+@pytest.mark.parametrize("last", ["open", "ir_scan", "dr_scan", "dr_write_many"])
+def test_release_sends_one_final_byte_and_no_tck_edge(monkeypatch, last):
+    clock = use_clock(monkeypatch)
+    clock.now = 50.0
+    transport = _released_after(last)
+    # Every completed operation leaves the TAP in RUN-TEST/IDLE with TCK and TMS low.
+    assert (transport.state, transport.tck, transport.tms) == ("idle", 0, 0)
+    calls, edges, scans = len(transport.calls), len(transport.edges), len(transport.scans)
+    instructions = list(transport.instructions)
+    assert jtag.release(transport) is None
+    assert transport.calls[calls:] == [(b"\x0c", 0)]
+    assert transport.released
+    # No clock edge: the TAP, its instructions and the design's SLD state stay as they were.
+    assert len(transport.edges) == edges and len(transport.scans) == scans
+    assert (transport.state, transport.tck, transport.tms) == ("idle", 0, 0)
+    assert transport.instructions == instructions
+    assert transport.deadlines == [50.0 + jtag.RELEASE_TIMEOUT] and jtag.RELEASE_TIMEOUT == 0.1
+
+
+def test_release_leaves_a_tap_parked_in_shift_ir_where_it_is():
+    transport = TapTransport([0x02B050DD], [170], [1])
+    with pytest.raises(jtag.JtagError, match="within 160"):
+        jtag.JtagChain(transport)
+    assert (transport.state, transport.tck, transport.tms) == ("shift_ir", 0, 0)
+    edges = len(transport.edges)
+    jtag.release(transport)
+    # Leaving SHIFT-IR passes UPDATE-IR, which an unverified chain must never reach.
+    assert transport.calls[-1] == (b"\x0c", 0) and transport.released
+    assert transport.state == "shift_ir" and len(transport.edges) == edges
+    assert transport.instructions == [None]
+
+
+def test_simulator_rejects_any_other_release_or_a_command_after_it():
+    for byte in (0x00, 0x04, 0x08, 0x0D, 0x0E, 0x1C, 0x4C):
+        transport = _released_after("ir_scan")
+        with pytest.raises(AssertionError):
+            transport.exchange(bytes([byte]), 1 if byte & 0x40 else 0)
+    transport = _released_after("ir_scan")
+    jtag.release(transport)
+    with pytest.raises(AssertionError, match="no command may follow"):
+        transport.exchange(b"\x2c", 0)
+
+
+@pytest.mark.parametrize("failing", ["set_deadline", "exchange"])
+def test_release_failure_is_never_raised(failing):
+    transport = _released_after("ir_scan")
+
+    def fail(*args):
+        raise usb.CableError(-4, "Cannot write cable: device disconnected", "connection")
+
+    setattr(transport, failing, fail)
+    assert jtag.release(transport) is None
+    assert not transport.released
+
+
+def _record_writes(fake):
+    write = fake.ftdi_write_data
+
+    def recorded(ctx, buffer, size):
+        fake.events.append(("write", bytes(buffer[:size])))
+        return write(ctx, buffer, size)
+
+    fake.ftdi_write_data = recorded
+
+
+def test_release_writes_its_byte_before_the_device_is_closed(monkeypatch, open_cable):
+    cable, fake = open_cable()
+    clock = use_clock(monkeypatch)
+    clock.now = 20.0
+    _record_writes(fake)
+    # The deadline of the last operation has passed; the release has its own.
+    cable.set_deadline(10.0)
+    before = len(fake.events)
+    jtag.release(cable)
+    assert bytes(fake.writes) == b"\x0c"
+    assert fake.io_calls == [("write", 1, 100)]
+    assert cable._opened and fake.events[before:] == [("write", b"\x0c")]
+    cable.close()
+    assert fake.events[before:] == [("write", b"\x0c"), "close", "free"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="source cable flock is POSIX-only")
+@pytest.mark.parametrize("returned", [-1, 2])
+def test_failed_release_write_closes_the_device_once_and_raises_nothing(
+    monkeypatch, tmp_path, open_cable, returned
+):
+    monkeypatch.setattr(usb.tempfile, "gettempdir", lambda: str(tmp_path))
+    cable, fake = open_cable(lock=True)
+    lock = cable._lock_fd
+    calls = []
+    fake.ftdi_write_data = lambda *args: calls.append(args[2]) or returned
+    assert jtag.release(cable) is None
+    # One attempt of the one byte; the failure path sends nothing more.
+    assert calls == [1]
+    assert not cable._opened and cable._lock_fd is None
+    with pytest.raises(OSError):
+        os.fstat(lock)
+    cable.close()
+    fake.ftdi_usb_close.assert_called_once()
+    fake.ftdi_free.assert_called_once()
+
+
+def test_stalled_release_write_ends_within_its_own_deadline(monkeypatch, open_cable):
+    cable, fake = open_cable()
+    clock = use_clock(monkeypatch)
+    clock.now = 20.0
+    fake.write_plan = [0] * 1000
+    fake.tick = lambda: setattr(clock, "now", clock.now + 0.01)
+    cable.set_deadline(3600.0)
+    assert jtag.release(cable) is None
+    assert clock.now - 20.0 == pytest.approx(jtag.RELEASE_TIMEOUT, abs=0.02)
+    assert not fake.writes and not cable._opened
+    assert all(timeout <= 100 for _, _, timeout in fake.io_calls)
+    fake.ftdi_usb_close.assert_called_once()
+
+
+def test_release_of_a_closed_cable_issues_no_io(open_cable):
+    cable, fake = open_cable()
+    cable.close()
+    assert jtag.release(cable) is None
+    assert not fake.io_calls and not fake.writes
+    fake.ftdi_usb_close.assert_called_once()

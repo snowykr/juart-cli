@@ -23,6 +23,11 @@ instruction registers are accepted. Device numbers start at one, nearest TDO.
 No programming instructions are issued by discovery.
 """
 
+import time
+
+# Seconds allowed for the final write of a cooperative close.
+RELEASE_TIMEOUT = 0.1
+
 
 class JtagError(OSError):
     """The connected chain cannot be scanned safely by this implementation.
@@ -261,3 +266,28 @@ class JtagChain:
         # The first bits clocked in/out belong to the device nearest TDO.
         captured = self._shift(bits + len(self.devices) - 1, value << index, read=True)
         return (captured >> index) & ((1 << bits) - 1)
+
+
+# The level every completed scan ends on, with only the output-enable bit cleared.
+_RELEASE = bytes([JtagChain._BASE & ~0x20])
+
+
+def release(transport):
+    """Stop driving the cable's outputs before a cooperative close; best effort.
+
+    Every completed scan leaves the TAP in RUN-TEST/IDLE with TCK and TMS low. The
+    one byte sent here keeps those levels and nCE/nCS deasserted and clears only
+    the output enable: no TCK edge occurs, so the TAP, its instruction and the
+    design's SLD state stay as the last scan left them. A TAP that a failed IR
+    measurement parked in SHIFT-IR stays there too, as every way out of it passes
+    UPDATE-IR.
+
+    The write has its own short deadline, because the deadline of the last
+    operation may have passed. A cable that is closed already, or that fails this
+    write, raises nothing here: the caller closes the device next.
+    """
+    try:
+        transport.set_deadline(time.monotonic() + RELEASE_TIMEOUT)
+        transport.exchange(_RELEASE, 0)
+    except Exception:
+        pass

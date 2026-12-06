@@ -217,6 +217,9 @@ class Native:
     def close(self) -> None:
         transport, self._transport, self._chain, self._hardware = self._transport, None, None, None
         if transport is not None:
+            from . import _macos_jtag as jtag
+
+            jtag.release(transport)
             transport.close()
 
     def _chain_for(self, hardware: str):

@@ -274,6 +274,8 @@ class NativeEngine:
 
     def close(self):
         if self.transport is not None:
+            # Not part of UsbBlaster.close(), which also ends a failed link.
+            self.jtag.release(self.transport)
             self.transport.close()
             self.transport = None
 
