@@ -115,7 +115,7 @@ uv run juart --driver macos
 
 기본 `--driver auto`는 Darwin에서 `macos`, 지원하는 Windows/Linux에서 `quartus`를 선택합니다. 호환되지 않는 드라이버를 명시하면 오류로 종료하며 다른 드라이버로 대체하지 않습니다. `--list-drivers`는 탭으로 구분한 `quartus`와 `macos` 두 행을 출력하며, 파일·플랫폼 메타데이터만 확인하고 라이브러리를 로드하거나 USB를 스캔하지 않습니다. `auto`는 선택 규칙이지 별도 드라이버 행이 아닙니다. macOS에서 명시한 `--quartus-root`는 하드웨어 접근 전에 거부하며, 환경의 `QUARTUS_ROOTDIR`는 무시합니다. 메모리 명령(`:mset`/`:memeset`, `:mget`/`:memget`)은 macOS에서도 Quartus 없이 네이티브로 동작합니다([메모리 읽기/쓰기](#메모리-읽기쓰기) 참고).
 
-macOS `--cable`에는 현재 `--list-cables`가 출력한 정확한 `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` 식별자를 사용합니다. PID는 4자리 16진수, bus/address는 10진수, serial은 UTF-8 바이트의 16진수(없으면 `-`)입니다. 재연결하면 bus/address가 달라질 수 있으며, 오래된 식별자로 다른 케이블에 자동 연결하지 않습니다. `--device`는 양수이며 TDO에 가장 가까운 디바이스가 `1`입니다. `--instance`는 실제 탐색된 런타임 ID `0`–`255`로, HDL 요청 ID·허브 주소·목록 인덱스가 아닙니다. 생략한 선택자는 지원 대상이 유일할 때만 결정하며, 불완전한 스캔·모호성·중첩 계층·중복 런타임 ID는 거부합니다.
+macOS `--cable`에는 현재 `--list-cables`가 출력한 정확한 `usbblaster:<pid4hex>:<bus>:<address>:<serialUTF8hex-or-dash>` 식별자를 사용합니다. PID는 4자리 16진수, bus/address는 10진수, serial은 UTF-8 바이트의 16진수(없으면 `-`)입니다. 재연결하면 bus/address가 달라질 수 있으며, 오래된 식별자로 다른 케이블에 자동 연결하지 않습니다. `--device`는 양수이며 TDO에 가장 가까운 디바이스가 `1`입니다. `--instance`는 실제 탐색된 런타임 ID `0`–`255`로, HDL 요청 ID·허브 주소·목록 인덱스가 아닙니다. 생략한 선택자는 지원 대상이 유일할 때만 결정하며, 불완전한 스캔·모호성·중복 런타임 ID는 거부합니다. 중첩 계층은 지원하지 않습니다.
 
 한 번에 하나의 대상만 선택합니다. 같은 OS 계정·상태 디렉터리의 전역 잠금과 원본 엔진 호환 케이블 잠금을 함께 사용하며, 워커 종료·회수가 확인될 때까지 점유를 유지합니다. 다른 UART를 선택하거나 `:!`로 셸을 열기 전에 `:d`로 해제를 완료하세요. 케이블 잠금은 고정 VID와 PID/bus/address를 기준으로 하며 serial은 선택 메타데이터일 뿐입니다.
 

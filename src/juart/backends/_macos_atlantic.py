@@ -43,6 +43,10 @@ class ProtocolError(Exception):
         self.message = message
 
 
+class NoHubError(ProtocolError):
+    """The device answered the hub query with a blank word: it has no SLD hub."""
+
+
 @dataclass(frozen=True)
 class Node:
     device_nr: int
@@ -94,7 +98,11 @@ def _device_nodes(chain, device_nr, *, strict=False):
     _scan(chain, device_nr, 64, 0, code=-9)
     chain.ir_scan(device_nr, 0x0C)
     hub = _info_word(chain, device_nr)
-    if hub in (0, 0xFFFFFFFF) or ((hub >> 8) & 0x7FF) != ALTERA_MANUFACTURER:
+    if hub in (0, 0xFFFFFFFF):
+        # Nothing drives the hub data register: an unconfigured FPGA or a
+        # design without SLD nodes. Any other malformed word is a failed read.
+        raise NoHubError(-9, "Device {} has no valid Altera SLD hub".format(device_nr))
+    if ((hub >> 8) & 0x7FF) != ALTERA_MANUFACTURER:
         raise ProtocolError(-9, "Device {} has no valid Altera SLD hub".format(device_nr))
     count = (hub >> 19) & 0xFF
     width = hub & 0xFF

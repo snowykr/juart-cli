@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_macos import CABLE, FinitePeer, WorkerHarness
-from test_macos_engine import Clock, FakeFtdi
+from test_macos_engine import Clock, FakeChain, FakeFtdi, node_record
 
 from juart.backends import _macos_atlantic as atlantic
 from juart.backends import _macos_jtag as jtag
@@ -138,36 +138,195 @@ def test_duplicate_runtime_ids_fail_even_with_explicit_selection(native):
         native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
 
 
-def test_incomplete_scan_not_suppressed_when_another_device_matches(native, monkeypatch):
+def test_unreadable_hub_on_another_device_fails_only_the_whole_chain_scan(native, monkeypatch):
+    scanned = []
+
     def scan(chain, device, *, strict):
         assert strict
+        scanned.append(device)
         if device == 2:
             raise atlantic.ProtocolError(-9, "unreadable hub")
         return native.records[1]
 
     monkeypatch.setattr(atlantic, "_device_nodes", scan)
-    with pytest.raises(TransportError, match="Incomplete UART scan"):
-        native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
+    # Without --device the unreadable hub could hide a second UART.
+    with pytest.raises(TransportError, match="Incomplete UART scan at device 2.*--device"):
+        native.engine.open(Target(CABLE, None, 7), time.monotonic() + 1)
+    scanned.clear()
+    _, actual, _ = native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
+    assert actual == Target(CABLE, 1, 7)
+    assert scanned == [1]
 
 
 def test_unsupported_atlantic_version_is_not_silently_skipped(native):
     native.records[2] = [replace(native.node, device_nr=2, version=2)]
     with pytest.raises(TransportError, match="Unsupported Atlantic"):
+        native.engine.open(Target(CABLE, None, 7), time.monotonic() + 1)
+    native.records[1].append(replace(native.node, instance_nr=8, address=2, version=2))
+    with pytest.raises(TransportError, match="Unsupported Atlantic"):
         native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
 
 
-@pytest.mark.parametrize("node_type", [0x01, 0x7F, 0xFF])
-def test_unclassified_record_rejects_even_explicit_visible_uart(native, node_type):
-    native.records[1].append(replace(native.node, address=2, idcode=(node_type << 11) | 0x06E))
-    with pytest.raises(TransportError, match="Unclassified SLD node"):
-        native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
+@pytest.mark.parametrize(
+    "idcode",
+    [(node_type << 11) | 0x06E for node_type in (0x00, 0x01, 0x03, 0x04, 0x08, 0x7F, 0x84, 0xFF)]
+    + [(0x22 << 11) | 0x046, (0x80 << 11) | 0x06F],
+)
+def test_other_sld_nodes_do_not_hide_or_block_the_uart(native, idcode):
+    native.records[1].append(replace(native.node, address=2, idcode=idcode))
+    for target in (Target(CABLE, 1, 7), Target()):
+        _, actual, _ = native.engine.open(target, time.monotonic() + 1)
+        assert actual == Target(CABLE, 1, 7)
 
 
-@pytest.mark.parametrize("node_type", [0x00, 0x03, 0x04, 0x08, 0x84])
-def test_documented_terminal_leaf_does_not_hide_visible_uart(native, node_type):
-    native.records[1].append(replace(native.node, address=2, idcode=(node_type << 11) | 0x06E))
-    _, actual, _ = native.engine.open(Target(CABLE, 1, 7), time.monotonic() + 1)
-    assert actual == Target(CABLE, 1, 7)
+def test_explicit_device_outside_the_chain_is_rejected_before_any_scan(native, monkeypatch):
+    monkeypatch.setattr(atlantic, "_device_nodes", lambda *args, **kwargs: pytest.fail("scanned"))
+    with pytest.raises(TransportError, match="--device 3 is outside the JTAG chain of 2"):
+        native.engine.open(Target(CABLE, 3, 7), time.monotonic() + 1)
+
+
+# Published SLD node records: Nios II debug module, In-System Sources and
+# Probes, and Nios V debug module.
+NIOS2_DEBUG = 0x11104600
+SOURCES_PROBES = 0x00486E00
+NIOSV_DEBUG = 0x08986E00
+BLANK_HUBS = [0, 0xFFFFFFFF]
+
+
+class SldSimulator:
+    """Real SLD scan and Atlantic setup over queued wire vectors."""
+
+    def __init__(self, monkeypatch, devices=1):
+        descriptor = SimpleNamespace(pid=0x6001, bus=1, address=2, serial="fake")
+        transport = SimpleNamespace(
+            descriptor=descriptor, close=lambda: None, set_deadline=lambda deadline: None
+        )
+
+        class Cable:
+            _PIDS = (0x6001, 0x6002, 0x6003)
+
+            def __new__(cls, **kwargs):
+                return transport
+
+        self.chain = FakeChain([0x02B050DD] * devices)
+        monkeypatch.setattr(usb, "enumerate_cables", lambda **kwargs: [descriptor])
+        monkeypatch.setattr(usb, "UsbBlaster", Cable)
+        monkeypatch.setattr(jtag, "JtagChain", lambda cable: self.chain)
+        self.engine = NativeEngine()
+
+    def hub(self, device, records):
+        self.chain.hub(records, device=device)
+
+    def raw_hub(self, device, word):
+        self.chain.expect(device, 64, 0)
+        self.chain.word(device, word)
+
+    def link(self, device, address, records, delay=3):
+        # Setup scans for the UART at this hub address among ``records`` nodes.
+        total = 5 + records.bit_length()
+        select = address << 5
+        self.chain.expect(device, total, select)
+        self.chain.expect(device, 128, 9, 1 << delay)
+        self.chain.expect(device, total, select | 1)
+        self.chain.expect(device, 8 + delay - 1, 0, 0x44 << (delay - 1))
+        self.chain.expect(device, total, select)
+
+    def open(self, target=Target()):
+        _, actual, info = self.engine.open(target, time.monotonic() + 1)
+        assert not self.chain.pending
+        return actual, info
+
+
+@pytest.mark.parametrize("target", [Target(), Target(CABLE, 1, 3)])
+def test_uart_next_to_nios2_debug_node_connects(monkeypatch, target):
+    simulator = SldSimulator(monkeypatch)
+    simulator.hub(1, [NIOS2_DEBUG, node_record(instance=3)])
+    simulator.link(1, 2, 2)
+    actual, info = simulator.open(target)
+    assert actual == Target(CABLE, 1, 3)
+    assert info["node"]["address"] == 2 and info["tx_fifo_size"] == 16
+
+
+@pytest.mark.parametrize("target", [Target(), Target(CABLE, 1, 0)])
+def test_uart_next_to_sources_probes_and_niosv_debug_nodes_connects(monkeypatch, target):
+    simulator = SldSimulator(monkeypatch)
+    simulator.hub(1, [node_record(), SOURCES_PROBES, NIOSV_DEBUG])
+    simulator.link(1, 1, 3)
+    actual, info = simulator.open(target)
+    assert actual == Target(CABLE, 1, 0)
+    assert info["node"]["address"] == 1
+
+
+def test_explicit_device_scans_only_that_device(monkeypatch):
+    # Device 2 queues no vectors: any scan of it fails as an unexpected DR scan.
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=5)])
+    simulator.link(1, 1, 1)
+    actual, _ = simulator.open(Target(CABLE, 1, None))
+    assert actual == Target(CABLE, 1, 5)
+    assert all(call[1] == 1 for call in simulator.chain.calls)
+
+
+@pytest.mark.parametrize("blank", BLANK_HUBS)
+def test_device_without_sld_hub_contributes_no_candidates(monkeypatch, blank):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=5)])
+    simulator.raw_hub(2, blank)
+    simulator.link(1, 1, 1)
+    actual, _ = simulator.open(Target())
+    assert actual == Target(CABLE, 1, 5)
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        (1 << 27) | (0x6F << 8) | 5,  # not an Altera hub
+        (2 << 27) | (0x6E << 8) | 5,  # unsupported hub version
+        (1 << 27) | (0x6E << 8),  # zero instruction width
+    ],
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_corrupt_hub_word_on_a_scanned_device_stays_fatal(monkeypatch, word, explicit):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    if not explicit:
+        simulator.hub(1, [node_record(instance=5)])
+    simulator.raw_hub(2, word)
+    with pytest.raises(TransportError, match="Incomplete UART scan at device 2") as error:
+        simulator.open(Target(CABLE, 2, None) if explicit else Target())
+    assert error.value.code == "target"
+    assert ("--device" in str(error.value)) is not explicit
+
+
+def test_transport_failure_during_a_scan_stays_fatal(monkeypatch):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=5)])
+    simulator.chain.expect(2, 64, 0, OSError("cable unplugged"))
+    with pytest.raises(TransportError, match="cable unplugged"):
+        simulator.open(Target())
+
+
+@pytest.mark.parametrize("blank", BLANK_HUBS)
+def test_explicit_device_without_sld_hub_has_no_uart(monkeypatch, blank):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.raw_hub(2, blank)
+    with pytest.raises(TransportError) as error:
+        simulator.open(Target(CABLE, 2, None))
+    assert error.value.code == "target"
+    assert "Incomplete" not in str(error.value)
+
+
+def test_auto_selection_still_refuses_two_uarts(monkeypatch):
+    simulator = SldSimulator(monkeypatch, devices=2)
+    simulator.hub(1, [node_record(instance=0), NIOS2_DEBUG])
+    simulator.hub(2, [node_record(instance=0)])
+    with pytest.raises(TransportError) as error:
+        simulator.open(Target())
+    assert error.value.code == "target"
+    simulator = SldSimulator(monkeypatch)
+    simulator.hub(1, [node_record(instance=0), node_record(instance=1)])
+    with pytest.raises(TransportError) as error:
+        simulator.open(Target())
+    assert error.value.code == "target"
 
 
 def test_stale_identity_and_duplicate_full_tuples_fail(native):

@@ -119,38 +119,40 @@ class NativeEngine:
             )
         selected = matches[0]
         self.transport = self.usb.UsbBlaster(_resolved=selected, deadline=deadline)
-        # No source discover_nodes(): it suppresses failures on individual devices.
         chain = self.jtag.JtagChain(self.transport)
+        count = len(chain.devices)
+        if target.device is not None and target.device > count:
+            raise TransportError(
+                f"--device {target.device} is outside the JTAG chain of {count} device(s).",
+                code="target",
+            )
+        # Only JTAG UART records are candidates. Every other SLD node (processor
+        # debug modules, sources and probes, memory, Signal Tap, ...) is skipped,
+        # as on the Quartus path.
+        #
+        # An explicit --device limits the scan to that device, so the rest of the
+        # chain cannot fail the connection. Without it every device is scanned. A
+        # device whose hub word is blank has no SLD hub (unconfigured FPGA, or a
+        # design without SLD nodes) and holds no UART. Every other scan failure
+        # stays fatal: an unreadable hub could hide a second UART, and the one
+        # that was read would then be selected as if it were unique.
+        selected = range(1, count + 1) if target.device is None else (target.device,)
         candidates = []
-        for device in range(1, len(chain.devices) + 1):
+        for device in selected:
             if time.monotonic() >= deadline:
                 raise TransportError("UART discovery timed out.", code="timeout")
             try:
                 nodes = self.atlantic._device_nodes(chain, device, strict=True)
+            except self.atlantic.NoHubError:
+                continue
             except Exception as exc:
+                hint = "" if target.device is not None else "; select --device to scan one device"
                 raise TransportError(
-                    f"Incomplete UART scan at device {device}: {exc}", code="target"
+                    f"Incomplete UART scan at device {device}: {exc}{hint}", code="target"
                 ) from exc
             ids = set()
             for node in nodes:
                 if node.idcode != self.atlantic.ATLANTIC_IDCODE:
-                    # Documented terminal IP kinds, not guessed child-hub IDs:
-                    # OpenOCD or1k_tap_vjtag.c names Signal Tap, serial flash
-                    # loader, Virtual JTAG, and JTAG-to-Avalon respectively.
-                    # OFS ofs-fim-common scripts/common/syn/README.md also
-                    # identifies 10186E00 as ROM/RAM/Constant (type 0x03).
-                    # Unknown records cannot prove a complete flat UART scan.
-                    if node.manufacturer != 0x06E or node.node_type not in {
-                        0x00,
-                        0x03,
-                        0x04,
-                        0x08,
-                        0x84,
-                    }:
-                        raise TransportError(
-                            "Unclassified SLD node; nested or incomplete topology is unsupported.",
-                            code="target",
-                        )
                     continue
                 if node.version != self.atlantic.ATLANTIC_VERSION:
                     raise TransportError(
@@ -163,9 +165,7 @@ class NativeEngine:
                         code="target",
                     )
                 ids.add(node.instance_nr)
-                if (target.device is None or target.device == device) and (
-                    target.instance is None or target.instance == node.instance_nr
-                ):
+                if target.instance is None or target.instance == node.instance_nr:
                     candidates.append(node)
         if len(candidates) != 1:
             raise TransportError(
