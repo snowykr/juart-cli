@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import os
 import shutil
 import stat
@@ -447,6 +448,116 @@ def test_prepare_rejects_dangling_destination_symlink(configured, tmp_path):
         pytest.skip("symlinks unavailable")
     with pytest.raises(TransportError, match="already exists"):
         runner.prepare("memget", "ram", str(link))
+
+
+def test_prepare_probes_destination_hard_links_and_leaves_no_trace(
+    configured, monkeypatch, tmp_path
+):
+    runner, source = configured
+    directory = tmp_path / "dumps"
+    directory.mkdir()
+    (directory / "kept.hex").write_bytes(b"kept")
+    destination = directory / "new.hex"
+    links = []
+    original_link = os.link
+
+    def link(first, second, **kwargs):
+        # The same relationship as publication: both names in the destination directory.
+        assert kwargs == {"follow_symlinks": False}
+        assert Path(first).parent == Path(second).parent == directory
+        assert destination not in {Path(first), Path(second)}
+        original_link(first, second, **kwargs)
+        assert Path(first).samefile(second)
+        links.append((first, second))
+
+    monkeypatch.setattr(os, "link", link)
+    request = runner.prepare("memget", "ram", str(destination))
+    assert len(links) == 1 and not os.path.lexists(destination)
+    assert os.listdir(directory) == ["kept.hex"]
+    runner.discard(request)
+    # Only a dump is published by hard link.
+    links.clear()
+    runner.discard(runner.prepare("memeset", "ram", str(source)))
+    assert links == []
+
+
+def test_prepare_rejects_destination_without_hard_links(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    directory = tmp_path / "exfat volume"
+    directory.mkdir()
+
+    def link(first, second, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted", str(first))
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(
+        memory.asyncio,
+        "create_subprocess_exec",
+        lambda *args, **kwargs: pytest.fail("the tool must not run"),
+    )
+    with pytest.raises(TransportError) as error:
+        runner.prepare("memget", "ram", str(directory / "new.hex"))
+    message = str(error.value)
+    assert message.startswith("Cannot prepare memory operation: cannot create a hard link in ")
+    assert str(directory) in message and "Operation not permitted" in message
+    assert message.endswith("its filesystem must support hard links")
+    assert os.listdir(directory) == [] and not runner.busy and runner._prepared is None
+
+
+def test_prepare_rejects_destination_directory_it_cannot_write(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    original_open = os.open
+
+    def open_file(path, flags, *args, **kwargs):
+        if Path(path).parent == tmp_path and flags & os.O_CREAT:
+            assert flags & os.O_EXCL  # Never open an existing shared pathname for writing.
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
+    with pytest.raises(
+        TransportError, match="cannot create files in memory destination directory .*denied"
+    ):
+        runner.prepare("memget", "ram", str(tmp_path / "new.hex"))
+    assert runner._prepared is None
+
+
+@pytest.fixture(params=[0o022, 0o027, 0o077])
+def umask(request):
+    """Run under an explicit umask, whatever the ambient one is."""
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits")
+    previous = os.umask(request.param)
+    try:
+        yield request.param
+    finally:
+        os.umask(previous)
+
+
+async def test_published_dump_has_the_umask_default_mode(configured, monkeypatch, tmp_path, umask):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    spawn_child(monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump"))
+    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    assert destination.read_bytes() == b"dump"
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o666 & ~umask
+    assert os.umask(umask) == umask  # The process umask is read, never changed.
+
+
+async def test_published_dump_keeps_private_mode_when_mode_change_is_refused(
+    configured, monkeypatch, tmp_path, umask
+):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+
+    def fchmod(descriptor, mode):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    spawn_child(monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump"))
+    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    assert destination.read_bytes() == b"dump"
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("which", ["script", "tool"])
@@ -994,15 +1105,14 @@ async def test_get_copies_binary_chunks_to_same_directory_open_fd(
         pinned = os.fstat(publication_fds[0])  # FD stays open through publication.
         current = Path(source).stat()
         assert (pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino)
-        if os.name != "nt":
-            assert stat.S_IMODE(pinned.st_mode) == 0o600
         original_link(source, target, **kwargs)
 
+    request = runner.prepare("memget", "ram", str(destination))
     spawn_child(monkeypatch, Child(), write_dump)
     monkeypatch.setattr(os, "fdopen", fdopen)
     monkeypatch.setattr(os, "open", open_file)
     monkeypatch.setattr(os, "link", link)
-    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    await runner.run(request, Target(), lambda text: None)
     assert destination.read_bytes() == payload and len(reads) > 1
     assert len(publication_fds) == 1 and not private.parent.exists() and not runner.busy
 
@@ -1078,15 +1188,14 @@ async def test_get_shared_temp_symlink_cannot_redirect_copy(
         stream = original_fdopen(descriptor, mode, *args, **kwargs)
         return Writer(stream) if mode == "wb" and timing == "during-copy" else stream
 
+    request = runner.prepare("memget", "ram", str(destination))
     spawn_child(
         monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump" * 50000)
     )
     monkeypatch.setattr(memory.tempfile, "mkstemp", mkstemp)
     monkeypatch.setattr(os, "fdopen", fdopen)
     with pytest.raises(TransportError, match="publication temporary file was replaced"):
-        await runner.run(
-            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
-        )
+        await runner.run(request, Target(), lambda text: None)
     assert victim.read_bytes() == b"unrelated victim bytes"
     assert not os.path.lexists(destination) and publication.is_symlink()
     assert publication.resolve() == victim and not runner.busy
@@ -1138,13 +1247,17 @@ async def test_get_publication_failure_preserves_unowned_entries(
             replacement.write_bytes(b"unrelated destination")
             replacement.replace(destination)
 
+    request = runner.prepare("memget", "ram", str(destination))
     spawn_child(monkeypatch, Child(), write_dump)
     monkeypatch.setattr(os, "link", link)
-    with pytest.raises(TransportError):
-        await runner.run(
-            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
-        )
+    with pytest.raises(TransportError) as error:
+        await runner.run(request, Target(), lambda text: None)
+    if fault in {"link-error", "collision"}:
+        # A failed publication step is named as such, not as a failure of the tool.
+        assert str(error.value).startswith(f"Cannot publish memory dump to {destination}: ")
+        assert "operation failed" not in str(error.value)
     if fault == "link-error":
+        assert "publication unavailable" in str(error.value)
         assert not destination.exists()
     elif fault == "source-replaced":
         assert destination.read_bytes() == publication.read_bytes() == b"unrelated source"

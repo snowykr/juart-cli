@@ -36,6 +36,8 @@ class MemoryRequest:
     script: Path
     executable: Path
     installation: Installation | None
+    # POSIX permission bits for a published memget dump; None leaves the file as created.
+    mode: int | None = None
 
 
 async def _reap(process: asyncio.subprocess.Process) -> None:
@@ -200,10 +202,13 @@ class QuartusMemory:
             with _GUARD.open("rb"):
                 pass
             input_filename = path
+            mode = None
             if operation == "memeset":
                 input_filename = self._snapshot_input(path)
+            else:
+                mode = self._probe_destination(path.parent)
             request = MemoryRequest(
-                operation, instance, path, input_filename, script, executable, installation
+                operation, instance, path, input_filename, script, executable, installation, mode
             )
         except BaseException as exc:
             self._clean_snapshot()
@@ -214,6 +219,59 @@ class QuartusMemory:
             raise
         self._prepared = request
         return request
+
+    def _probe_destination(self, directory: Path) -> int | None:
+        """Prove before the hardware read that a dump can be published in ``directory``.
+
+        Publication hard-links a temporary file to the destination name inside this
+        directory, so the probe links two private names there and removes both. The
+        probe file is created as a tool would create its output, so its mode is the
+        umask default that the published dump is given; the umask itself is never changed.
+        """
+        source = directory / f".juart-memory-{os.urandom(8).hex()}.probe"
+        link = source.with_suffix(".probe-link")
+        try:
+            descriptor = os.open(
+                source,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o666,
+            )
+        except OSError as exc:
+            raise ValueError(
+                f"cannot create files in memory destination directory {directory}: "
+                f"{exc.strerror or exc}"
+            ) from exc
+        identity = None
+        linked = False
+        try:
+            try:
+                current = os.fstat(descriptor)
+                identity = (current.st_dev, current.st_ino)
+                try:
+                    # As in publication: the source is still open and symlinks are not followed.
+                    os.link(source, link, follow_symlinks=False)
+                    linked = True
+                except OSError as exc:
+                    raise ValueError(
+                        f"cannot create a hard link in memory destination directory "
+                        f"{directory} ({exc.strerror or exc}); its filesystem must support "
+                        "hard links"
+                    ) from exc
+            finally:
+                os.close(descriptor)
+        finally:
+            # Remove only our own entries; a failed link created none under that name.
+            for path in (link, source) if linked else (source,):
+                if self._matches_file(path, identity):
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
+        return None if os.name == "nt" else current.st_mode & 0o777
 
     def _snapshot_input(self, path: Path) -> Path:
         # Open once, then validate the opened object rather than a prior pathname lookup.
@@ -410,7 +468,7 @@ class QuartusMemory:
             code="memory",
         )
 
-    def _publish_output(self, destination: Path) -> None:
+    def _publish_output(self, destination: Path, mode: int | None = None) -> None:
         assert self._temporary is not None
         if not self._matches_file(self._temporary, self._temporary_identity):
             raise TransportError("Memory output temporary file was replaced.", code="memory")
@@ -463,6 +521,13 @@ class QuartusMemory:
                         raise TransportError(
                             "Memory output publication temporary file was replaced.", code="memory"
                         )
+                    if mode is not None:
+                        # mkstemp created the file private; a filesystem that refuses the
+                        # change still publishes the dump, with the private mode.
+                        try:
+                            os.fchmod(output.fileno(), mode)
+                        except OSError:
+                            pass
                     # Same-destination-filesystem, atomic no-overwrite publication. Do not
                     # follow a symlink substituted between validation and link creation.
                     os.link(self._publication, destination, follow_symlinks=False)
@@ -534,7 +599,12 @@ class QuartusMemory:
                 self._process = None
                 self._reader = None
             if request.operation == "memget":
-                self._publish_output(request.filename)
+                try:
+                    self._publish_output(request.filename, request.mode)
+                except OSError as exc:
+                    raise TransportError(
+                        f"Cannot publish memory dump to {request.filename}: {exc}", code="memory"
+                    ) from exc
         except BaseException as exc:
             cleanup = asyncio.create_task(self._release())
             cancelled = await _finish(cleanup)
