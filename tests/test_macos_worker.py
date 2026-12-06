@@ -938,3 +938,122 @@ def test_expired_write_does_not_enter_engine_or_native_exchange(exchange_clock):
     assert terminal["accepted"] == 0 and not terminal["uncertain"]
     assert state.worker.active is None
     assert not state.worker.closing and state.cable._opened
+
+
+def _recorded(fake):
+    write = fake.ftdi_write_data
+
+    def recorded(ctx, buffer, size):
+        fake.events.append(("write", bytes(buffer[:size])))
+        return write(ctx, buffer, size)
+
+    fake.ftdi_write_data = recorded
+    return len(fake.events)
+
+
+def _close_command(worker, request_id=1):
+    worker._command({"v": 1, "epoch": worker.epoch, "id": request_id, "op": "close"})
+
+
+def _closed_terminal(state, request_id=1):
+    return {
+        "v": 1,
+        "epoch": state.worker.epoch,
+        "id": request_id,
+        "event": "terminal",
+        "ok": True,
+        "result": None,
+        "error": None,
+        "accepted": 0,
+        "uncertain": False,
+    }
+
+
+def test_cooperative_close_releases_the_outputs_then_closes_the_cable(exchange_clock):
+    state = exchange_clock
+    before = _recorded(state.fake)
+    # The last exchange's deadline has passed by the time the session disconnects.
+    state.cable.set_deadline(state.clock.now + 1)
+    state.clock.now += 30
+    _close_command(state.worker)
+    assert bytes(state.fake.writes) == b"\x0c"
+    assert state.fake.events[before:] == [("write", b"\x0c"), "close", "free"]
+    assert state.frames() == [_closed_terminal(state)]
+    assert state.worker.closing and state.worker.engine.transport is None
+    # run() closes the engine again on its way out: nothing further is sent.
+    state.worker.engine.close()
+    assert state.fake.events[before:] == [("write", b"\x0c"), "close", "free"]
+
+
+def test_end_of_input_releases_the_outputs_like_a_close_request(exchange_clock):
+    state = exchange_clock
+    before = _recorded(state.fake)
+    state.worker.engine.close()  # what run() does once the parent's pipe ends
+    assert state.fake.events[before:] == [("write", b"\x0c"), "close", "free"]
+
+
+@pytest.mark.parametrize("plan", [[-1], [0] * 1000])
+def test_close_completes_when_the_final_write_fails_or_stalls(exchange_clock, plan):
+    state = exchange_clock
+    before = _recorded(state.fake)
+    state.fake.write_plan = list(plan)
+    started = state.clock.now
+    _close_command(state.worker)
+    # Best effort: the request still ends with a successful terminal record.
+    assert state.frames() == [_closed_terminal(state)]
+    assert not state.fake.writes and not state.cable._opened
+    assert [event for event in state.fake.events[before:] if isinstance(event, str)] == [
+        "close",
+        "free",
+    ]
+    state.fake.ftdi_usb_close.assert_called_once()
+    assert state.clock.now - started <= jtag.RELEASE_TIMEOUT + 0.03
+
+
+def test_failed_link_is_closed_without_a_release_write(exchange_clock):
+    state = exchange_clock
+    state.worker.credit = 1
+    state.fake.read_plan = [-1]
+    before = _recorded(state.fake)
+    state.worker._exchange()
+    assert state.worker.closing and not state.cable._opened
+    # The abnormal stop is as before: the failed read is the last transfer, the
+    # device is closed at once, and no byte follows.
+    assert state.fake.io_calls[-1][0] == "read"
+    events = state.fake.events[before:]
+    assert events[-2:] == ["close", "free"] and b"\x0c" not in bytes(state.fake.writes)
+    assert all(event[0] == "write" for event in events[:-2])
+    state.worker.engine.close()  # the scheduler's exit after the fault record
+    assert state.fake.events[before:] == events and state.fake.io_calls[-1][0] == "read"
+    state.fake.ftdi_usb_close.assert_called_once()
+    assert [frame["event"] for frame in state.frames()] == ["fault"]
+
+
+def test_discovery_only_engine_never_opens_or_writes_a_cable(monkeypatch):
+    fake = FakeFtdi()
+    monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
+    engine = NativeEngine()
+    assert engine.enumerate(time.monotonic() + 1) == [FIRST]
+    engine.close()
+    assert engine.transport is None
+    fake.ftdi_usb_open_dev.assert_not_called()
+    fake.ftdi_usb_close.assert_not_called()
+    assert not fake.writes and not fake.io_calls
+
+
+def test_failed_chain_scan_still_releases_the_outputs_of_the_open_cable(monkeypatch):
+    fake = FakeFtdi()
+    monkeypatch.setattr(usb, "_libraries", lambda: (fake, fake))
+    monkeypatch.setattr(usb.UsbBlaster, "_acquire_lock", lambda *args: None)
+
+    def unanswered(cable):
+        raise jtag.JtagError("No JTAG device answered (TDO stuck high)", "connection")
+
+    monkeypatch.setattr(jtag, "JtagChain", unanswered)
+    engine = NativeEngine()
+    with pytest.raises(jtag.JtagError, match="No JTAG device answered"):
+        engine.open(Target(), time.monotonic() + 1)
+    before = _recorded(fake)
+    engine.close()
+    # The cable itself works: it stops driving a board that did not answer.
+    assert fake.events[before:] == [("write", b"\x0c"), "close", "free"]

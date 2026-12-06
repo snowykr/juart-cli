@@ -637,7 +637,10 @@ async def test_run_argv_environment_streaming_and_reaped_success(configured, mon
     assert kwargs["stderr"] == asyncio.subprocess.STDOUT
     assert kwargs["stdout"] == asyncio.subprocess.PIPE
     assert kwargs["env"]["LD_LIBRARY_PATH"] == str(request.installation.directory)
-    assert "shell" not in kwargs
+    # The owner decides how its child starts; the spawn adds no session or group of its own.
+    assert kwargs["close_fds"] is True
+    assert "start_new_session" not in kwargs and "process_group" not in kwargs
+    assert "shell" not in kwargs and "preexec_fn" not in kwargs
     assert "".join(notices) == "\x1b[31mnotice\nutf8: ☃\n"
     assert child.returncode == 0
     assert runner.started and not runner.busy
@@ -1768,3 +1771,34 @@ def test_tcl_guard_instance_listing_is_bounded_printable_ascii(tmp_path):
     assert lines[3:33] == [f"  {index}: M{index} (8 x 8)" for index in range(2, 32)]
     assert lines[33:] == ["  ... and 8 more"]
     assert result.stderr.isascii()
+
+
+def test_tcl_probe_stays_in_the_terminal_signal_group(monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(memory, "_TCL_PROBE", None)
+    monkeypatch.setattr(memory.subprocess, "run", run)
+    assert memory._embedded_tcl_available()
+    ((argv, kwargs),) = calls
+    assert argv[1:4] == ["-I", "-S", "-c"]
+    # The probe runs while the event loop waits for it: a signal that ends juart
+    # must end the probe as well, not wait for its timeout.
+    assert "start_new_session" not in kwargs and "creationflags" not in kwargs
+    assert "preexec_fn" not in kwargs
+
+
+def test_tcl_probe_ended_by_a_signal_is_not_remembered(monkeypatch):
+    results = iter([-2, 0])
+    monkeypatch.setattr(memory, "_TCL_PROBE", None)
+    monkeypatch.setattr(
+        memory.subprocess, "run", lambda argv, **kwargs: SimpleNamespace(returncode=next(results))
+    )
+    # A terminal signal says nothing about Tcl; the next command probes again.
+    assert memory._embedded_tcl_available() is False
+    assert memory._TCL_PROBE is None
+    assert memory._embedded_tcl_available() is True
+    assert memory._TCL_PROBE is True

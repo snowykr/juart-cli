@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import json
 import os
 import sys
 from pathlib import Path
@@ -764,6 +765,7 @@ for line in sys.stdin:
     request = json.loads(line)
     op = request['op']
     if op == 'connect':
+        if mode == 'slow_connect': time.sleep(0.8)
         result = request['target']
         if mode == 'mismatch': result['instance'] += 1
     elif op == 'write':
@@ -794,8 +796,8 @@ for line in sys.stdin:
 """
 
 
-async def transport_with_worker(mode="normal", operation_timeout=0.5):
-    transport = quartus.QuartusTransport(operation_timeout=operation_timeout)
+async def transport_with_worker(mode="normal", operation_timeout=0.5, **options):
+    transport = quartus.QuartusTransport(operation_timeout=operation_timeout, **options)
     lease = FakeHardwareLease()
     lease.mode = mode
     lease.acquire()
@@ -1267,7 +1269,17 @@ async def test_discovery_reap_failure_keeps_ownership_until_close_retry(
 
 
 async def test_connect_uses_lease_launch_and_borrows_it_for_discovery(installation, monkeypatch):
-    lease = FakeHardwareLease()
+    class Lease(FakeHardwareLease):
+        # The lease decides how its children start; every spawn passes that through.
+        def launch_worker(self, env):
+            argv, kwargs = super().launch_worker(env)
+            return argv, {**kwargs, "start_new_session": True}
+
+        def launch_discovery(self, argv, env):
+            argv, kwargs = super().launch_discovery(argv, env)
+            return argv, {**kwargs, "start_new_session": True}
+
+    lease = Lease()
     monkeypatch.setattr(quartus, "HardwareLease", lambda: lease)
     original_spawn = asyncio.create_subprocess_exec
     calls = []
@@ -1295,11 +1307,15 @@ async def test_connect_uses_lease_launch_and_borrows_it_for_discovery(installati
             assert argv == (str(installation.jtagconfig), argument)
             assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
             assert kwargs["close_fds"] is True
+            assert kwargs["start_new_session"] is True
             assert kwargs["stdout"] == asyncio.subprocess.PIPE
             assert kwargs["stderr"] == asyncio.subprocess.PIPE
         argv, kwargs = calls[2]
         assert argv == (sys.executable, "-u", "-c", WORKER, "normal")
         assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
+        # The worker's parent watch needs to know which process started it.
+        assert kwargs["env"][quartus.WORKER_PARENT_ENV] == str(os.getpid())
+        assert kwargs["start_new_session"] is True
         assert kwargs["stdin"] == asyncio.subprocess.PIPE
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
         assert kwargs["stderr"] == asyncio.subprocess.DEVNULL
@@ -1534,3 +1550,223 @@ async def test_discovery_cancellation_reaps_child(installation, monkeypatch, lat
     assert process.returncode is not None
     assert lease.events == ["acquire", "launch_discovery", "spawned", "close"]
     assert not lease.pending and not lease.acquired and owner._lease is None
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+async def test_connect_timeout_must_be_finite_positive(timeout):
+    with pytest.raises(ValueError, match="connect_timeout"):
+        quartus.QuartusTransport(connect_timeout=timeout)
+
+
+async def test_connect_timeout_defaults_to_the_operation_timeout():
+    assert quartus.QuartusTransport().connect_timeout == 3.0
+    assert quartus.QuartusTransport(operation_timeout=0.5).connect_timeout == 0.5
+    transport = quartus.QuartusTransport(connect_timeout=7.5)
+    assert (transport.connect_timeout, transport.operation_timeout) == (7.5, 3.0)
+
+
+async def _stub_discovery(monkeypatch, seen):
+    async def discover(actual, args, timeout, *, owner, cable=None):
+        seen.append((args[0], timeout))
+        if args == ["--listhardware"]:
+            return f"1) {CABLE}\n"
+        return f"1) {CABLE}\n  12345678   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
+
+    monkeypatch.setattr(quartus, "_discover", discover)
+
+
+@pytest.mark.parametrize("configured,expected", [(None, 3.0), (7.5, 7.5)])
+async def test_every_connect_gives_discovery_the_configured_timeout(
+    installation, monkeypatch, configured, expected
+):
+    seen = []
+    await _stub_discovery(monkeypatch, seen)
+    monkeypatch.setattr(FakeHardwareLease, "mode", "normal")
+    transport = quartus.QuartusTransport(str(installation.root), connect_timeout=configured)
+    try:
+        # The second round is what :connect does after a :disconnect.
+        for _ in range(2):
+            await transport.connect(Target())
+            await transport.close()
+    finally:
+        await transport.close()
+    assert seen == [("--listhardware", expected), ("--nodes", expected)] * 2
+
+
+async def test_open_is_bounded_by_the_connect_timeout_alone(installation, monkeypatch):
+    await _stub_discovery(monkeypatch, [])
+    # The worker answers the open request after 0.8 s.
+    monkeypatch.setattr(FakeHardwareLease, "mode", "slow_connect")
+    patient = quartus.QuartusTransport(
+        str(installation.root), operation_timeout=0.5, connect_timeout=10
+    )
+    try:
+        await patient.connect(Target())
+        assert patient.info()["connected"]
+    finally:
+        await patient.close()
+    hasty = quartus.QuartusTransport(
+        str(installation.root), operation_timeout=10, connect_timeout=0.2
+    )
+    try:
+        with pytest.raises(TransportError) as error:
+            await hasty.connect(Target())
+        assert error.value.code == "timeout"
+        assert str(error.value) == (
+            "Quartus connection timed out; worker and discovery process reaped."
+        )
+        assert hasty._process is None and hasty._lease is None
+    finally:
+        await hasty.close()
+
+
+@pytest.mark.parametrize("options", [{}, {"connect_timeout": 0.05}])
+async def test_write_is_bounded_by_its_own_timeout_alone(options):
+    # Neither a shorter operation timeout nor a shorter connect timeout cuts it short.
+    transport = await transport_with_worker("hang_flush", 0.1, **options)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        with pytest.raises(TransportError) as error:
+            await transport.write(b"abc", 0.6)
+        assert loop.time() - started >= 0.5
+        assert (error.value.code, error.value.accepted) == ("timeout", 2)
+        assert str(error.value) == "Quartus operation timed out; worker killed and reaped."
+    finally:
+        await transport.close()
+
+
+async def test_connect_timeout_does_not_bound_a_close():
+    transport = await transport_with_worker("hang_close", 0.4, connect_timeout=0.05)
+    process = transport._process
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(TransportError) as error:
+        await transport.close()
+    assert loop.time() - started >= 0.3
+    assert error.value.code == "timeout" and process.returncode is not None
+    await transport.close()
+
+
+@pytest.mark.parametrize("options,expected", [({}, 3.0), ({"timeout": 7.5}, 7.5)])
+async def test_list_cables_gives_discovery_the_configured_timeout(
+    installation, monkeypatch, options, expected
+):
+    seen = []
+    await _stub_discovery(monkeypatch, seen)
+    assert await quartus.list_cables(str(installation.root), **options) == [CABLE]
+    assert seen == [("--listhardware", expected)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
+async def test_real_discovery_process_stays_in_this_process_group(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    executable = Path(sys._base_executable)
+    installation = quartus.Installation(
+        tmp_path, executable.parent, executable, executable, executable, "Linux"
+    )
+    transport = quartus.QuartusTransport()
+    report = "import os; print(os.getsid(0), os.getpgrp())"
+    output = await quartus._discover(installation, ["-I", "-S", "-c", report], 8, owner=transport)
+    session, group = map(int, output.split())
+    # A terminal signal that ends this process ends discovery too: jtagconfig holds
+    # a copy of the hardware lease and has no other tie to this process's life.
+    assert session == os.getsid(0) and group == os.getpgrp()
+    assert transport._lease is None and transport._discovery_process is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
+async def test_real_worker_runs_in_its_own_session_and_ends_with_its_input(tmp_path, monkeypatch):
+    from juart._memory_owner import HardwareLease
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    lease = HardwareLease()
+    lease.acquire()
+    argv, kwargs = lease.launch_worker(os.environ.copy())
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        **kwargs,
+    )
+    lease.spawned(process)
+    try:
+        assert os.getsid(process.pid) != os.getsid(0)
+        assert os.getpgid(process.pid) != os.getpgrp()
+        # No vendor library is loaded before a connect request.
+        process.stdin.write(b'{"id":1,"op":"read","length":1}\n')
+        reply = json.loads(await asyncio.wait_for(process.stdout.readline(), 8))
+        assert reply["error"]["code"] == "closed"
+        # Parent death closes this pipe; end-of-input alone ends the worker.
+        process.stdin.close()
+        assert await asyncio.wait_for(process.wait(), 8) == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        lease.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parent identity")
+def test_real_worker_ends_after_its_parent_is_gone_even_with_its_input_open(monkeypatch):
+    """A worker blocked in a native call never reads end-of-input; the watch ends it."""
+    import subprocess
+    import time
+
+    from juart.backends import _quartus_worker as worker
+    from juart.backends.quartus import WORKER_PARENT_ENV
+
+    # The test holds the write end, so the orphaned worker never sees end-of-input.
+    read_end, write_end = os.pipe()
+    launcher = (
+        "import os, subprocess, sys\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import sys; from juart.backends import _quartus_worker as w;'\n"
+        "     ' w.ORPHAN_GRACE = 0.2; w._watch_parent.__defaults__ = (0.2, 0.05); w.main()'],\n"
+        "    stdin=int(sys.argv[1]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        f"    env={{**os.environ, {WORKER_PARENT_ENV!r}: str(os.getpid())}}, start_new_session=True,\n"
+        ")\n"
+        "print(child.pid, flush=True)\n"
+    )
+    try:
+        parent = subprocess.run(
+            [sys.executable, "-c", launcher, str(read_end)],
+            pass_fds=(read_end,),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        pid = int(parent.stdout)
+        deadline = time.monotonic() + 10
+        try:
+            while time.monotonic() < deadline:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+            os.kill(pid, 9)
+            pytest.fail("the worker outlived its parent with its input still open")
+        except ProcessLookupError:
+            pass
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert worker.ORPHANED_STATUS == 126
+
+
+def test_worker_parent_watch_waits_for_the_parent_then_exits(monkeypatch):
+    from juart.backends import _quartus_worker as worker
+
+    parents = iter([41, 41, 1])
+    events = []
+    monkeypatch.setattr(worker.os, "getppid", lambda: next(parents))
+    monkeypatch.setattr(worker.time, "sleep", events.append)
+
+    def leave(status):
+        events.append(("exit", status))
+        raise SystemExit
+
+    monkeypatch.setattr(worker.os, "_exit", leave)
+    with pytest.raises(SystemExit):
+        worker._watch_parent(41, grace=3.0, interval=0.5)
+    assert events == [0.5, 0.5, 3.0, ("exit", 126)]

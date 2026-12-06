@@ -850,3 +850,76 @@ def test_write_rechecks_the_node_after_processing_its_input(tmp_path, capfd, mon
         capfd.readouterr().out
     )
     assert not data_scans(node) and node.words == list(range(16))
+
+
+class _Cable:
+    """A cable that records what the tool sends it at the end of a session."""
+
+    def __init__(self, *, opened=True, failure=None):
+        self._opened = opened
+        self.failure = failure
+        self.events = []
+
+    def set_deadline(self, deadline):
+        self.events.append(("deadline", round(deadline - time.monotonic(), 1)))
+
+    def exchange(self, commands, read_count):
+        if not self._opened:
+            raise OSError("USB-Blaster connection is closed or disconnected")
+        self.events.append(("exchange", commands, read_count))
+        if self.failure is not None:
+            self._opened = False
+            raise self.failure
+        return b""
+
+    def close(self):
+        self._opened = False
+        self.events.append("close")
+
+
+def test_end_of_session_releases_the_outputs_before_closing_the_cable():
+    hardware = Hardware(SimMemory("AB", 8, 16))
+    native = hardware.native()
+    native.get_device_names("-hardware_name", CABLE)
+    cable = native._transport = _Cable()
+    native.close()
+    assert cable.events == [("deadline", 0.1), ("exchange", b"\x0c", 0), "close"]
+    assert native._transport is None and native._chain is None
+    native.close()
+    assert cable.events[-1] == "close" and cable.events.count("close") == 1
+
+
+def test_failed_release_still_closes_the_cable_and_raises_nothing():
+    native = Hardware(SimMemory("AB", 8, 16)).native()
+    cable = native._transport = _Cable(failure=OSError("Cannot write cable: device disconnected"))
+    native.close()
+    assert cable.events == [("deadline", 0.1), ("exchange", b"\x0c", 0), "close"]
+
+
+def test_cable_closed_by_a_failed_transfer_gets_no_release_write():
+    hardware = Hardware(SimMemory("AB", 8, 16))
+    native = hardware.native()
+    try:
+        native.get_device_names("-hardware_name", CABLE)
+        cable = native._transport = _Cable(opened=False)  # as UsbBlaster after a failure
+        native.get_device_names("-hardware_name", CABLE)
+        assert hardware.connects == [CABLE, CABLE]
+        assert [event for event in cable.events if event[0] == "exchange"] == []
+        assert cable.events[-1] == "close"
+    finally:
+        native.close()
+
+
+def test_script_exit_releases_the_outputs_before_the_process_ends(tmp_path, monkeypatch):
+    script = custom(tmp_path, "exit 7\nputs unreachable\n")
+    native = Hardware(SimMemory("DMEM", 32, 8)).native()
+    cable = native._transport = _Cable(failure=OSError("device disconnected"))
+    ended = []
+    monkeypatch.setattr(tool.os, "_exit", lambda status: ended.append((status, cable.events[:])))
+    arguments = [str(script), "DMEM", "x.mif", CABLE, "1"]
+    assert tool.Tool(native, hard_exit=True).run(str(GUARD), arguments) == 7
+    # A failed final write does not keep the tool from ending with the script's status.
+    ((status, events),) = ended
+    assert status == 7
+    assert events[-3:] == [("deadline", 0.1), ("exchange", b"\x0c", 0), "close"]
+    assert [event for event in events if event[0] == "exchange"] == [events[-2]]

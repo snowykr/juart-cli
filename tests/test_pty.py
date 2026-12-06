@@ -26,6 +26,7 @@ report = sys.argv.pop(1)
 cooked = termios.ECHO | termios.ICANON | termios.ISIG
 assert termios.tcgetattr(0)[3] & cooked == cooked
 class Peer:
+    connect_timeout = operation_timeout = 3.0
     def __init__(self, *args, **kwargs): self.connected = False
     async def connect(self, target): self.connected = True
     async def close(self): self.connected = False
@@ -53,7 +54,7 @@ raise SystemExit(status)
 class _Juart:
     """Drive the CLI through a PTY; every wait polls against a deadline."""
 
-    def __init__(self, tmp_path, *arguments):
+    def __init__(self, tmp_path, *arguments, script=_PEER_SCRIPT, env=None):
         import fcntl
         import pty
         import struct
@@ -63,12 +64,18 @@ class _Juart:
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
         self.process = subprocess.Popen(
-            [sys.executable, "-c", _PEER_SCRIPT, str(self.modes), *arguments],
+            [sys.executable, "-c", script, str(self.modes), *arguments],
             stdin=self.slave,
             stdout=self.slave,
             stderr=self.slave,
             start_new_session=True,
-            env={**os.environ, "TERM": "xterm-256color"},
+            # The memory state the CLI reads is this test's own.
+            env={
+                **os.environ,
+                "XDG_STATE_HOME": str(tmp_path / "state"),
+                **(env or {}),
+                "TERM": "xterm-256color",
+            },
         )
         self.captured = bytearray()
         self.answered = 0
@@ -165,6 +172,7 @@ from juart.backends import quartus, macos
 from juart.backends.base import TransportError
 from juart.cli import main
 class UnavailableTransport:
+    connect_timeout = operation_timeout = 3.0
     def __init__(self, *args, **kwargs): pass
     async def connect(self, target):
         raise TransportError('hardware-free PTY peer is disconnected', code='target')

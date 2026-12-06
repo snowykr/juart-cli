@@ -1,515 +1,684 @@
-[English](user-guide.en.md) | [日本語](user-guide.ja.md) | [한국어](user-guide.ko.md) · [Back to README](../README.md)
+[English](user-guide.en.md) | [日本語](user-guide.ja.md) | [한국어](user-guide.ko.md) · [README](../README.md)
 
-# juart Operations Runbook & User Guide
+# juart User Guide
 
-Operational procedures for installing, connecting, operating, troubleshooting, and validating `juart-cli`—an interactive JTAG UART terminal with direct and buffered transmission, exact HEX I/O, shell handoff, and opt-in JSONL logging.
+This guide covers installing `juart`, connecting to a board, everyday use, memory read and write, troubleshooting, and the test suite.
 
 ---
 
-## 1. Preflight & Environment Setup
+## 1. Installation and Setup
 
-### 1.1 Workstation Prerequisites
+### 1.1 Requirements
 
-Confirm the following before connecting to hardware:
+| Item | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Python | 3.12 or newer, x64 | 3.12 or newer, x64 | 3.12 or newer, arm64 or x86_64 |
+| Driver | `quartus` | `quartus` | `macos` (built in) |
+| Software to install | Quartus or the standalone Quartus Programmer | Quartus or the standalone Quartus Programmer | Homebrew `libftdi` and `libusb`, for the same architecture as Python |
+| Files `juart` uses | `bin64\jtag_client.dll`, `bin64\jtag_atlantic.dll`, `bin64\jtagconfig.exe` | `linux64/libjtag_client.so`, `linux64/libjtag_atlantic.so`, `linux64/jtagconfig` | The two libraries listed in §2.1 |
+| Cable access | The cable's OS driver and the Quartus JTAG server | The Quartus JTAG server (`jtagd`) with permission to use the cable | Direct USB access; no other program may hold the cable |
+| Memory commands also need | `bin64\quartus_stp.exe` | `linux64/quartus_stp`, and Linux kernel 5.3 or newer | A Python that includes Tcl (§1.3) |
 
-- [ ] **Python 3.12+ (64-bit)** matching the native libraries: Quartus x64 on Windows/Linux, or Homebrew arm64/x86_64 on macOS.
-- [ ] **[`uv`](https://docs.astral.sh/uv/)** (recommended) or standard **`pip` + `venv`** available in `PATH`.
-- [ ] **Windows/Linux:** Quartus (or Quartus Programmer), JTAG server, and matching cable driver. **macOS:** `brew install libftdi libusb` using the same architecture as Python, with direct USB access and no competing driver/programmer. Memory commands on macOS also need a Python that includes Tcl via tkinter (§1.3).
-- [ ] **FPGA already configured** with a JTAG UART design.
+The FPGA must already hold a design that contains a JTAG UART. `juart` does not program FPGAs and does not write flash; §1.4 shows how to build and load the bundled designs.
 
-> **Scope boundary**: `juart-cli` bundles example Tcl scripts and FPGA design sources, but Quartus tools, vendor DLLs/shared libraries and IP implementations, and cable OS drivers must be installed separately. Python packages contain no prebuilt FPGA bitstreams. `juart` expects an already configured FPGA and does not automatically program the FPGA or write flash. External commands and Tcl scripts run with your authority and can change hardware state; they are not sandboxed.
+Quartus tools, vendor libraries, cable drivers and Homebrew libraries are installed separately. The Python package contains no vendor library and no FPGA bitstream. Commands started with `:!` and Tcl scripts selected with `--hdl-dir` run with your user rights.
 
-### 1.2 Project Installation & Local Smoke Check
-
-Run from the repository root.
-
-#### Option A: Using `uv` (recommended)
-
-`uv.lock` pins all Python dependencies:
+### 1.2 Install juart
 
 ```bash
-uv sync --dev
-uv run juart --help
-uv run juart --list-drivers
-uv run pytest
-uv run ruff check .
+uv tool install juart-cli
+juart --version
 ```
 
-- To build a distributable wheel and source archive, run `uv build`.
+With pip, run `python -m pip install juart-cli` inside a virtual environment. `juart` and `python -m juart` start the same program.
 
-#### Option B: Using `pip` (without `uv`)
-
-```powershell
-# PowerShell (Windows)
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install -e .
-.venv\Scripts\juart.exe --help
-.venv\Scripts\juart.exe --list-drivers
-```
+On macOS, install the two libraries first, then `juart` from the repository:
 
 ```bash
-# Bash (Linux)
-python3 -m venv .venv
-.venv/bin/python -m pip install -e .
-.venv/bin/juart --help
-.venv/bin/juart --list-drivers
+brew install libftdi libusb
+uv tool install git+https://github.com/snowykr/juart-cli
 ```
 
-- To install dev/test tools with `pip`: run `pip install --group dev -e .` (pip 25.1+) or `pip install pytest pytest-asyncio ruff`.
-- To build wheel and sdist packages without `uv`: `pip install build && python -m build`.
+The macOS driver and the bundled examples ship in the next release after 0.2.0; until then install from the repository. The same `git+https` command works on Windows and Linux. §2.1 describes how to use `libftdi` and `libusb` from outside Homebrew.
 
-> **Invocation note**: Both `juart` and `python -m juart` use the same entry point. In the sections below, examples use `uv run juart ...`; if you installed with `pip`, activate `.venv` (`.venv\Scripts\Activate.ps1` on PowerShell or `source .venv/bin/activate` on Linux) and run `juart ...` / `python -m juart ...` directly (or invoke `.venv\Scripts\juart.exe` / `.venv/bin/juart`).
+To run from a source checkout instead, see §8.1.
 
-### 1.3 Optional In-System Memory Setup
+### 1.3 Memory Command Setup
 
-Windows/Linux run memory commands through Quartus. On macOS, `--driver macos` (the default there) runs `:mset`/`:memeset` and `:mget`/`:memget` natively without Quartus, using the same bundled `memset.tcl` / `memget.tcl` scripts, safety guard, and UART lifecycle as Windows/Linux (SOP 4). `--quartus-root` is unsupported with the `macos` driver, and ambient `QUARTUS_ROOTDIR` is ignored.
+`:mset` and `:mget` run two Tcl scripts, `memset.tcl` and `memget.tcl`. The package bundles both, and `juart` uses the bundled pair unless `--hdl-dir` names another directory.
 
-**macOS Tcl requirement**: the Python running `juart` must include Tcl via tkinter. uv-managed Python (for example, `uv run juart` from a source checkout) includes it; with Homebrew Python, you can alternatively install the matching `python-tk` formula. Quick check:
+**Windows and Linux** run the scripts with `quartus_stp` from the Quartus installation that `juart` uses (§2.1).
+
+**macOS** runs the scripts inside `juart`, with the Tcl interpreter that Python provides through tkinter. A uv-managed Python includes Tcl; Homebrew Python gains it from the matching `python-tk` formula. The command below checks the `python3` on `PATH`; `juart` checks its own Python each time a memory command starts.
 
 ```bash
-python -c "import tkinter; tkinter.Tcl()"
+python3 -c "import tkinter; tkinter.Tcl()"
 ```
 
-Without Tcl, the memory command fails in preflight with `this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python`, and the UART stays connected.
+A Python without Tcl stops the memory command before the UART is released, with the message `Memory preflight failed: Cannot prepare memory operation: this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python`. Installing with `uv tool install --managed-python` selects a uv-managed Python.
 
-Memory commands require a compatible memory-enabled FPGA design and, on Windows/Linux, separately installed Quartus **`quartus_stp`**. The default **`memset.tcl` / `memget.tcl`** scripts are bundled under `src/juart/examples/scripts/` in the source tree and `juart/examples/scripts/` in installed packages. No prior course materials or separate script download is needed:
-
-```bash
-juart
-```
-
-`--hdl-dir` is an **optional override** for reviewed custom scripts. With native Windows Python, use a **Windows-native path**:
+To use your own scripts, pass their directory. Native Windows Python takes a Windows path:
 
 ```powershell
 juart --hdl-dir "C:/my scripts"
 ```
 
-From Cygwin, launch the **native Windows Python** installation's `juart` executable (not Cygwin Python). Convert the directory only when using custom scripts:
+From Cygwin, convert the path for the native Windows Python that runs `juart`:
 
 ```bash
 juart --hdl-dir "$(cygpath -w /path/to/my-scripts)"
 ```
 
-On macOS, pass a POSIX path:
+macOS and Linux take a POSIX path:
 
 ```bash
 juart --hdl-dir ~/my-scripts
 ```
 
-Custom scripts on macOS use the same Quartus in-system memory Tcl commands: `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, and `update_content_to_memory_from_file`, including their `-timeout` option, and `qexit -success` / `qexit -error` (exit status 0 / 3, as with `quartus_stp`). On macOS these commands and `post_message`, which prints its message, are available, and `package require ::quartus::insystem_memory_edit` succeeds; other Quartus Tcl packages, commands, and variables such as `quartus(version)` are absent. Scripts run in the Tcl of the Python installation (8.6 or 9.0), and cable names have the form that `--list-cables` shows. On macOS, `begin_memory_edit` refuses instances that differ from the latest `get_editable_mem_instances` list for that device, and each data command re-reads its memory node's description immediately before its data transfer (about 50 ms on the verified board) and refuses to run if the instance changed during the edit. Reconfiguring the FPGA while a memory command is transferring data is outside this check; do not reconfigure the FPGA during memory commands. Custom scripts remain trusted code that runs with your authority (SOP 4).
+On macOS, scripts can call these Quartus in-system memory commands: `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file` and `update_content_to_memory_from_file`, each with its `-timeout` option, plus `qexit -success` and `qexit -error` (exit status 0 and 3, as in `quartus_stp`). `package require ::quartus::insystem_memory_edit` succeeds, and `post_message` prints its message. Other Quartus Tcl packages, commands and variables, such as `quartus(version)`, are absent on macOS. The scripts run in the Tcl of the Python installation (Tcl 8.6 or 9.0), and cable names have the form that `--list-cables` prints.
 
-Memory file arguments must use paths native to the **OS running Python**, or paths relative to its current working directory. A Windows Python process cannot use `/cygdrive/...` file paths directly; convert them before entering the command. Quote filenames or paths containing spaces. `--shell` does not change these path rules.
+On macOS, `begin_memory_edit` refuses an instance list that differs from the latest `get_editable_mem_instances` result for that device. Each data command reads its memory node's description again just before the transfer and stops if the instance has changed. Keep the FPGA configuration unchanged while a memory command runs.
 
-### 1.4 Copy and Build the Bundled FPGA Examples
+On every platform, `juart` starts the script through a guard that checks the cable, the device and the memory instance first (§5.4). Inside the script, `get_hardware_names`, `get_device_names` and `get_editable_mem_instances` return the checked cable, device and instance only; `-hardware_name` and `-device_name` are accepted in either order. A refusal by the guard prints one line that starts with `juart memory guard:`. An error raised by the script prints `juart memory script error:` followed by the Tcl stack, with the file and line.
 
-These resources belong to this source revision and newly built packages; published PyPI 0.2.0 predates bundling. From this checkout, run `uv run juart` instead of `juart` below.
+Scripts are trusted code: they run with your user rights and can start other tools. Use scripts you have read.
 
-The wheel and sdist include the scripts and FPGA design sources. `--copy-examples DIR` copies the bundled tree to a **new directory** and exits without loading Quartus or requiring hardware; existing destinations are refused. The examples target the **DE0-CV, Cyclone V 5CEBA4F23C7**: `echo` provides JTAG UART byte echo, and `echo_memory` adds a memory instance for the existing memory commands. Other boards require matching device and pin assignments.
+### 1.4 Bundled FPGA Examples
+
+`juart --copy-examples DIRECTORY` copies the bundled scripts and FPGA sources into a new directory and exits. It needs neither Quartus nor a board, and it refuses a directory that already exists.
 
 ```bash
-juart --copy-examples my-examples
-cd my-examples/fpga
+juart --copy-examples juart-examples
+cd juart-examples/fpga
 quartus_sh -t build.tcl echo
-# Alternatively, build UART echo with memory:
+# Or build the echo design with a memory instance:
 quartus_sh -t build.tcl echo_memory
 ```
 
-Building requires a **separate Quartus installation** with Cyclone V device support and the required vendor IP, with `quartus_sh` available on `PATH`. Copying alone needs none of these tools. Program the resulting `.sof` onto the matching board manually with Quartus Programmer before connecting; neither the copy command nor the build command automatically programs hardware or writes flash. FPGA design sources are redistributed with permission; retain the existing copyright and attribution notices. Vendor IP implementations remain under their vendor licenses, not the project's MIT license.
+| Design | Contents |
+| --- | --- |
+| `echo` | A JTAG UART that returns every byte it receives. `HEX1` and `HEX0` show the last received byte. |
+| `echo_memory` | The same echo, plus `DMEM`, a 256-word, 32-bit memory instance for `:mset` and `:mget`. `HEX1` and `HEX0` show the low byte of the `DMEM` word that `SW[7:0]` addresses. |
+
+Both designs target the DE0-CV board (Cyclone V 5CEBA4F23C7); `build.tcl` sets the device and the pin assignments. Another board needs its own device and pins. The build needs Quartus with Cyclone V device support and `quartus_sh` on `PATH`. It writes the project under `fpga/build/<design>/` and the bitstream to `fpga/build/<design>/output_files/<design>.sof`.
+
+Load the bitstream with Quartus Programmer on Windows or Linux, from the `fpga` directory:
+
+```bash
+quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.sof"
+```
+
+`-c` takes the cable name that `jtagconfig` prints. `juart` does not program FPGAs. The design stays loaded until the board loses power.
+
+§4.4 describes how the two designs react to the byte `0x04`. §9 lists the notices that apply to the example sources.
 
 ---
 
-## 2. Target Discovery & Connection Procedure
+## 2. Finding and Connecting to a Target
 
-### 2.1 Verify Native Libraries & Enumerate Cables
+### 2.1 Check Drivers and List Cables
 
-The default `--driver auto` resolves to `macos` on Darwin and `quartus` on Windows/Linux. Explicit incompatible drivers fail; there is no fallback. `--list-drivers` reports both real backend rows and checks files only, without loading native libraries or scanning USB. `--list-cables` does access hardware through the same backend used to connect.
+`--driver auto`, the default, selects `macos` on macOS and `quartus` on Windows and Linux. Naming the other platform's driver is an error.
 
-On Windows/Linux, replace the example path with your actual Quartus installation directory:
+`--list-drivers` prints one line per driver: its name, `available` or `unavailable`, and a detail, separated by tabs. It checks files only. `--list-cables` asks the selected driver for the connected cables and prints one identifier per line.
 
 ```powershell
-# PowerShell (Windows)
+# PowerShell (Windows); the first line is needed only when the Quartus tools are not on PATH
 $env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
-uv run juart --list-drivers
-uv run juart --list-cables
+juart --list-drivers
+juart --list-cables
 ```
 
 ```bash
-# Bash (Linux)
+# Bash (Linux); the first line is needed only when the Quartus tools are not on PATH
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
-uv run juart --list-drivers
-uv run juart --list-cables
+juart --list-drivers
+juart --list-cables
 ```
 
-Expected healthy checks:
-1. `--list-drivers` prints the selected platform's backend as `available` when its required files exist. This is not a native-load or hardware certification; the incompatible backend is unavailable.
-2. `--list-cables` prints one line per detected local JTAG cable (exact identifiers).
+```bash
+# macOS
+brew install libftdi libusb
+juart --list-drivers
+juart --list-cables
+```
 
-### 2.2 Launch & Target Selection
+On Windows and Linux, `juart` takes the Quartus installation from the first of these that applies:
 
-- **Unique cable, device, and UART instance**:
-  ```powershell
-  uv run juart --quartus-root $env:QUARTUS_ROOTDIR
-  ```
-- **Explicit target selection** (required when multiple cables/devices/instances exist or node scanning is incomplete):
-  ```bash
-  uv run juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
-  ```
-  - `--cable`: exact string reported by `--list-cables`.
-  - `--device`: 1-based JTAG chain device index (first device is `1`).
-  - `--instance`: vendor-reported JTAG UART instance index (`0`–`255`).
+1. `--quartus-root`
+2. `QUARTUS_ROOTDIR`
+3. the installation that holds the first `jtagconfig` or `quartus_stp` found on `PATH`
 
-For macOS, copy the exact `usbblaster:<pid-4hex>:<bus-decimal>:<address-decimal>:<serial-utf8-hex-or-dash>` cable ID. Missing/duplicate serials do not make devices interchangeable. Bus/address may change after replug; stale IDs fail rather than select a different cable. Device `1` is nearest TDO; instance is the actual runtime ID, including `0` and noncontiguous values, not an HDL request, hub address, or list index. An explicit `--device` limits the scan to that device; the scan of each scanned device must be complete and unambiguous. Only one selected target is active: disconnect before choosing a sibling. Nested/hierarchical hubs and untested cable/TAP variants are outside the supported envelope.
+The installation directory is the one that contains `bin64` (Windows) or `linux64` (Linux). A directory one level above it also works: `juart` then uses its `quartus` or `qprogrammer` subdirectory. With no installation found, `juart` prints `Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory; no Quartus installation was found through jtagconfig or quartus_stp on PATH.` On macOS, `--quartus-root` is an error and `QUARTUS_ROOTDIR` is ignored.
 
-For Windows/Linux, if discovery is ambiguous or incomplete, inspect the JTAG chain directly with the matching Quartus installation:
+The macOS driver loads two libraries. Their default paths are:
+
+| Python architecture | libftdi1 | libusb |
+| --- | --- | --- |
+| arm64 | `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` | `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` |
+| x86_64 | `/usr/local/opt/libftdi/lib/libftdi1.dylib` | `/usr/local/opt/libusb/lib/libusb-1.0.dylib` |
+
+For libraries in another location, set `JUART_LIBFTDI` and `JUART_LIBUSB` to the absolute paths of the two library files. Each variable replaces one default path, and an empty value counts as unset.
+
+A healthy macOS setup prints:
+
+```text
+quartus	unavailable	Quartus requires native Windows x64 or Linux x64 Python and matching libraries.
+macos	available	libftdi/libusb files found; architecture, permissions and USB ownership are checked in the worker.
+```
+
+`available` means the files exist. The driver loads them, and checks USB permissions, when it connects or lists cables. `--list-cables` is limited by `--connect-timeout` (§2.4). With no cable attached, it exits with status 1 and prints `No JTAG cables detected.`, or `jtagconfig discovery failed: ...` when Quartus `jtagconfig` reports the failure itself.
+
+### 2.2 Launch and Select a Target
+
+With one cable, one FPGA and one JTAG UART, start `juart` with no target options:
+
+```bash
+juart
+```
+
+With more than one candidate, `juart` names what it found, for example `Several JTAG cables found: <cables>. Select one with --cable.` or `Several JTAG UARTs found: device 1 instance 0, device 1 instance 1. Select one with --device and --instance.` Name the target:
+
+```bash
+juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
+```
+
+- `--cable`: the identifier exactly as `--list-cables` prints it.
+- `--device`: the position of the FPGA in the JTAG chain, starting at 1. The default is the only device with a JTAG UART.
+- `--instance`: the JTAG UART instance number, 0–255. The default is the only instance.
+
+A value outside these ranges, such as `--device 0` or `--instance 256`, is a usage error: `juart` prints the reason and exits with status 2. On Windows and Linux, a failure that `jtagconfig` reports for another cable leaves the connection to the cable named with `--cable` unaffected.
+
+On macOS a cable identifier has the form `usbblaster:<pid>:<bus>:<address>:<serial>`: the USB product ID as four hex digits, the USB bus and address in decimal, and the serial number as the hex of its UTF-8 bytes, or `-` when the cable reports none. Replugging a cable can change its bus and address, so copy the identifier from a fresh `--list-cables`. An identifier that matches no current cable gives `Cable <identifier> is not connected; run --list-cables and select a current ID.`
+
+```bash
+juart --cable 'usbblaster:6001:1:2:-' --device 1 --instance 0
+```
+
+On macOS, device 1 is the device nearest TDO, and `--instance` is the instance number the JTAG UART reports at run time. Without `--device` the driver scans every device in the chain for JTAG UARTs; with `--device` it scans that device only. §7.1 lists the chains it accepts.
+
+On Windows and Linux, the Quartus tool below shows the chain and its nodes in detail:
 
 ```bash
 jtagconfig --debug
 ```
 
-### 2.3 Startup Behavior & Worker Isolation
+### 2.3 Startup and Worker Processes
 
-- **Missing hardware on launch**: The CLI stays open in `DISCONNECTED` state so you can edit commands, configure logging, run `:!`, and later connect with `:c` (`:connect`).
-- **Process isolation**: Windows/Linux vendor calls execute in `_quartus_worker`; the first-party macOS USB-Blaster/JTAG/Atlantic engine executes in `_macos_worker`. Helpers use isolated Python (`-I -S`) and installed first-party modules, not a source checkout or third-party Python USB binding. The request deadline is at most 3 s by default, including admission; positive progress does not renew an individual request.
-- **Timeout safety**: A macOS local read deadline returns empty bytes; read cancellation does not kill a pending write. Failed native operations trigger separately bounded containment, preserving observed accepted prefixes and uncertain suffixes. Unconfirmed reap/release retains ownership and blocks replacement: confirm `DISCONNECTED` before external handoff. The Quartus backend specifically acknowledges vendor-accepted bytes **before** `flush()`, so a stalled vendor flush does not erase that evidence.
+- **First lines**: `juart` prints `Type : to enter a command - :h shows help, :q quits.` and connects. A successful connect prints `Connected: cable <cable>, device <device>, instance <instance>.` with the target it selected.
+- **No board at start**: `juart` prints `Connection failed: ...` with the cause and stays open in the `disconnected` state. Fix the cause and connect with `:c`.
+- **Worker processes**: each driver loads its native libraries in a separate worker process, and the terminal process loads none. The UART workers run in a session of their own (on Windows, a process group of their own), so `Ctrl+C` and, on macOS and Linux, a closed terminal window reach `juart` and not the worker; `juart` then releases the JTAG UART in order. The memory tools and `jtagconfig` run in the terminal's process group, so those signals reach them, and any process a memory script started, together with `juart`.
+- **One session at a time**: one `juart` process per OS account holds the hardware, from cable discovery until its worker has exited. A second session reports that the hardware is in use; `:d` and `:q` work in that second session as usual.
+- **Interrupted memory command**: a memory command whose `juart` process was killed leaves a record that blocks the hardware (§5.4). The next session's connect fails with a message that contains `An unreconciled memory journal blocks hardware access.`; `:d` clears the record and prints `Recovered an interrupted memory operation; its hardware result is unknown.`, and `:c` connects.
+- **No automatic resend**: after a timeout, a failed write or a reconnect, `juart` sends nothing again by itself. §6.1 describes what it reports.
+- **Termination signals**: `SIGTERM`, `SIGHUP` (a closed terminal window) and `SIGBREAK` (`Ctrl+Break` on Windows) end `juart` the way `:q` does: it releases the JTAG UART, stops the log and restores the terminal. The exit status is 128 plus the signal number, such as 143 for `SIGTERM` and 129 for `SIGHUP`. A signal that is ignored when `juart` starts, as `SIGHUP` is under `nohup`, stays ignored.
+- **Killed process**: when the `juart` process is killed outright, the UART worker on macOS and Linux ends by itself within about 5 seconds and releases the cable. On Windows the worker ends when its input closes.
+- **Cable outputs on macOS**: when the macOS driver closes the cable after `:d`, `:q`, a termination signal or a memory command, its last command switches the cable's JTAG outputs off. The command produces no clock edge, so the FPGA's JTAG state stays as it is.
+
+### 2.4 Timeouts
+
+| Option | What it limits | Range in seconds | Default | When the limit is reached |
+| --- | --- | --- | --- | --- |
+| `--connect-timeout SECONDS` | One connect: cable discovery, driver start and opening the JTAG UART together. Also `--list-cables`. | 0.1–60 | 3 | `juart` prints `Connection failed: ...` with a message that names the timeout, and stays open in the `disconnected` state. |
+| `--write-timeout SECONDS` | The time one write by the driver may take. `juart` sends in blocks of up to 256 bytes, with one write for a block or for the rest of it, and the time starts again when a write returns with accepted bytes. A `quartus` write returns once the JTAG UART has taken part or all of the block and the flush that follows has finished; a `macos` write returns once the whole block is accepted. | 0.1–60 | 2 | `juart` prints a `Send stopped: ...` line (§6.1) and `Transport failed: ...`, and the UART disconnects. |
+| `--memory-timeout SECONDS` | One `:mset` or `:mget` run. | 0.1–3600 | 120 | The transfer stops and `juart` prints `Memory command failed: Quartus memory operation timed out.` on Windows and Linux, or `Memory command failed: Memory tool operation timed out.` on macOS. |
+
+The ranges are the same for both drivers. A value outside its range, or one that is not a number, is a usage error with exit status 2.
 
 ---
 
-## 3. Terminal & Shell Runtime Playbook
+## 3. Terminals and Shells
 
-Shell selection (`--shell` / `COMSPEC` / `SHELL`) is independent of the Python runtime. Supported shells for `:!` are `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, and `tcsh`. On macOS and Linux any other shell also works: `:!` alone opens that shell, and `:! <command>` runs through `/bin/sh -c`.
+`:!` uses the shell given with `--shell`, or `COMSPEC` on Windows and `SHELL` elsewhere. `juart` passes a command to `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh` and `tcsh` with that shell's own command option. On macOS and Linux any other shell works too: `:!` alone opens that shell, and `:! <command>` runs the command through `/bin/sh -c`. On Windows the shell is `cmd`, PowerShell or one of the POSIX shells above.
+
+`juart` looks for the shell when `:!` is first used. A missing or unusable shell gives `Shell unavailable: ...`, and the message names `--shell` as the way to select another.
 
 ### 3.1 Native Windows (PowerShell, CMD, Git Bash)
 
-Use native Windows x64 Python paired with Windows Quartus (`bin64`):
+Use native Windows x64 Python with Windows Quartus (`bin64`):
 
 ```powershell
-# Explicit PowerShell for :!
-uv run juart --shell powershell.exe
+# PowerShell for :!
+juart --shell powershell.exe
 
-# Explicit Git Bash for :!
-uv run juart --shell "C:\Program Files\Git\bin\bash.exe"
+# Git Bash for :!
+juart --shell "C:\Program Files\Git\bin\bash.exe"
 ```
 
-### 3.2 Cygwin Bash & Mintty
+### 3.2 Cygwin Bash and Mintty
 
-Run the **native Windows** virtual environment's `python.exe` and point `--shell` to Cygwin Bash using `cygpath -w`:
+Run the `juart` installed for native Windows Python, and pass Cygwin Bash as a Windows path:
 
 ```bash
-/cygdrive/c/path/to/juart-cli/.venv/Scripts/python.exe -m juart --shell "$(cygpath -w /bin/bash)"
+juart --shell "$(cygpath -w /bin/bash)"
 ```
 
-- Cygwin normally populates its own `PATH` via its shell profile.
-- For a profile-free validation shell, prepend `/usr/bin:/bin` to that process's `PATH` so commands resolve to Cygwin tools—**do not** modify the Windows user/system `PATH`.
-- Verified environments: Cygwin Bash, Cygwin PTY, and a hidden Mintty window running native Windows Python (Mintty verification used programmatic keyboard input).
+- Cygwin Python is a different platform; use native Windows Python.
+- File arguments of `juart` commands are Windows paths. Convert `/cygdrive/...` paths with `cygpath -w` first.
+- A Cygwin login shell sets its own `PATH`. In a shell started without a profile, prepend `/usr/bin:/bin` to that shell's `PATH`.
 
-### 3.3 macOS Native Backend
+### 3.3 macOS
 
 ```bash
-brew install libftdi libusb
-uv run juart --list-drivers
-# Only when hardware access is intended:
-uv run juart --list-cables
-uv run juart --driver macos --shell /bin/zsh
+juart --shell /bin/zsh
 ```
 
-Use matching Python/Homebrew architecture. The default paths are the absolute Homebrew ones: arm64 `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` and `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib`; x86_64 uses the corresponding `/usr/local/opt/...` paths. For libraries installed elsewhere, set `JUART_LIBFTDI` and `JUART_LIBUSB` to the absolute paths of the two dylibs. The child retains both library handles. Packages include neither dylibs nor an `intel_jtag_uart` dependency. File checks do not prove the OS loader can resolve architecture and transitive dependencies. Reinstall matching Homebrew packages for absent/wrong-architecture/dependency errors; arbitrary CWD, PATH, or DYLD search is not a supported override.
+Python and Homebrew must share one architecture: arm64 Python with `/opt/homebrew`, x86_64 Python with `/usr/local`. A missing library or a wrong architecture is fixed by reinstalling `libftdi` and `libusb` with the matching Homebrew, or by pointing `JUART_LIBFTDI` and `JUART_LIBUSB` at libraries of the right architecture (§2.1).
 
-`--quartus-root` is rejected for the Mac backend; ambient `QUARTUS_ROOTDIR` is ignored. `--hdl-dir` takes a POSIX path to reviewed custom memory scripts (§1.3). USB permissions, cable ownership, and driver contention are distinct from library availability. Stop competing JTAG/programming tools before reconnecting; do not remove a live lock file. The global juart lease and source-compatible per-cable lock are retained until the worker is confirmed released. A failed release blocks reconnect and shell handoff; retry disconnect rather than bypassing ownership.
+The driver talks to the cable over USB directly, without Quartus and without a JTAG server. Quit other JTAG tools before connecting, because one program at a time can hold the cable.
 
-The receive ring is bounded to 65536 bytes with credit returned only on consumption; TX admission and RX consumption are independent. Worker TX is bounded to 4096 bytes, exchanges to 256 slots, encoded output to 32768 bytes (4096 reserved for control/progress), input lines to 16384 bytes, and controls to 16 entries with coalesced credit. OS pipes/native buffers and caller/Session/logger storage are additional finite storage, not part of a whole-process RSS claim. At zero RX credit TX may still proceed when the peer is writable.
+The driver holds up to 65536 received bytes for the terminal, and receiving continues while a write is waiting.
 
-Configurable native transfer timeouts are at most 100 ms and USB exchanges share a 2-s cap, clamped to the remaining request budget. Some libftdi enumeration/configuration/close APIs expose no timeout argument; process containment supplies the outer bound, not a claimed universal 100-ms native-return guarantee. If the CLI process ends, the worker ends itself about 5 seconds later even when such a call has not returned, which releases the shared lease. Session's 2-s no-positive-progress window is distinct from each request and from total stream duration. Local read cancellation/deadline does not kill a pending write. Only validated received acceptance records count as delivered; after crash/unplug an unacknowledged submitted suffix remains uncertain. There is no automatic replay. Restarting the worker does not reset FPGA FIFOs; restore a verified known hardware state before exact post-fault comparisons.
+### 3.4 WSL
 
-The installed integrated backend was exercised on macOS arm64, DE0-CV 5CEBA4F23C7 and USB-Blaster I serial `91d28408`: exact 65536-byte echoes, calibrated flow-controlled 1-MiB duplex (600.5 s within a predeclared 1200-s budget), 105 clean sequential cycles, cancellation/sibling isolation, worker kill, and known-state recovery. Actual USB removal also cut board power; observed disappearance occurred between successful probes, followed by confirmed replug, fresh IDCODE and SRAM restoration, and an exact new-tag 65536-byte echo. This does not prove isolated USB loss with the board powered or removal during a native write. Final architecture, QA and acceptance reviews passed for this bounded UART implementation. Historical engine/adapter runs are provenance only. Wheels/sdists contain first-party modules and examples, not FPGA images or native libraries. No universal-binary, pipx, arbitrary-hardware, or release certification is implied.
+Choose one of two setups:
 
-### 3.4 WSL (Windows Subsystem for Linux)
-
-Choose one consistent runtime stack and verify physical communication on that path:
-
-1. **Windows interop**: Invoke native Windows Python (`python.exe` / `.venv/Scripts/python.exe`) with Windows Quartus `bin64`.
-2. **Native Linux inside WSL**: Use Linux x64 Python with Linux Quartus (`linux64`) plus working USB forwarding or JTAG server connectivity:
+1. **Windows tools from WSL**: run native Windows Python and Windows Quartus (`bin64`).
+2. **Linux inside WSL**: use Linux x64 Python and Linux Quartus (`linux64`), with USB forwarding or a reachable JTAG server:
    ```bash
-   uv run juart --quartus-root /opt/intelFPGA/quartus --shell /bin/bash
+   juart --quartus-root /opt/intelFPGA/quartus --shell /bin/bash
    ```
 
 ---
 
-## 4. Operating Modes, Status Bar & Command Reference
+## 4. Modes, Status Line and Commands
 
-### 4.1 Reading the Status Bar
+### 4.1 Status Line
 
-The top inline status line continuously displays live session state, separate from scrolling `[RX]` and `[juart]` output lines:
+The status line sits above the input line and shows the live session state. Received data scrolls above it as `[RX]` lines, and messages from `juart` as `[juart]` lines.
+
+In the text view, `juart` prints received data line by line, however the bytes arrive: CR, LF and CRLF each end one line. Text without a line end, such as a prompt, appears after 0.1 seconds without new data, when it reaches 4096 bytes, before any `[juart]` message, and when the view or the connection state changes. The hex view prints one row of byte pairs for each read.
 
 ```text
 [connected] [buffer] [TRANSMIT] [pending 12 bytes] [log on] [view text]
 ```
 
-| Field | Values / Meaning |
+| Field | Values |
 | --- | --- |
 | Connection state | `disconnected`, `connecting`, `connected`, `disconnecting`, `error` |
-| Transmission mode | `direct` (default on startup) or `buffer` |
-| Input context | `TRANSMIT`, `COMMAND`, or `SHELL` |
-| Pending bytes | Byte count currently held in the local text buffer (`0`–`4096`) |
-| Sending badge *(active TX only)* | `[sending <accepted>/<requested>]` while a write is in flight |
-| Logging state | `log on` or `log off` |
+| Transmission mode | `direct` (at start) or `buffer` |
+| Input context | `TRANSMIT`, `COMMAND` or `SHELL` |
+| Pending bytes | Bytes held in the `buffer` mode editor, 0–4096 |
+| Progress, shown while busy | `[sending <accepted>/<requested>]` during a write; `[memory busy; Ctrl+C cancels; input discarded]` during a memory command |
+| Log | `log on` or `log off` |
 | Receive view | `view text` or `view hex` |
 
-### 4.2 Commands & Keybindings
+### 4.2 Commands and Keys
 
-Press `:` in either mode to enter `COMMAND` context (`Esc` cancels and restores pending buffer text).
+Press `:` in either mode to open the command line.
 
-| Command / Key | Action |
+| Command or key | Action |
 | --- | --- |
-| `:direct`, `:buffer` | Switch transmission mode. Submit or clear any pending buffer before switching back to `:direct`. |
-| `:c` / `:connect` | Connect to the target UART. |
-| `:d` / `:disconnect` | Release UART ownership cleanly while keeping the CLI open and preserving pending buffer text. |
-| `:r` / `:reconnect` | Disconnect, then connect again. |
-| `:s` / `:status` | Print full status summary including `shell` and `last_error`. |
-| `:i` / `:info` | Print driver, resolved `cable` / `device` / `instance`, state, and worker PIDs. |
-| `:h` / `:help` | Print in-terminal command and keybinding help. |
-| `:q` / `:quit`, `Ctrl+C` | Release UART resources, discard pending buffer (with byte count notice), flush/stop logging, and exit. During memory access, `Ctrl+C` cancels the operation without quitting. |
-| `:hex <pairs>` | Send 1–4096 space-separated two-digit hex bytes without appending CR/LF (requires empty buffer and idle connection). |
-| `:memset <instance> <filename>` / `:mset <instance> <filename>` | Write memory from an existing input file with a lowercase `.mif` or `.hex` extension. Instance name must match exactly; no wildcards. `:memeset` is also accepted. |
-| `:memget <instance> <filename>` / `:mget <instance> <filename>` | Dump/read back memory to a fresh output filename with a lowercase `.mif` or `.hex` extension; refuses an existing output file. Instance name must match exactly; no wildcards. |
-| `:view text`, `:view hex` | Switch RX display format (`text` escapes non-printable/control bytes as `\xNN`; `hex` prints uppercase byte pairs). |
-| `:log start <path>` | Create a new JSONL log file exclusively (`:log start "path with spaces.jsonl"`). |
-| `:log stop` | Flush, close, and report final written/unwritten log counts. |
-| `:! <command>`, `:!` | Run one shell command or start an interactive shell while `DISCONNECTED`; returns to preserved editor state. |
-| `::` | Send (`direct`) or insert (`buffer`) a literal colon (`:`). |
-| `Esc` | In `COMMAND`: cancel command. In `buffer`: clear the pending line. |
-| `Backspace`, `Delete`, `Left`/`Right`, `Home`/`End` | Edit/navigate in `buffer` or `COMMAND`. In `direct`, `Backspace` sends `0x08`. |
-| `Tab`, `Up`/`Down` *(in `COMMAND`)* | Complete command/subcommand names; browse session-local history (last 100 entries; excludes `:!`, `:hex`, `:log`, and memory commands including their aliases). |
+| `:c` / `:connect` | Connect to the selected JTAG UART. |
+| `:d` / `:disconnect` | Release the JTAG UART. `juart` stays open and keeps unsent input. |
+| `:r` / `:reconnect` | Disconnect, then connect. |
+| `:s` / `:status` | Print the connection state, mode, pending bytes, view, log, shell and last error. |
+| `:i` / `:info` | Print the driver, cable, device, instance and state, then the driver's details as `metadata.<name>`, one `key: value` per line. |
+| `:h` / `:help` | Print the command and key summary. |
+| `:q` / `:quit`, `Ctrl+C` | Disconnect, stop the log and exit. Unsent `buffer` input is discarded with a notice of its byte count. During a memory command, `Ctrl+C` cancels that command and `juart` keeps running. |
+| `:direct`, `:buffer` | Switch the transmission mode. `:direct` needs an empty editor: send the line with `Enter` or clear it with `Esc` first. |
+| `:hex <pairs>` | Send 1–4096 bytes given as two-digit hex pairs separated by spaces. Nothing is appended. The `buffer` editor must be empty. |
+| `:view text`, `:view hex` | Choose how received bytes appear. `text` shows printable ASCII, Tab, CR and LF as they are and every other byte as `\xNN`. `hex` shows uppercase pairs. |
+| `:mset <instance> <file>` / `:memset <instance> <file>` | Write an existing `.mif` or `.hex` file into a memory instance (§5.4). `:memeset` is also accepted. |
+| `:mget <instance> <file>` / `:memget <instance> <file>` | Read a memory instance into a new `.mif` or `.hex` file (§5.4). |
+| `:log start <path>` | Start a JSONL log in a new file and print `Logging to <absolute path>.` Quote a path that contains spaces. A leading `~` stands for your home directory. |
+| `:log stop` | Close the log and print the last written sequence number. Without a running log it prints `Logging is not active.` |
+| `:! <command>`, `:!` | Run one shell command, or open an interactive shell. The session must be disconnected. |
+| Any other name | `juart` prints `Unknown command: <name>. Use :help for available commands.` |
+| `::` | Send a literal `:` in `direct` mode; insert it in `buffer` mode. |
+| `Esc` | On the command line: cancel. In `buffer` mode: clear the editor. |
+| `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End` | Edit the `buffer` line or the command line. In `direct` mode `Backspace` sends `0x08`. |
+| `Tab`, `Up`, `Down` on the command line | Complete a command name; recall one of the last 100 commands. `:!`, `:hex`, `:log` and the memory commands are kept out of the history. |
 
-### 4.3 Exact Byte Semantics (`direct` vs. `buffer`)
+### 4.3 Bytes Sent in `direct` and `buffer` Modes
 
-| Input | `[direct]` Mode | `[buffer]` Mode |
+| Input | `direct` mode | `buffer` mode |
 | --- | --- | --- |
-| Printable ASCII (`0x20`–`0x7E`) | Transmitted immediately (local TX echo is off) | Inserted at cursor (max 4096 bytes) |
-| `Tab` | Sends `0x09` immediately | Inserted into buffer (`0x09`) |
-| `Enter` | Sends CR (`0x0D`) immediately | Submits **only** the edited bytes (no CR/LF added). Empty idle `Enter` sends nothing, even while disconnected. |
-| `Backspace` | Sends `0x08` immediately | Deletes character before cursor |
-| `Ctrl+D` | Sends `0x04` immediately | Ignored (editor unchanged) |
-| Explicit CR / LF | `Enter` sends CR; use `:hex 0a` for LF | Use `:hex 0d` or `:hex 0a` when the device protocol expects a terminator |
-| Single-line ASCII/Tab paste | Follows `:` command transition rules | Follows `:` command transition rules |
-| Multiline / control-byte paste | Rejected atomically as a whole | Rejected atomically as a whole |
+| Printable ASCII (`0x20`–`0x7E`) | Sent at once. `juart` does not echo it locally. | Inserted at the cursor, up to 4096 bytes. |
+| `Tab` | Sends `0x09`. | Inserts `0x09`. |
+| `Enter` | Sends CR (`0x0D`). | Sends the edited bytes and nothing else. With an empty editor it sends nothing. |
+| `Backspace` | Sends `0x08`. | Deletes the character before the cursor. |
+| `Ctrl+D` | Sends `0x04`. | Ignored. |
+| CR or LF on demand | `Enter` sends CR; `:hex 0a` sends LF. | `:hex 0d` or `:hex 0a`, with an empty editor. |
+| Pasted single line of ASCII and Tab | Handled like typed keys, including `:`. | Handled like typed keys, including `:`. |
+| Pasted text with line breaks or other control bytes | Rejected as a whole. | Rejected as a whole. |
 
-- **Disconnected editing**: Text edited in `buffer` mode while `DISCONNECTED` is preserved across `:connect` and requires an explicit `Enter` after connecting.
-- **Busy lock**: While a buffered or HEX transmission is in flight, buffer editing, new submissions, and mode switches are locked until delivery settles.
+- Text typed in `buffer` mode while disconnected stays in the editor. After `:c`, press `Enter` to send it.
+- While a `buffer` or `:hex` write is in progress, `juart` refuses editing, new submissions and mode changes with a `Busy sending; ...` message. They work again when the write has finished.
 
-### 4.4 Device Protocol Note (Byte-Echo & Control Bytes)
+### 4.4 Bundled Echo Design and Byte `0x04`
 
-`juart-cli` requires a JTAG UART design and chain supported by the selected backend; it does not certify arbitrary designs or nested SLD hubs. Byte interpretation depends on the loaded design. For example, on a typical byte-echo FPGA design with a 2-digit 7-segment HEX display:
-- Sending `Ctrl+D` (`0x04`) in `direct` mode may trigger an application-level EOT/stop state (requiring a board reset button, such as `KEY[1]`, to reset the application and UART/FIFOs).
-- Submitting `abc` in `buffer` mode transmits exactly `61 62 63`. If the board's 7-segment digits display only the **last received byte**, they retain `63` (not the full string), and sending an explicit CR afterwards (`:hex 0d` or `Enter` in `direct` mode) updates the display to `0D`.
+What a byte means depends on the design in the FPGA. The two bundled designs behave as follows.
+
+- Each received byte is written back unchanged. Sending `abc` in `buffer` mode transmits `61 62 63` and returns the same three bytes.
+- The byte `0x04` is also written back, and the design then enters its stop state: it reads and writes no further UART data. `Ctrl+D` in `direct` mode and `:hex 04` both send this byte.
+- Pressing `KEY[1]` returns the design to echoing. It resets the echo state machine and the design's UART FIFOs, which discards the bytes held in them.
+- `LEDR[9:8]` shows the state machine value: `0` reading, `1` writing, `2` stopped.
+- In `echo`, `HEX1` and `HEX0` show the last received byte: after `abc` they read `63`, and after an `Enter` in `direct` mode `0D`.
 
 ---
 
-## 5. Standard Operating Procedures (SOPs)
+## 5. Procedures
 
-### SOP 1: Reprogram FPGA Without Losing Your Session or Draft
+### 5.1 Reprogram the FPGA and Keep the Session
 
-Use this sequence whenever an external tool (such as `quartus_pgm`) needs exclusive JTAG access:
+Use this whenever another tool, such as `quartus_pgm`, needs the cable.
 
-1. *(Optional)* Switch to `:buffer` and keep any draft payload in the editor—it will be preserved.
+1. *(Optional)* Switch to `:buffer`; a draft in the editor is kept.
 2. Release the JTAG UART:
    ```text
    :d
    ```
-   Verify the status bar shows `[disconnected]`.
-3. Run the external programmer through shell handoff (or open an interactive shell with `:!`):
+   The status line shows `[disconnected]`.
+3. Run the programmer through the shell:
    ```text
    :! quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;path/to/design.sof"
    ```
-   While inside the child shell, `Ctrl+C` targets the child process rather than exiting `juart`.
-4. Confirm the shell exits cleanly (`[juart] Shell exited with status 0.`). Your mode and pending buffer are restored automatically, with **no** automatic transmission.
-5. Re-acquire the UART:
+   Inside the shell, `Ctrl+C` goes to the running command and `juart` stays open.
+4. `juart` prints `Shell exited with status 0.` and restores the mode and the draft. Nothing is sent.
+5. Connect again:
    ```text
    :c
    ```
-6. Press `Enter` deliberately when you are ready to transmit the preserved buffer.
+6. Press `Enter` when you want to send the draft.
 
-### SOP 2: Record a Structured JSONL Communication Log
+### 5.2 Record a JSONL Log
 
-1. Start logging to a **new** file path (existing files are never overwritten; opened with exclusive creation `'x'`):
+1. Start a log in a new file. An existing file is refused.
    ```text
    :log start "logs/run-01.jsonl"
    ```
-   Verify `[log on]` appears in the status bar.
-2. Perform your UART operations. Each JSONL line contains UTC microsecond `timestamp`, monotonically increasing session `sequence`, `event`, `driver`, and `target` (`cable`, `device`, `instance`):
-   - `state`: `state`, `code` (lifecycle transitions and `log_started`)
-   - `tx`: `data` (lowercase hex of bytes accepted by the driver)
-   - `rx`: `data` (lowercase hex of raw bytes received)
-   - `send_result`: `requested`, `accepted`, `uncertain`
-3. Stop and flush the log cleanly:
+   `juart` prints `Logging to <absolute path>.` and the status line shows `[log on]`.
+2. Use the UART. Each line of the file is one JSON record with `timestamp` (UTC, microseconds), `sequence`, `event`, `driver` and `target` (`cable`, `device`, `instance`), plus the fields of its event:
+   - `state`: `state` and `code`, written at each connection state change and when the log starts. After a failure, `code` names the cause (§6.2).
+   - `tx`: `data`, the bytes the driver accepted, as lowercase hex
+   - `rx`: `data`, the bytes received, as lowercase hex
+   - `send_result`: `requested`, `accepted` and `uncertain`
+3. Stop the log:
    ```text
    :log stop
    ```
-   Check the notice: `Log stopped: last sequence N, unwritten 0.`
+   `juart` prints `Log stopped: last sequence N, unwritten 0.`
 
-> **Privacy & Retention**:
-> - Device traffic in `tx`/`rx` may contain sensitive data—manage log file retention and permissions yourself.
-> - Logs deliberately **exclude** editor drafts, command history, and shell command text.
-> - `:!`, `:hex`, `:log`, `:memeset` / `:mset`, and `:memget` / `:mget` commands are also excluded from in-session command history; memory file paths are not retained there.
+The log keeps recording while a `:!` shell runs, including when `Ctrl+C` is pressed in that shell. When `juart` quits or receives a termination signal (§2.3), it writes the final records and closes the file.
 
-### SOP 3: Send Exact Binary Frames via `:hex`
+> **Privacy**: `tx` and `rx` hold the device traffic as sent and received; store and share log files accordingly. The log leaves out editor drafts, command history and shell command text.
 
-1. Ensure the session is `[connected]`, idle (not currently sending), and `pending 0 bytes` (clear buffer with `Esc` if needed).
-2. Transmit 1–4096 space-separated two-digit hex byte pairs:
+### 5.3 Send Exact Bytes with `:hex`
+
+1. The session is `[connected]`, no write is in progress, and the status line shows `pending 0 bytes` (`Esc` clears the editor).
+2. Send 1–4096 bytes:
    ```text
    :hex 61 62 63 0d
    ```
-3. *(Optional)* Switch to `:view hex` to inspect exact returned byte values without ASCII interpretation.
+3. *(Optional)* `:view hex` shows the returned bytes as hex pairs.
 
-### SOP 4: Dump, Write, and Read Back In-System Memory
+### 5.4 Read and Write In-System Memory
 
-This procedure applies to Windows/Linux Quartus and to the native macOS driver alike. On macOS, the memory tool runs in an isolated child process that holds the shared juart hardware lease, the same exclusion as UART.
+`:mget` reads a memory instance into a file and `:mset` writes a file into it. The examples use `DMEM`, the instance of the bundled `echo_memory` design.
 
-**macOS qualified scope**: physically verified on DE0-CV Cyclone V 5CEBA4F23C7 (IDCODE `0x02B050DD`) over USB-Blaster, with runtime-modifiable RAM instances of 2, 7, 8, 32, and 40 bits; `.mif` and `.hex`; full, partial, and offset reads and writes cross-checked against Quartus 25.1std dumps and the design's own UART readback; custom `--hdl-dir` scripts; and timeout and cancel recovery. Memory nodes of SLD node version 1 and 2 are supported (current Quartus generates version 2); a design containing a version-0 memory node is refused with a message to rebuild it with a current Quartus. Measured speed on that board: about 5,000 32-bit words/s read and 8,500 words/s write.
-
-Lease state uses an absolute `XDG_STATE_HOME/juart` on Linux and macOS, or `~/.local/state/juart` when `XDG_STATE_HOME` is unset, empty, or relative. Windows requires an absolute `LOCALAPPDATA` and uses its `juart` subdirectory. Invalid default roots fail closed rather than depending on the working directory.
-
-**Stop all older `juart` sessions and their workers before upgrading.** Older clients and unrelated JTAG applications do not participate in the shared lease and are not automatically detected or stopped. They must remain stopped during memory operations.
-
-Temporary staging requires protected ancestry: unsafe shared, non-sticky temporary roots are rejected before native launch. Root/current-user-owned sticky directories such as Linux `/tmp` are permitted, as is the private per-user macOS `TMPDIR`; Windows requires a private temporary root. Configure the OS temporary directory accordingly.
-
-Write commands capture a private `.mif`/`.hex` snapshot during preflight, before asynchronous UART disconnection. Later source-file edits or replacement do not affect the captured input. The snapshot remains available while native release is uncertain and is deleted after confirmed cleanup. Abrupt process termination can leave private temporary files; they are never replayed automatically. This is not a sandbox against trusted scripts or malicious code running as the same user.
-
-Linux memory operations require kernel **5.3+** and usable `pidfd_open` / `pidfd_send_signal` calls. Capability checks reject unsupported or syscall-restricted environments before tool launch. A shared cross-process lease permits only one hardware-owning `juart` per OS account and state directory. A connected UART keeps that lease until its worker is closed and reaped; another CLI must wait for disconnection before memory access.
-
-With the bundled memory-only scripts or reviewed memory-only custom scripts, these commands access memory in the **already loaded FPGA design** without requesting FPGA programming or flash writes. External Tcl runs with your full user authority and is **not sandboxed**: a configured script can program/flash hardware or execute other tools. The selection guard does not constrain arbitrary Tcl effects; inspect and trust the scripts before use. They use **the session's selected cable**; without a selected cable, exactly one cable must be attached. The device must be the **only device in that cable's chain**, and the memory instance needs a **unique exact name**. A selected cable that is not found, several cables without a selection, several devices, or duplicate/missing instance names are rejected; specifying `--device` does not make a multi-device chain acceptable. Use the memory instance name, not the UART instance index, and do not use wildcards.
-
-1. Complete the setup in §1.3. Identify the actual instance name (the example `RAM_A` is illustrative), prepare an existing input file, and create the destination directory. Extensions must be lowercase `.mif` or `.hex` (not `.MIF` / `.HEX`).
-2. Wait until UART transmission is idle: an active sender causes the memory command to be rejected, not queued.
-3. Dump the current memory to a **new** filename:
+1. Read the current contents into a new file:
    ```text
-   :memget RAM_A "memory dumps/before.mif"
+   :mget DMEM "dumps/before.mif"
    ```
-4. Write the contents of an **existing** input file:
+2. Write an existing file (`:memset` is the same command):
    ```text
-   :memeset RAM_A "memory images/update.mif"
+   :mset DMEM "images/update.mif"
    ```
-5. Read back to another **fresh** filename and inspect/compare the files with a suitable external tool:
+3. Read back into another new file and compare the files with a tool of your choice:
    ```text
-   :mget RAM_A "memory dumps/after.mif"
+   :mget DMEM "dumps/after.mif"
    ```
-   `:mset` is the alias of `:memeset`; `:mget` is the alias of `:memget`. Reusing an existing output filename is refused—choose a new one.
 
-For each operation, `juart` automatically disconnects the UART if connected. It restores the connection **only if it was connected beforehand and only after child-process termination and reap are confirmed**, including when the memory operation fails. An initially disconnected session remains disconnected. If process cleanup cannot be confirmed, automatic reconnection is withheld. Reconnection failure is reported **separately** from the memory operation result; inspect `:s` and recover with `:c` after resolving the cause. The transmission mode, pending buffer, and cursor are preserved, and **no UART data is automatically sent**.
+**Rules**
 
-On Windows/Linux, if the CLI is forcibly terminated, OS containment terminates its memory tool (the Windows job tree, or the directly executed native tool on Linux). An interrupted-operation record blocks new `juart` hardware discovery and connection under the same OS account. Use `:d` to reconcile confirmed process release, then `:c` to reconnect. If release remains unconfirmed, recovery stays blocked; do not delete the ownership files to bypass it. Reconciliation does not prove memory contents are intact, and no operation is replayed. This protection does not coordinate unrelated vendor applications or other user accounts. On macOS, ownership during a memory operation is the shared juart hardware lease held by the memory tool's child process, and an operation record is written before the tool starts. If the CLI process ends, the memory tool exits as soon as its standard-input pipe closes, which releases the shared lease. The record then blocks new `juart` hardware discovery and connection until `:d` reports that the interrupted operation's hardware result is unknown; then reconnect with `:c` and read the memory back before relying on it. While another `juart` process still holds the hardware, `:d` leaves that process's record in place and says so.
+- The command uses the session's cable: the one given with `--cable`, or the one the session connected to. Other cables may be attached. A session with neither needs exactly one attached cable.
+- The FPGA is the only device in that cable's chain. With more devices the command stops before any transfer, whatever `--device` selects.
+- The instance name matches exactly one memory instance, and names are case-sensitive. The characters `*`, `?`, `[`, `]` and `\` are refused. When no instance or more than one has the name, the message lists the instances found as `index: name (depth x width)`.
+- The file name ends in lowercase `.mif` or `.hex`. Quote a path that contains spaces. A leading `~` stands for your home directory. Relative paths start at the directory where `juart` was launched; Windows Python takes Windows paths.
+- `:mset` reads an existing file. `juart` copies it before the transfer starts, so later edits to the file leave the running command unchanged.
+- `:mget` writes a new file in an existing directory and refuses an existing file. The destination file system must support hard links, as NTFS, ext4 and APFS do. `juart` checks this before it releases the UART, by creating and removing two files named `.juart-memory-<random>` in the directory. On Linux and macOS the new file is readable and writable by its owner only (mode 0600).
+- No write is in progress when the command starts.
 
-Tool output is streamed live with terminal control characters safely rendered, with a **combined stdout/stderr limit of 1 MiB** and a **120-second timeout**. An output-limit breach or timeout fails the operation and triggers process cleanup. Press `Ctrl+C` to cancel the memory operation without quitting. Other typing/pastes during it are discarded, not replayed. A failed or cancelled write may have partially changed memory; read back before retrying. Writes are never automatically retried. On macOS, a timeout or cancel stops the memory tool's child process and restores the UART target under the rules above. The native dump writer uses private staging, never a temporary pathname in the requested shared output directory. After confirmed release, `juart` copies through an open temporary-file descriptor on the destination filesystem and publishes without replacing existing files. Other users with directory-write authority can still modify the published entry afterward. Dump publication requires a filesystem supporting hard links (such as NTFS or ext4); unsupported filesystems fail without overwriting the destination. The general-purpose `:!` shell handoff remains available under its existing disconnected-only rules.
+**What happens to the UART**
 
-**Memory file handling**: on macOS, `juart` writes dumps in the Quartus layout and parses input files itself, matching Quartus behavior:
+`juart` releases the JTAG UART, runs the transfer, and connects again when the UART was connected before; a session that was disconnected stays disconnected. The mode and the `buffer` draft are kept, and nothing is sent. A failed reconnect is reported separately from the memory result; check `:s` and connect with `:c`. The messages of a write start with `Memory memeset:` and those of a read with `Memory memget:`.
 
-- MIF `ADDRESS_RADIX` / `DATA_RADIX` default to `HEX`; `DEC` is signed.
-- MIF `WIDTH` and `DEPTH` are required, and `WIDTH` must match the instance. A smaller file `DEPTH` leaves the remaining words 0; a larger one contributes only the first words.
-- Unmentioned addresses are 0, later assignments win, and `[a..b] : v0 v1;` repeats the list across the range.
-- Intel HEX keeps the low `WIDTH` bits of each word, ignores words beyond the depth, and accepts several words per record for widths that are multiples of 8.
-- For widths that are not a multiple of 8, macOS refuses a HEX data record holding more than one word, because Quartus decodes such records inconsistently.
-- macOS parses input files of up to 64 MiB, for instances of up to 16,777,216 words and 4,096 bits. Every assignment counts each word it writes, overlapping assignments included. A file whose assignments write more than 67,108,864 words in total is refused, even when later assignments repeat earlier values. A MIF range with more values than addresses is also refused.
-- macOS refuses any memory command on an instance whose full dump could exceed 64 MiB, before any data transfer: for example more than 1,398,098 words of 32 bits, or more than 3,947,573 words of 1 bit. A dump larger than 64 MiB, including one written by a custom script, is not published.
+**While the transfer runs**
+
+- The output of the script appears in the terminal. More than 1 MiB of output, or a run longer than `--memory-timeout` (120 seconds by default, §2.4), stops the command.
+- `Ctrl+C` cancels the command. Other keys and pastes are discarded.
+- A stopped or cancelled `:mset` may have written part of the file. `juart` prints `Memory may be partially modified; read back before retrying. No automatic retry.` Read the instance back before the next write.
+
+**One owner per account**
+
+One `juart` process per OS account holds the hardware. A connected session holds it until it disconnects, so a second `juart` runs memory commands after the first has disconnected. `juart` 0.1.x and other JTAG programs are outside this arrangement: close them before running memory commands, and close every older `juart` session before upgrading.
+
+The ownership records live in `XDG_STATE_HOME/juart` on Linux and macOS (`~/.local/state/juart` when `XDG_STATE_HOME` is unset, empty or relative) and in `%LOCALAPPDATA%\juart` on Windows. Leave these files in place. `juart` creates the directory, and each missing directory above it, for your account alone (mode 0700 on Linux and macOS). Every directory on the path must be one that no other account can replace: on Linux and macOS it belongs to you or to root and is writable by its owner only, or is a sticky directory such as `/tmp`. Otherwise `juart` prints `Memory state directory ancestry cannot be trusted: ...` with the directory; correct the ownership and permissions of that directory, or set `XDG_STATE_HOME` (on Windows `LOCALAPPDATA`) to a directory that only your account can modify.
+
+`juart` stages files in the system temporary directory, which must be private to your user or a sticky directory such as `/tmp`.
+
+When `juart` is killed during a memory command, the transfer is stopped with it and the record of the interrupted command stays behind. The next `juart` session then fails to connect with a message that contains `An unreconciled memory journal blocks hardware access.`, and `--list-cables` reports the same. In that session, `:d` clears the record once the old processes are gone and prints `Recovered an interrupted memory operation; its hardware result is unknown.`; `:c` then connects. While another `juart` process still holds the hardware, `:d` prints `Another juart process holds the hardware; its memory operation record remains.` The memory contents after an interrupted `:mset` are unknown; read them back.
+
+**Linux**
+
+Memory commands need kernel 5.3 or newer with `pidfd_open` and `pidfd_send_signal` available. `juart` checks this before it starts the transfer.
+
+**macOS file handling**
+
+On macOS, `juart` parses input files and writes dumps itself, following Quartus:
+
+- MIF `ADDRESS_RADIX` and `DATA_RADIX` default to `HEX`; `DEC` data is signed.
+- MIF `WIDTH` and `DEPTH` are required, and `WIDTH` must equal the instance width. A file with a smaller `DEPTH` leaves the remaining words 0; a file with a larger `DEPTH` supplies the first words.
+- Addresses the file leaves out are 0, a later assignment replaces an earlier one, and `[a..b] : v0 v1;` repeats the value list across the range.
+- Intel HEX keeps the low `WIDTH` bits of each word and ignores words beyond the depth. For widths that are multiples of 8, a record can hold several words. A line of a `.hex` file has at most 521 characters, the length of the longest Intel HEX record.
+- For other widths, a HEX data record holds one word; a record with more is refused.
+- Input files are at most 64 MiB, for instances of up to 16,777,216 words and 4,095 bits. A file whose assignments write more than 67,108,864 words in total is refused, as is a MIF range with more values than addresses.
+- An instance whose full dump could exceed 64 MiB is refused before any transfer: for example more than 1,398,098 words of 32 bits, or more than 3,947,573 words of 1 bit.
+- Memory nodes of SLD version 1 and 2 are supported; current Quartus generates version 2. A version 0 node is refused with a message to rebuild the design with a current Quartus.
+- On the DE0-CV the driver reads about 5,000 32-bit words per second and writes about 8,500.
 
 ---
 
-## 6. Failure Recovery & Troubleshooting Matrix
+## 6. Troubleshooting
 
-### 6.1 Transmission / Delivery Errors
+### 6.1 Send Failures
 
-| Outcome | What `juart` Does | Operator Action |
+| Message | What `juart` did | What to do |
 | --- | --- | --- |
-| **Confirmed zero-byte failure** (`accepted=0`, `uncertain=False`) | Retains the text buffer (or prints a retryable `:hex ...` command). | Resolve the connection/device issue (`:r`), then explicitly press `Enter` or re-run `:hex`. |
-| **Partial or uncertain delivery** (`accepted > 0` or `uncertain=True`) | Clears the active editor, logs `send_result`, reports `accepted/requested`, and prints a recoverable `Snapshot: ...`. | Inspect target device state before re-entering the payload manually. **Automatic replay is intentionally disabled** to prevent duplicate commands. |
-| **Write stall / timeout** | Contains the selected backend worker, transitions through `ERROR` to `DISCONNECTED` only after confirmed release, and reports the observed accepted prefix. | Check cable/board responsiveness, run `:s` / `:i`, then `:c` once hardware is healthy. |
+| `Send stopped: accepted 0/N, uncertain=False; buffer retained for explicit retry.` | Sent nothing and kept the editor line. | Fix the connection (`:r`), then press `Enter`. |
+| `Send stopped: accepted 0/N, uncertain=False; queued direct input discarded.` | Sent nothing in `direct` mode and dropped the keys that were waiting. | Fix the connection (`:r`), then type again. |
+| `Send stopped: accepted 0/N, uncertain=False. Retry explicitly: :hex ...` | Sent nothing and printed the command to repeat. | Fix the connection, then run the printed `:hex` command. |
+| `Send stopped: accepted A/N, uncertain=... Snapshot: ... Re-enter deliberately; no automatic replay.` | The driver accepted `A` bytes, or cannot tell how many. The editor is cleared and the payload is printed. | Check the state of the device, then enter the remaining bytes yourself. |
+| `Transport failed: Write made no progress.` | No byte was accepted within `--write-timeout`, so `juart` closed the connection. | Check that the design reads its JTAG UART, then `:c`. `--write-timeout` sets a longer wait (§2.4). |
+| `Transport failed: ...` | Closed the connection after a driver error; the state passes through `error` to `disconnected`. | Check the cable and board, look at `:s`, then `:c`. |
 
-### 6.2 Connection, Driver & Discovery Diagnostics
+### 6.2 Connection and Driver Errors
 
-| Symptom / Error Category | Likely Cause | Recovery Steps |
+| Message or symptom | Cause | What to do |
 | --- | --- | --- |
-| Quartus `architecture` — requires native Windows x64 or Linux x64 Python | Unsupported or mismatched Quartus runtime. | Match x64 Python to Quartus on Windows/Linux; use `macos` on macOS. |
-| macOS `library` / dependency or wrong-architecture failure | Missing or mismatched Homebrew dylibs or transitive dependencies. | Use matching 64-bit Python and Homebrew; check §3.3 paths and reinstall `libftdi libusb`. |
-| macOS `target` / ownership / USB failure | Stale identity, ambiguous/incomplete scan, another owner, permissions, or driver contention. | Release competing tools, verify power/permissions, list current IDs, and select a unique supported target. An explicit `--device` limits the scan to that device; an incomplete scan of that device still fails. |
-| macOS memory preflight — `this Python has no Tcl (tkinter) for memory scripts; …` | The Python running `juart` lacks Tcl (tkinter). The UART stays connected. | Run `juart` with a uv-managed Python, which includes Tcl (for example, `uv run juart` from a source checkout), or use a Python that includes tkinter, such as Homebrew Python with the matching `python-tk` formula. Verify with `python -c "import tkinter; tkinter.Tcl()"`. |
-| macOS memory — version-0 memory node refused | The design contains an SLD memory node of version 0; versions 1 and 2 are supported. | Rebuild the design with a current Quartus, which generates version 2. |
-| `installation` / `library` — missing `bin64` or `linux64` files | `QUARTUS_ROOTDIR` / `--quartus-root` unset or wrong path. | Point `--quartus-root` to the directory containing `bin64/` (Windows) or `linux64/` (Linux); verify with `--list-drivers`. |
-| `server` (error `-1`) / `discovery` failure | Quartus JTAG server not running, cable driver missing, or OS permissions issue. | Run `jtagconfig --debug` from the same Quartus installation; start `jtagd` / check Windows USB-Blaster driver or Linux udev permissions. |
-| `target` (`-2`, `-7`, `-8`, incomplete scan, or hierarchical node) | Multiple cables/UARTs, incomplete `jtagconfig --nodes` scan, or wrong indices. | Run `juart --list-cables` and `jtagconfig --debug`, then pass explicit `--cable`, `--device`, and `--instance`. |
-| `driver` (`-3`, `-4`) / `connection` (`-5`) | Cable unplugged, board powered off, or USB link dropped. | Check board power and USB cable, confirm cable in `--list-cables`, then `:c`. |
-| `contention` (error `-6`) | Another program (e.g., `nios2-terminal`, Quartus Programmer, another `juart`) owns the UART. Error message names the current owner when reported. | Close or disconnect the conflicting tool, then run `:c`. |
-| `library` (error `-9`) | UART IP incompatible with this Quartus library version. | Use the Quartus installation version matching the FPGA JTAG UART IP. |
-| `release` — cannot confirm worker release | Killing/reaping the selected backend child process timed out. | Retry `:d` until state is confirmed `DISCONNECTED` before launching an external programmer. |
+| `Quartus requires native Windows x64 or Linux x64 Python and matching libraries.` | The Python that runs `juart` is not x64 Windows or x64 Linux. | Install x64 Python. On macOS, use the `macos` driver. |
+| `Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory; ...` | No Quartus directory is configured, and `PATH` holds no `jtagconfig` or `quartus_stp` of an installation. | Set either one, or put the Quartus tools on `PATH` (§2.1). |
+| `Missing Quartus x64 libraries/tools: ...` | The directory lacks the files listed in §1.1. | Point to the right directory; check with `--list-drivers`. |
+| `Unable to connect to the local JTAG server; ...` | The Quartus JTAG server is not running. | Run `jtagconfig --debug` from the same Quartus installation; start `jtagd` on Linux. |
+| `Cable unavailable; ...`, `Cable unplugged; ...`, `JTAG board unavailable; ...` | The cable or the board is disconnected, unpowered, or lacks its driver or permissions. | Check power and cabling, confirm the cable in `--list-cables`, then `:c`. |
+| `No JTAG cable found. ...` | No cable is attached, or its OS driver or the JTAG server does not show it. On macOS the message says so when a USB-Blaster II is attached (§7.1). | Check the cable and its driver, confirm it in `--list-cables`, then `:c`. |
+| `Several JTAG cables found: ... Select one with --cable.` | More than one cable is attached. The message lists them. | Pass one of the listed identifiers with `--cable`. |
+| `Requested cable ... is unavailable; ...` (Windows, Linux), `Cable ... is not connected; ...` (macOS) | The identifier given with `--cable` matches no attached cable. | Run `--list-cables` and pass a current identifier. |
+| `No JTAG UART found on ...; is the FPGA programmed with a design that contains a JTAG UART?` | The FPGA is not configured, or its design has no JTAG UART. | Load a design with a JTAG UART (§1.4), then `:c`. |
+| `Several JTAG UARTs found: ... Select one with --device and --instance.` | The chain holds more than one JTAG UART. The message lists them as device and instance pairs. | Pass one of the listed pairs with `--device` and `--instance`. |
+| `No JTAG UART with instance N on ...` (Windows, Linux), `No JTAG UART with --instance N on ...` (macOS) | No JTAG UART has the number given with `--instance`. The message lists the ones found. | Pass a listed number. |
+| `No UART matches --device and --instance; ...`, `Multiple cables available; ...`, `Multiple UARTs available; ...` | The Quartus library found no single JTAG UART for the given `--cable`, `--device` and `--instance`. | Compare the values with `jtagconfig --debug` (§2.2). |
+| `--device N is outside the JTAG chain of M device(s).` (macOS) | `--device` is larger than the number of devices in the chain. | Pass a position from 1 to M. |
+| `Incomplete UART scan at device N: ...` (macOS) | The driver could not read the SLD hub of that device. | Pass `--device` with the position of the FPGA that holds the JTAG UART, so that only it is scanned. |
+| `No JTAG device answered (TDO stuck low); ...` or `(TDO stuck high)` (macOS) | The board is unpowered, or the cable is not connected to it. | Check the power and the JTAG connection, then `:c`. |
+| `UART is already owned by another program` | Another program has the JTAG UART open. | Close it, then `:c`. |
+| `UART incompatible with this Quartus library version.` | The design's JTAG UART and the Quartus libraries do not match. | Use the Quartus version that built the design. |
+| `Missing native library ...` or `Cannot load ...` (macOS) | `libftdi` or `libusb` is missing or built for another architecture. | Run `brew install libftdi libusb` with the Homebrew that matches Python, or set `JUART_LIBFTDI` and `JUART_LIBUSB` (§2.1). |
+| `USB-Blaster cable is already in use: ...` (macOS) | Another program holds the cable. | Quit it, then `:c`. |
+| `macOS worker ended unexpectedly ...` (macOS) | The driver's worker process ended; the message gives its exit status when known. | `:c` starts a new worker. |
+| `Connection failed: ... timed out ...` | The connect took longer than `--connect-timeout`, or the driver did not answer. | Check the cable and board power, then `:c`. `--connect-timeout` sets a longer limit (§2.4). |
+| `... Hardware ownership is busy or uncertain; ...` | Another `juart` session holds the hardware, or a memory command of a process that still runs has a record. | Disconnect the other session, then `:c`. The record of a killed process is cleared at the next start or by `:d` (§5.4). |
+| `Memory state directory ancestry cannot be trusted: ...` | Another account can replace a directory on the path to the state directory. The message names it. | Correct that directory, or set `XDG_STATE_HOME` (on Windows `LOCALAPPDATA`) as §5.4 describes. |
+| `Cannot confirm release ...`, `Release failed; transport ownership is unconfirmed: ...` | A worker process did not exit in time. | Run `:d` again until the status line shows `[disconnected]`. |
 
-### 6.3 Logging Failures
+In the log (§5.2), the `state` record written after a failure carries a `code` that names the cause. Both drivers use the same names:
 
-- **File already exists / invalid path**: `:log start` fails without disturbing the UART session. Choose a fresh filename (and quote paths containing spaces).
-- **Queue overflow (> 256 unacknowledged records) or disk write failure**: Logging stops with a visible `[juart]` error showing `last_written`, while the UART connection remains open and usable. Inspect disk space/permissions and start a new log file if needed.
+| `code` | Cause |
+| --- | --- |
+| `target` | The selection: no cable or JTAG UART, several of them, an identifier that matches nothing, or a chain or SLD hub the driver cannot use. |
+| `driver` | The cable: unavailable, unplugged, or blocked by its OS driver or permissions. |
+| `connection` | The link to the board: no power, no JTAG connection, or a link that broke during use. |
+| `contention` | Another program holds the cable or the JTAG UART. |
+| `library` | A native library or tool is missing or does not load. |
+| `server` | The Quartus JTAG server does not answer (`quartus` driver only). |
+| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time. |
+
+Other codes name the step that failed, such as `discovery` (the `jtagconfig` scan), `installation` (no usable Quartus directory), `worker` (the worker process ended) and `release` (a release that is not confirmed).
+
+### 6.3 Logging Errors
+
+- **The file exists or the path is invalid**: `:log start` prints one `Log command failed: ...` line with the reason, and the UART session continues. Choose a new file name.
+- **A log is already running**: `:log start` prints `Log command failed: logging is already active`. Run `:log stop` first.
+- **More than 256 records waiting, or a disk error**: logging stops with a message that includes `last_written`, and the UART session continues. Check disk space and permissions, then start a new log file.
+
+### 6.4 Memory Command Errors
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `Memory preflight failed: ...` | `juart` refused the command before it released the UART: a wrong argument, a missing input file, an existing output file, a directory without hard links, or a session that is busy. The UART stays as it was. | Correct what the message names and run the command again. |
+| `Memory preflight failed: Cannot prepare memory operation: this Python has no Tcl (tkinter) for memory scripts; ...` (macOS) | The Python that runs `juart` has no Tcl. | Install `juart` with a Python that includes Tcl (§1.3). |
+| `juart memory guard: Memory cable '...' (the session's selected cable) was not found. ...` | The session's cable is no longer attached. The message lists the cables found. | Attach the cable again, or start `juart` with a current `--cable`. |
+| `juart memory guard: Memory operations without a selected cable require exactly one hardware cable; ...` | The session has no cable selected, and none or several are attached. | Connect with `:c`, or start `juart` with `--cable`. |
+| `juart memory guard: Memory operations require exactly one device` | The cable's chain holds more than one device. | Use a chain with a single device (§7.1). |
+| `Memory command failed: Memory operations require the sole device (device 1).` | The session selects a device other than 1. | Use a chain with a single device (§7.1). |
+| `juart memory guard: No editable memory instance is named '...' (names are case-sensitive). ...` | No memory instance has that name. The message lists the instances found. | Use a listed name, with the same upper and lower case. |
+| `juart memory guard: The design has no editable memory instances; ...` | The loaded design has no memory instance that can be edited in-system. | Load a design that has one, such as the bundled `echo_memory`. |
+| `juart memory script error: ...` | The memory script raised an error. The Tcl stack follows, with the file and line. | Correct the script, or use the bundled scripts. |
+| `Memory command failed: ... operation timed out.` | The run took longer than `--memory-timeout`. | Read the instance back after a write, and set a longer limit (§2.4). |
+| `Cannot publish memory dump to ...` | The memory was read, and the output file could not be created under its name. | Choose a new file name and run `:mget` again. |
+| `... has unsupported node version 0; supported versions are 1 and 2 ...` (macOS) | The design contains a version 0 memory node. | Rebuild the design with a current Quartus. |
+| `HEX line N: line has ... characters; the longest Intel HEX record has 521` (macOS) | A line of the `.hex` input file is longer than an Intel HEX record. | Correct the file. |
 
 ---
 
-## 7. Verification & Physical Hardware Acceptance Runbook
+## 7. Supported and Tested Configurations
 
-The configuration-specific macOS campaign results are summarized in §3.3; final review is separate from empirical tests. Every new campaign requires explicit operator connection confirmation and fresh cable/board/image verification before enumeration or access. In the tested setup the USB cable also powers the board, so removal loses volatile SRAM; do not assume an independent power supply. Use only authorized volatile SRAM programming on the verified board, never flash, and never UART byte `0x04` during that campaign. Clean exact-byte tests precede faults; reload a recorded known SRAM image after disruptive faults before further comparisons. Historical engine/adapter results are provenance, not fresh production certification.
+### 7.1 Supported Configurations
 
-### 7.1 Hardware-Independent Test Suite
+| Item | Windows and Linux (`quartus` driver) | macOS (`macos` driver) |
+| --- | --- | --- |
+| Cables | Local cables that Quartus `jtagconfig` lists | USB-Blaster, USB IDs `09fb:6001`–`09fb:6003` |
+| JTAG chain | Chains that Quartus scans; select the FPGA with `--device` | Up to 16 Intel/Altera devices; select the FPGA with `--device` |
+| JTAG UART | One per session, instance 0–255 | One per session, instance 0–255 |
+| Memory commands | The session's cable, with one device in its chain; run by `quartus_stp` | The session's cable, with one device in its chain; run by the driver |
 
-Hardware-independent tests isolate command parsing, session lifecycle (with test-only fakes), native ABI fixtures, worker timeout/reaping, logging, terminal input, CLI packaging, and shell handoff:
+- The macOS driver recognises USB-Blaster II (USB IDs `09fb:6010` and `09fb:6810`) and does not open it; such a cable is absent from `--list-cables`.
+- On macOS, every device in the chain is an Intel/Altera device with a 10-bit instruction register.
+- The macOS driver reads one SLD hub per device. Nodes behind a nested hub are not scanned.
+- On macOS, the driver looks for JTAG UART nodes and passes over every other SLD node in the design, such as Nios II and Nios V debug modules, In-System Sources and Probes, in-system memory and Signal Tap. A device without an SLD hub, such as an FPGA that is not configured, holds no JTAG UART and is passed over as well.
+- On macOS, the scan covers every device in the chain; with `--device` it covers that device only. A device whose SLD hub cannot be read stops the connect with `Incomplete UART scan at device N: ...`.
+- On every platform, a JTAG UART sits directly under its device's SLD hub and has an instance number of its own on that device. Two JTAG UARTs with the same instance number on one device are refused.
+- Memory commands use the session's cable and need one device in its chain (§5.4).
+- One `juart` session per OS account uses the hardware at a time.
+
+### 7.2 Tested Configurations
+
+| OS and driver | Board | Cable | Exercised |
+| --- | --- | --- | --- |
+| Windows, `quartus` driver with Quartus 25.1std | DE0-CV (Cyclone V 5CEBA4F23C7) | USB-Blaster | UART session, including Cygwin Bash and Mintty terminals; memory commands |
+| macOS arm64, `macos` driver | DE0-CV (Cyclone V 5CEBA4F23C7) | USB-Blaster (USB ID `09fb:6001`) | UART echo and 1 MiB duplex stress; memory read and write of 2-, 7-, 8-, 32- and 40-bit RAM instances in `.mif` and `.hex` |
+| Linux, `quartus` driver | — | — | Unit tests and CI; not yet run on physical hardware |
+
+---
+
+## 8. Development and Tests
+
+### 8.1 Unit Tests and Lint
+
+From a source checkout:
 
 ```bash
-# With uv
+uv sync
+uv run juart --version
+uv run ruff check src tests
+uv run ruff format --check src tests
 uv run pytest
-uv run ruff check .
-
-# With pip (inside an activated .venv with dev tools installed)
-pytest
-ruff check .
+uv build
 ```
 
-Optionally, set `JUART_MEMORY_GOLDENS=<dir>` to point `tests/test_memfile.py` at original Quartus dump files; without it, only that file comparison is skipped, and the embedded Quartus dump hashes are still checked.
+`uv sync` installs the pinned dependencies from `uv.lock`, including the test tools. `uv run juart` runs the checkout. `uv build` writes the wheel and the source archive to `dist/`. The default test run needs no board and no Quartus; tests that touch hardware or build artifacts are skipped until the variables in §8.2 enable them.
 
-### 7.2 Opt-In Physical FPGA Echo Acceptance
+Without uv, create a virtual environment and install the checkout in editable mode:
 
-> **Prerequisites**: The connected FPGA must **already** be loaded with a JTAG UART byte-echo (loopback) design that echoes received bytes back unchanged. This suite never programs, resets, or flashes the board and avoids transmitting `0x04` (EOT) so echo designs that treat `0x04` as a stop byte stay active. Without `JUART_RUN_HARDWARE=1`, all hardware tests are skipped.
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e . pytest pytest-asyncio ruff
+.venv/bin/python -m pytest
+```
+
+### 8.2 Opt-In Test Variables
+
+| Variable | Effect |
+| --- | --- |
+| `JUART_RUN_HARDWARE=1` | Enables the echo tests of `tests/test_hardware.py` on a real board, with either driver (§8.3). |
+| `JUART_HARDWARE_CABLE` | Cable identifier for the board tests, as `--list-cables` prints it. Required. |
+| `JUART_HARDWARE_ROOT` | Quartus installation directory for the board tests. Required with the `quartus` driver. |
+| `JUART_HARDWARE_DRIVER` | Driver for the board tests: `auto` (the default), `quartus` or `macos`, as for `--driver`. |
+| `JUART_HARDWARE_DEVICE`, `JUART_HARDWARE_INSTANCE` | Device and JTAG UART instance for the board tests. With the `quartus` driver the defaults are `1` and `0`; the `macos` driver selects the only JTAG UART on the cable. |
+| `JUART_RUN_QUARTUS_MEMORY=1` | On Windows and Linux, enables `tests/test_quartus_memory_hardware.py`, the memory round trip on a real board (§8.4). It uses the `JUART_HARDWARE_*` variables above. |
+| `JUART_QUARTUS_MEMORY_INSTANCE` | Memory instance name for that test. Required. |
+| `JUART_RUN_MACOS_MEMORY=1` | On macOS, enables `tests/test_macos_memory_hardware.py`, the memory round trip on a real board (§8.4). |
+| `JUART_MACOS_MEMORY_INSTANCE` | Memory instance name for that test. Required. |
+| `JUART_MEMORY_GOLDENS` | Directory of memory dumps written by Quartus. `tests/test_memfile.py` compares its own output with these files. |
+| `JUART_TEST_WHEEL`, `JUART_TEST_SDIST` | Absolute paths of a wheel and a source archive from one `uv build`. `tests/test_installed_package.py` installs each into a temporary environment and checks the installed package. |
+| `JUART_RUN_MACOS_LOADER=1` | On macOS, loads the two Homebrew libraries from their real paths in a child process. No USB access. Used by `tests/test_macos_native.py` and `tests/test_installed_package.py`. |
+| `JUART_RUN_MACOS_FIXTURES=1` | On macOS, compiles small test libraries with `clang` and checks how `tests/test_macos_native.py` reports libraries that fail to load. |
+
+### 8.3 Hardware Echo Test
+
+The board must already hold a design that returns every byte, such as the bundled `echo`. The test does not program or reset the board, and it never sends `0x04`. A missing variable skips the board tests with a message that names it.
 
 ```powershell
-# PowerShell — set exact Quartus root and cable from --list-cables
+# PowerShell: set the Quartus directory and the cable name from --list-cables
 $env:JUART_RUN_HARDWARE = "1"
 $env:JUART_HARDWARE_ROOT = "C:/altera/25.1std/qprogrammer"
 $env:JUART_HARDWARE_CABLE = "USB-Blaster [USB-0]"
-# Optional overrides (defaults: device=1, instance=0):
-# $env:JUART_HARDWARE_DEVICE = "1"
-# $env:JUART_HARDWARE_INSTANCE = "0"
-
 uv run pytest -q tests/test_hardware.py
-# Or with pip (without uv):
-# .venv\Scripts\python.exe -m pytest -q tests/test_hardware.py
-
-# Clear opt-in flag when done
+# Clear the variable when done
 Remove-Item Env:JUART_RUN_HARDWARE
 ```
 
-After tests pass, launch interactively against the same installation:
-
-```powershell
-uv run juart --quartus-root C:/altera/25.1std/qprogrammer
+```bash
+# Linux: the Quartus directory and the cable name from --list-cables
+JUART_RUN_HARDWARE=1 JUART_HARDWARE_ROOT=/opt/intelFPGA/quartus JUART_HARDWARE_CABLE='USB-Blaster [USB-0]' uv run pytest -q tests/test_hardware.py
 ```
-
-### 7.3 Reference Verified Baseline
-
-Verified on Cyclone V **`5CEBA4F23C7`** with **USB-Blaster** and **Quartus Programmer 25.1**:
-
-- [x] Direct-mode character echo and explicit `Enter` (`0x0D`) echo
-- [x] Exact buffer payloads of `0`, `3`, `63`, `64`, `65`, `256`, and `4096` bytes (zero TX for empty buffer; no trailing control byte)
-- [x] Raw binary `:hex` echo (`00 01 08 09 0a 0d 1b 3a 7f 80 fe ff`) and matching JSONL `tx`/`rx` records
-- [x] Clean UART release (`:d`), independent external UART acquisition, and `:connect` with retained pending buffer
-- [x] Retained buffer across volatile SRAM reprogramming via external programmer with no automatic replay
-- [x] Physical echo through native Windows Python inside Mintty
-
-### 7.4 Opt-In macOS Memory Round Trip
-
-> **Prerequisites**: macOS with a Python that includes Tcl (§1.3), and an FPGA already configured with a design that exposes a JTAG UART and a runtime-modifiable memory instance (for example, `echo_memory`). It never programs the FPGA and restores the original memory contents at the end. Without `JUART_RUN_MACOS_MEMORY=1`, it is skipped.
 
 ```bash
-JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=<name> uv run pytest -q tests/test_macos_memory_hardware.py
+# macOS: the cable identifier from --list-cables
+JUART_RUN_HARDWARE=1 JUART_HARDWARE_CABLE='usbblaster:6001:1:2:-' uv run pytest -q tests/test_hardware.py
 ```
 
-Through Session with the real UART, the test runs memget to `.mif` and `.hex`, writes the inverted contents, reads them back and compares, then restores and checks the original contents.
+### 8.4 Memory Round-Trip Tests
+
+The board must already hold a design with a JTAG UART and a writable memory instance, such as the bundled `echo_memory`. On macOS, Python must include Tcl (§1.3).
+
+```bash
+# macOS
+JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=DMEM uv run pytest -q tests/test_macos_memory_hardware.py
+```
+
+```bash
+# Linux; on Windows set the same variables with $env:NAME = "value"
+JUART_RUN_QUARTUS_MEMORY=1 JUART_QUARTUS_MEMORY_INSTANCE=DMEM JUART_HARDWARE_ROOT=/opt/intelFPGA/quartus JUART_HARDWARE_CABLE='USB-Blaster [USB-0]' uv run pytest -q tests/test_quartus_memory_hardware.py
+```
+
+Each test reads the instance into `.mif` and `.hex` files, writes the inverted contents, reads them back and compares, then writes the original contents again and checks them. It does not program the FPGA.
+
+---
+
+## 9. Third-Party Notices
+
+- **intel_jtag_uart**: the macOS driver modules `_macos_usbblaster.py`, `_macos_jtag.py` and `_macos_atlantic.py` derive from [intel_jtag_uart](https://github.com/tomverbeure/intel_jtag_uart) by Tom Verbeure, used under the MIT License. Each file carries the copyright notice and licence text.
+- **Bundled FPGA example sources**: the UART echo sources and the RAM wrapper are redistributed with permission from their provider, with the original source comments and `fpga/SOURCE_REFERENCES.txt` kept. The RAM wrapper has parameter and read-during-write mode adjustments for Quartus 25.1. The Tcl examples, build configuration and timing constraints written for this project are under the MIT License. The HDL instantiates Quartus primitives; their implementations, vendor libraries, tools, drivers and bitstreams are outside this package, and permission to include the HDL grants no rights to Altera/Intel software or IP. The full text is in [`src/juart/examples/NOTICE`](../src/juart/examples/NOTICE).
+- **juart-cli**: released under the [MIT License](../LICENSE).

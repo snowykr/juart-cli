@@ -19,12 +19,17 @@ from .commands import (
     parse_memory,
 )
 
-# Each backend bounds connect and close at 3.0 s, and a read at the timeout it is
-# given, then reports the failure in its own words after releasing its worker.
-# The session deadlines only catch a driver that does not answer at all, so each
-# one is longer by a margin that lets the backend's own message arrive first.
-_LIFECYCLE_DEADLINE = 3.0
+# Each backend bounds a connect at its connect_timeout, a close at its
+# operation_timeout and a read at the timeout it is given, then reports the failure
+# in its own words after releasing its worker. The session deadlines only catch a
+# driver that does not answer at all, so each one is longer by a margin that lets
+# the backend's own message arrive first.
 _LIFECYCLE_MARGIN = 1.0
+# A backend's release ends with containment steps (a grace period, a kill, a reap)
+# whose length does not shrink with its operation_timeout. The session waits at
+# least this long for a close, so a release that completes is never reported as
+# unconfirmed.
+_RELEASE_BOUND = 3.0
 _READ_TIMEOUT = 0.5
 _READ_MARGIN = 0.25
 
@@ -230,8 +235,9 @@ class Session:
         self._log("state", state=state, code=code)
         self._changed()
 
-    def _lifecycle_timeout(self) -> float:
-        return max(_LIFECYCLE_DEADLINE, self.write_timeout) + _LIFECYCLE_MARGIN
+    def _lifecycle_timeout(self, backend_deadline: float) -> float:
+        """The session's deadline for a connect or close the backend bounds itself."""
+        return max(backend_deadline, self.write_timeout) + _LIFECYCLE_MARGIN
 
     async def connect(self) -> None:
         if self.memory_active:
@@ -264,9 +270,10 @@ class Session:
         if self.state != "DISCONNECTED" or self._owns_transport:
             self._error("Release is not confirmed. Use :disconnect before connecting.")
             return
+        # Read before any state changes: a transport without the attribute fails here.
+        timeout = self._lifecycle_timeout(self.transport.connect_timeout)
         self._state("CONNECTING", "connect_started")
         self._owns_transport = True
-        timeout = self._lifecycle_timeout()
         try:
             async with self._io_lock:
                 await asyncio.wait_for(self.transport.connect(self.target), timeout)
@@ -305,8 +312,10 @@ class Session:
         self._rx_task = asyncio.create_task(self._receive(self._generation))
 
     async def _release(self) -> bool:
-        timeout = self._lifecycle_timeout()
         try:
+            # Inside the try so that a transport without the attribute is a failed
+            # release. The connect timeout never shortens or lengthens this wait.
+            timeout = self._lifecycle_timeout(max(self.transport.operation_timeout, _RELEASE_BOUND))
             async with self._io_lock:
                 await asyncio.wait_for(self.transport.close(), timeout)
         except Exception as error:

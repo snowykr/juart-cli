@@ -459,6 +459,9 @@ def test_darwin_orphaned_worker_blocked_in_native_code_releases_the_lease(tmp_pa
             time.sleep(0.01)
         assert int(marker.read_text()) == worker_pid
         assert not _global_available(path)
+        # No signal to the owner's process group or session reaches the worker.
+        assert os.getsid(worker_pid) != os.getsid(owner.pid)
+        assert os.getpgid(worker_pid) != os.getpgid(owner.pid)
         owner.kill()  # the CLI dies; its worker is stuck inside native code
         owner.wait(timeout=5)
         killed = time.monotonic()

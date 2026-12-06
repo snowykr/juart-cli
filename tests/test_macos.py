@@ -11,6 +11,7 @@ import json
 import os
 import select
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -198,12 +199,12 @@ class PipeTransport(macos.MacOSTransport):
 class WorkerHarness:
     process_factory = ThreadProcess
 
-    def __init__(self, peer=None, *, worker_factory=Worker, operation_timeout=3.0):
+    def __init__(self, peer=None, *, worker_factory=Worker, **options):
         self.peer = peer or FinitePeer()
         self.worker_factory = worker_factory
         self.worker_error = None
         self.worker = self.process = self.thread = self.read_transport = None
-        self.transport = PipeTransport(self, operation_timeout=operation_timeout)
+        self.transport = PipeTransport(self, **options)
 
     async def __aenter__(self):
         await self.transport.connect(Target())
@@ -1278,6 +1279,31 @@ async def test_worker_inherits_the_library_overrides_and_preflight_stays_file_on
     assert error.value.code == "library"
 
 
+async def test_worker_spawn_passes_the_lease_arguments_through(monkeypatch):
+    monkeypatch.setattr(macos, "availability", lambda: {"available": True})
+    spawned = {}
+
+    class Lease:
+        def acquire(self):
+            pass
+
+        def launch_worker(self, env, *, module):
+            # The lease decides how its child starts (inherited lease, own session).
+            return ["worker"], {"env": env, "start_new_session": True, "pass_fds": (7,)}
+
+    async def spawn(*argv, **kwargs):
+        spawned.update(argv=argv, **kwargs)
+        raise OSError("stop before any process is started")
+
+    monkeypatch.setattr(macos, "HardwareLease", Lease)
+    monkeypatch.setattr(macos.asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(OSError, match="stop before any process"):
+        await macos.MacOSTransport()._spawn(asyncio.get_running_loop().time() + 1)
+    assert spawned["argv"] == ("worker",)
+    assert spawned["start_new_session"] is True and spawned["pass_fds"] == (7,)
+    assert "preexec_fn" not in spawned and "creationflags" not in spawned
+
+
 @pytest.mark.parametrize("operation", ["close", "cancel", "native_failure"])
 async def test_shutdown_consumes_unawaited_control_future_errors(operation):
     loop = asyncio.get_running_loop()
@@ -1312,3 +1338,106 @@ async def test_discovery_uses_scheduler_and_reaps():
     assert harness.transport._process is None
     harness.read_transport.close()
     await asyncio.to_thread(harness.thread.join, 1)
+
+
+class BudgetPeer(FinitePeer):
+    """Records the time the worker itself allows each discovery and open."""
+
+    def __init__(self):
+        super().__init__()
+        self.budgets = []
+
+    def enumerate(self, deadline):
+        self.budgets.append(deadline - time.monotonic())
+        return super().enumerate(deadline)
+
+    def open(self, target, deadline):
+        self.budgets.append(deadline - time.monotonic())
+        return super().open(target, deadline)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, float("nan"), float("inf")])
+def test_connect_timeout_must_be_finite_positive(timeout):
+    with pytest.raises(ValueError):
+        macos.MacOSTransport(connect_timeout=timeout)
+
+
+def test_connect_timeout_above_the_worker_bound_is_refused():
+    assert macos.MacOSTransport(connect_timeout=macos.REQUEST_TIMEOUT_LIMIT).connect_timeout == 60.0
+    with pytest.raises(ValueError, match="at most 60 seconds"):
+        macos.MacOSTransport(connect_timeout=60.001)
+
+
+def test_connect_timeout_defaults_to_the_operation_timeout():
+    assert macos.MacOSTransport().connect_timeout == 3.0
+    assert macos.MacOSTransport(operation_timeout=0.2).connect_timeout == 0.2
+    transport = macos.MacOSTransport(connect_timeout=1.5)
+    assert (transport.connect_timeout, transport.operation_timeout) == (1.5, 3.0)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_request_timeout_limit_is_the_bound_the_worker_enforces(accepted):
+    worker = Worker(0, 1, engine_factory=FinitePeer)
+    command = {
+        "v": 1,
+        "epoch": "a" * 32,
+        "id": 1,
+        "op": "discover",
+        "timeout": macos.REQUEST_TIMEOUT_LIMIT + (0 if accepted else 0.001),
+    }
+    if accepted:
+        worker._command(command)
+        assert json.loads(worker.output[0])["ok"] is True
+    else:
+        with pytest.raises(ValueError, match="invalid operation timeout"):
+            worker._command(command)
+
+
+@pytest.mark.parametrize("options,low,high", [({}, 2.0, 3.0), ({"connect_timeout": 0.5}, 0, 0.5)])
+async def test_worker_enforces_the_configured_connect_timeout(options, low, high):
+    peer = BudgetPeer()
+    harness = WorkerHarness(peer, **options)
+    # The second round is what :connect does after a :disconnect.
+    for _ in range(2):
+        async with harness:
+            assert harness.transport.info()["connected"]
+    assert len(peer.budgets) == 2
+    assert all(low < budget <= high for budget in peer.budgets)
+
+
+@pytest.mark.parametrize("options,low,high", [({}, 2.0, 3.0), ({"connect_timeout": 0.5}, 0, 0.5)])
+async def test_worker_enforces_the_configured_discovery_timeout(options, low, high):
+    peer = BudgetPeer()
+    harness = WorkerHarness(peer, **options)
+    assert await harness.transport.discover() == [CABLE]
+    harness.read_transport.close()
+    await asyncio.to_thread(harness.thread.join, 1)
+    (budget,) = peer.budgets
+    assert low < budget <= high
+
+
+async def test_connect_timeout_does_not_bound_a_write_or_a_read():
+    peer = FinitePeer(capacity=0)
+    async with WorkerHarness(peer, connect_timeout=0.25) as harness:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        assert await harness.transport.read(1, 0.4) == b""
+        assert loop.time() - started >= 0.35
+        started = loop.time()
+        with pytest.raises(TransportError) as error:
+            await harness.transport.write(b"stalled", 0.6)
+        assert error.value.code == "timeout"
+        assert loop.time() - started >= 0.5
+
+
+async def test_list_cables_gives_discovery_the_configured_timeout(monkeypatch):
+    seen = []
+
+    async def discover(self):
+        seen.append(self.connect_timeout)
+        return [CABLE]
+
+    monkeypatch.setattr(macos.MacOSTransport, "discover", discover)
+    assert await macos.list_cables() == [CABLE]
+    assert await macos.list_cables(timeout=1.5) == [CABLE]
+    assert seen == [3.0, 1.5]

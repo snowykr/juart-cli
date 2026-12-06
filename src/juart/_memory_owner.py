@@ -326,6 +326,26 @@ def _helper_argv(module: str, lease: int) -> list[str]:
     ]
 
 
+def signal_isolation() -> dict:
+    """Process-creation arguments that keep the terminal's signals from a helper.
+
+    Ctrl+C in a cooked-mode window, ``kill -INT -<pgid>`` and the hangup of a
+    closed terminal go to the foreground process group. A helper in its own
+    session (POSIX) or process group (Windows, where this covers Ctrl+C) leaves
+    that group, so only its owner ends it: by protocol, by closing its pipes, or
+    by kill. Every helper started this way follows its owner's death by itself:
+    the UART workers end on stdin end-of-file or watch their parent.
+
+    Only the UART workers start this way. Discovery (jtagconfig) has no such tie
+    to its owner. The memory tool and the memory launcher run a script that may
+    start processes of its own; in the terminal's process group those receive
+    the terminal's signals too.
+    """
+    if sys.platform == "win32":
+        return {"creationflags": 0x00000200}  # CREATE_NEW_PROCESS_GROUP
+    return {"start_new_session": True}
+
+
 def _close_handles(handles: list[int]) -> None:
     while handles:
         handle = handles[-1]
@@ -380,7 +400,7 @@ class HardwareLease:
             lease.close()
             raise
 
-    def _launch(self, env: dict) -> tuple[int, dict]:
+    def _launch(self, env: dict, *, isolate: bool) -> tuple[int, dict]:
         if self._lease is None or self._spawn_pending or self._launch_handles:
             raise _error("Hardware lease is not ready to launch a child.")
         if self._process is not None and self._process.returncode is None:
@@ -389,6 +409,8 @@ class HardwareLease:
         self._launch_handles.append(lease)
         try:
             kwargs: dict = {"env": env, "close_fds": True}
+            if isolate:
+                kwargs.update(signal_isolation())
             if sys.platform == "win32":
                 startup = subprocess.STARTUPINFO()
                 startup.lpAttributeList = {"handle_list": [lease]}
@@ -410,7 +432,8 @@ class HardwareLease:
             "juart.backends._macos_memory",
         }:
             raise ValueError("unsupported hardware worker module")
-        lease, kwargs = self._launch(env)
+        # The memory tool evaluates a script; see signal_isolation().
+        lease, kwargs = self._launch(env, isolate=module != "juart.backends._macos_memory")
         try:
             return _helper_argv(module, lease), kwargs
         except BaseException:
@@ -422,7 +445,10 @@ class HardwareLease:
             raise ValueError("discovery argv must contain non-NUL strings")
         # Unlike the isolated worker bootstrap, native discovery must keep the
         # inherited copy open across exec to protect hardware after parent death.
-        _, kwargs = self._launch(env)
+        # It is a vendor executable with no tie to this process's life, and it
+        # holds that copy of the lease, so it stays in the terminal's process
+        # group: the signal that ends this process there ends discovery too.
+        _, kwargs = self._launch(env, isolate=False)
         return argv, kwargs
 
     def spawned(self, process=None) -> None:

@@ -656,6 +656,12 @@ def _embedded_tcl_available() -> bool:
                 timeout=10,
                 check=False,
             )
+            if result.returncode < 0:
+                # Ended by a signal, such as one sent to the terminal's process
+                # group. That says nothing about Tcl: the next command probes again.
+                # The probe stays in that group so a signal that ends juart does
+                # not wait for it.
+                return False
             _TCL_PROBE = result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             _TCL_PROBE = False

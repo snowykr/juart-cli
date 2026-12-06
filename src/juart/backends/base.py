@@ -30,6 +30,11 @@ class TransportError(Exception):
 
 
 class Transport(Protocol):
+    # The transport's own bounds, in seconds, for a connect and for a close. The
+    # session waits a margin longer so the transport's message arrives first.
+    connect_timeout: float
+    operation_timeout: float
+
     async def connect(self, target: Target) -> None: ...
     async def read(self, max_bytes: int, timeout: float) -> bytes: ...
     async def write(self, data: bytes, timeout: float) -> int: ...

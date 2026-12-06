@@ -17,6 +17,9 @@ from juart.session import Session
 
 
 class FakeTransport:
+    # The deadlines a real backend enforces itself; the session waits a margin longer.
+    connect_timeout = operation_timeout = 3.0
+
     def __init__(self):
         self.outcomes = deque()
         self.received = deque()
@@ -1578,8 +1581,10 @@ async def test_memory_notice_names_the_runner_tool(memory_env, tool, expected):
 
 @pytest.fixture
 def short_deadlines(monkeypatch):
-    monkeypatch.setattr(session_module, "_LIFECYCLE_DEADLINE", 0.1)
+    monkeypatch.setattr(FakeTransport, "connect_timeout", 0.1)
+    monkeypatch.setattr(FakeTransport, "operation_timeout", 0.1)
     monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.1)
+    monkeypatch.setattr(session_module, "_RELEASE_BOUND", 0.1)
     monkeypatch.setattr(session_module, "_READ_TIMEOUT", 0.02)
     monkeypatch.setattr(session_module, "_READ_MARGIN", 0.03)
 
@@ -1677,7 +1682,7 @@ async def test_backend_timeout_message_arrives_before_the_session_deadline(
             return
         failed = True
         # A backend reports only after its own deadline and after reaping its worker.
-        await asyncio.sleep(session_module._LIFECYCLE_DEADLINE + 0.02)
+        await asyncio.sleep(transport.connect_timeout + 0.02)
         raise TransportError("backend timed out; worker reaped.", code="timeout")
 
     setattr(transport, operation, backend)
@@ -1891,3 +1896,95 @@ async def test_status_keeps_its_single_line_summary(env):
         "[disconnected] [direct] [transmit] pending=0/4096 [idle] "
         "view=text log=off shell=not selected last_error=none"
     )
+
+
+async def test_connect_and_close_deadlines_follow_the_transport_separately(env, monkeypatch):
+    session, transport, messages, _, _, _ = env
+    monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.05)
+    monkeypatch.setattr(session_module, "_RELEASE_BOUND", 0.1)
+    transport.connect_timeout, transport.operation_timeout = 0.15, 0.25
+    release = asyncio.Event()
+    original_connect, original_close = transport.connect, transport.close
+
+    async def hang(*args):
+        await release.wait()
+
+    transport.connect = hang
+    # A :connect retry waits as long as the first attempt.
+    for _ in range(2):
+        await asyncio.wait_for(session.connect(), 2)
+    assert (
+        messages
+        == [
+            "Connection failed: timed out after 0.2 s waiting for the driver to connect. "
+            "Check the cable and board power, then use :connect."
+        ]
+        * 2
+    )
+    transport.connect, transport.close = original_connect, hang
+    await session.connect()
+    del messages[:]
+    await asyncio.wait_for(session.disconnect(), 2)
+    assert messages == [
+        "Release failed; transport ownership is unconfirmed: timed out after 0.3 s "
+        "waiting for the driver to close. Use :disconnect to retry."
+    ]
+    transport.close = original_close
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
+
+
+async def test_short_operation_timeout_does_not_cut_a_release_short(env):
+    """A backend's containment after a close takes its own time, whatever its timeouts."""
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    transport.operation_timeout = 0.1
+    session.write_timeout = 0.1
+    original_close = transport.close
+
+    async def contained_close():
+        # Longer than operation_timeout plus the margin: a grace period, a kill, a reap.
+        await asyncio.sleep(1.3)
+        await original_close()
+
+    transport.close = contained_close
+    await session.connect()
+    del messages[:]
+    await session.disconnect()
+    assert session.state == "DISCONNECTED" and not session._owns_transport
+    assert ("DISCONNECTED", "released") in state_codes(logger)
+    assert not [text for text in messages if "Release failed" in text]
+
+
+async def test_lifecycle_deadline_is_never_shorter_than_the_write_timeout(monkeypatch):
+    monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.05)
+    transport = FakeTransport()
+    transport.connect_timeout = 0.05
+    messages = []
+    session = Session(transport, notify=messages.append, write_timeout=0.2)
+
+    async def hang(target):
+        await asyncio.Event().wait()
+
+    transport.connect = hang
+    await asyncio.wait_for(session.connect(), 2)
+    assert "timed out after 0.25 s waiting for the driver to connect" in messages[0]
+    await session.shutdown()
+
+
+async def test_transport_without_deadlines_never_strands_the_session(env, monkeypatch):
+    session, transport, messages, _, _, _ = env
+    monkeypatch.delattr(FakeTransport, "connect_timeout")
+    with pytest.raises(AttributeError):
+        await session.connect()
+    assert session.state == "DISCONNECTED" and not session._owns_transport
+    assert not transport.targets
+    transport.connect_timeout = 3.0
+    monkeypatch.delattr(FakeTransport, "operation_timeout")
+    await session.connect()
+    await session.disconnect()
+    assert session.state == "ERROR"
+    assert messages[-1].startswith("Release failed; transport ownership is unconfirmed: ")
+    transport.operation_timeout = 3.0
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"

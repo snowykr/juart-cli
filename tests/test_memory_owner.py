@@ -806,6 +806,110 @@ def test_hardware_lease_rejects_dirty_memory_journal(journal):
     assert not locked and path.read_bytes() == contents
 
 
+def _launch(path, name):
+    """Spawn arguments of one kind of hardware child, and the owner that built them."""
+    if name == "memory launcher":
+        owner = ownership.MemoryOwner(path)
+        owner.acquire()
+        return owner, owner.launch(["quartus_stp"], {})[1]
+    if name == "macos memory tool":
+        owner = ownership.LeasedToolOwner(path)
+        owner.acquire()
+        return owner, owner.launch(["juart.backends._macos_memory", "1"], {})[1]
+    owner = ownership.HardwareLease(path)
+    owner.acquire()
+    if name == "discovery":
+        return owner, owner.launch_discovery(["jtagconfig", "--listhardware"], {})[1]
+    return owner, owner.launch_worker({}, module=f"juart.backends._{name}")[1]
+
+
+_WORKERS = ["quartus_worker", "macos_worker"]
+# Both run a memory script, which may start processes of its own.
+_MEMORY_LAUNCHES = ["memory launcher", "macos memory tool"]
+
+
+def test_discovery_stays_in_the_terminal_process_group(journal, monkeypatch):
+    """jtagconfig holds a copy of the lease and nothing ties it to this process.
+
+    A terminal signal that ends this process must end discovery as well, or a stalled
+    discovery would keep the hardware lease after its owner is gone.
+    """
+    path, _, locked = journal
+    owner, kwargs = _launch(path, "discovery")
+    assert "start_new_session" not in kwargs and "creationflags" not in kwargs
+    assert "preexec_fn" not in kwargs
+    assert kwargs["close_fds"] is True and len(kwargs["pass_fds"]) == 1
+    owner.spawned(None)
+    owner.close()
+    assert not locked
+
+
+@pytest.mark.parametrize("name", _MEMORY_LAUNCHES)
+def test_memory_children_stay_in_the_terminal_process_group(journal, name):
+    """A terminal signal reaches the tool and whatever its script started, as it does juart."""
+    path, _, locked = journal
+    owner, kwargs = _launch(path, name)
+    assert "start_new_session" not in kwargs and "process_group" not in kwargs
+    assert "creationflags" not in kwargs and "preexec_fn" not in kwargs
+    assert kwargs["close_fds"] is True and len(kwargs["pass_fds"]) == 1
+    owner.spawned(None)
+    owner.finish()
+    assert not locked
+
+
+@pytest.mark.parametrize("name", _WORKERS)
+def test_posix_workers_start_in_their_own_session(journal, name):
+    path, _, locked = journal
+    owner, kwargs = _launch(path, name)
+    # Terminal signals go to the foreground process group of the terminal's session.
+    assert kwargs["start_new_session"] is True
+    assert "creationflags" not in kwargs and "preexec_fn" not in kwargs
+    assert kwargs["close_fds"] is True and len(kwargs["pass_fds"]) == 1
+    owner.spawned(None)
+    owner.close()
+    assert not locked
+
+
+@pytest.mark.parametrize("name", _WORKERS + _MEMORY_LAUNCHES)
+def test_windows_workers_alone_start_in_their_own_process_group(journal, monkeypatch, name):
+    path, identity, _ = journal
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    identity["boot"] = ""
+    handles = iter(range(700, 800))
+    windows = SimpleNamespace(
+        create_job=Mock(return_value=600),
+        duplicate=Mock(side_effect=lambda handle: next(handles)),
+        close=Mock(),
+    )
+    monkeypatch.setattr(ownership, "_windows", lambda: windows)
+    monkeypatch.setattr(subprocess, "STARTUPINFO", SimpleNamespace, raising=False)
+    monkeypatch.setattr(ownership.sys, "_base_executable", "actual-cpython", raising=False)
+
+    class Lease:
+        handle = 500
+
+        def __init__(self, lock):
+            pass
+
+        def duplicate(self):
+            return windows.duplicate(self.handle)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ownership, "_Lease", Lease)
+    _, kwargs = _launch(path, name)
+    if name in _WORKERS:
+        # CREATE_NEW_PROCESS_GROUP, beside the handle list that carries the lease.
+        assert kwargs["creationflags"] == 0x00000200
+        assert getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200) == 0x00000200
+    else:
+        assert "creationflags" not in kwargs
+    assert "start_new_session" not in kwargs and "pass_fds" not in kwargs
+    assert kwargs["startupinfo"].lpAttributeList["handle_list"][0] == 700
+    assert kwargs["close_fds"] is True
+
+
 @pytest.mark.parametrize(
     "module", ["juart.backends._quartus_worker", "juart.backends._macos_worker"]
 )
@@ -1639,6 +1743,9 @@ def test_native_uart_worker_retains_lease_after_cli_parent_death(native_state):
         _until(ready.exists)
         worker = json.loads(ready.read_text())
         assert ownership._alive(worker)
+        if sys.platform == "linux":
+            # Outside the owner's session; only the input pipe binds it to the owner.
+            assert os.getsid(worker["pid"]) != os.getsid(process.pid)
         assert not path.exists()
         with pytest.raises(TransportError, match="lease"):
             ownership.MemoryOwner(path).acquire()

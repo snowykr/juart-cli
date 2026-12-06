@@ -4,11 +4,17 @@ import ctypes
 import json
 import os
 import sys
+import threading
+import time
 from dataclasses import asdict
 from typing import Callable
 
 from .base import Target, TransportError
-from .quartus import _installation
+from .quartus import WORKER_PARENT_ENV, _installation
+
+# After the parent is gone, time left for the end-of-input path and the native close.
+ORPHAN_GRACE = 5.0
+ORPHANED_STATUS = 126
 
 # C++ export names and ABI from jtag_atlantic.h (cdecl on both supported hosts).
 _SYMBOLS = {
@@ -242,7 +248,27 @@ def serve(input_stream, output_stream) -> None:
             native.close()
 
 
+def _watch_parent(parent: int, grace: float = ORPHAN_GRACE, interval: float = 0.2) -> None:
+    """End the process soon after its parent is gone, whatever the main thread does.
+
+    The worker runs in its own session, so no terminal signal follows a killed
+    parent to it. End of input ends an idle worker; this thread also ends one that
+    is blocked inside a native call, which would otherwise keep the UART and the
+    hardware lease.
+    """
+    while os.getppid() == parent:
+        time.sleep(interval)
+    time.sleep(grace)
+    os._exit(ORPHANED_STATUS)
+
+
 def main() -> None:
+    # A reparented process sees a new parent ID only on POSIX; on Windows the
+    # worker stays in its console's reach and ends with its input.
+    if os.name == "posix" and os.environ.get(WORKER_PARENT_ENV, "").isdecimal():
+        threading.Thread(
+            target=_watch_parent, args=(int(os.environ[WORKER_PARENT_ENV]),), daemon=True
+        ).start()
     # Vendor stdout diagnostics must never corrupt the JSONL protocol channel.
     protocol_fd = os.dup(sys.stdout.fileno())
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())

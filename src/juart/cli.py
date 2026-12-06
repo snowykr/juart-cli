@@ -33,6 +33,33 @@ def instance_index(value: str) -> int:
     return _index(value, 0, 255)
 
 
+# The defaults equal those of the transports, the session and the memory tools.
+CONNECT_TIMEOUT = 3.0
+WRITE_TIMEOUT = 2.0
+MEMORY_TIMEOUT = 120.0
+MIN_TIMEOUT = 0.1
+# A connect cannot be interrupted and a stalled write holds :disconnect back, so
+# both stay short; a memory command is cancelled with Ctrl+C.
+MAX_IO_TIMEOUT = 60.0
+MAX_MEMORY_TIMEOUT = 3600.0
+
+
+def seconds(maximum: float):
+    def parse(value: str) -> float:
+        try:
+            result = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("timeout must be a number of seconds") from exc
+        # NaN fails both comparisons.
+        if not MIN_TIMEOUT <= result <= maximum:
+            raise argparse.ArgumentTypeError(
+                f"timeout must be from {MIN_TIMEOUT:g} to {maximum:g} seconds"
+            )
+        return result
+
+    return parse
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         prog="juart",
@@ -86,6 +113,37 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     result.add_argument("--shell", help="shell executable for :! (cmd, PowerShell, or POSIX shell)")
+    result.add_argument(
+        "--connect-timeout",
+        metavar="SECONDS",
+        type=seconds(MAX_IO_TIMEOUT),
+        default=CONNECT_TIMEOUT,
+        help=(
+            "time limit for a connect (cable discovery, driver start and open together) and "
+            f"for --list-cables, {MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {CONNECT_TIMEOUT:g})"
+        ),
+    )
+    result.add_argument(
+        "--write-timeout",
+        metavar="SECONDS",
+        type=seconds(MAX_IO_TIMEOUT),
+        default=WRITE_TIMEOUT,
+        help=(
+            "time a send may wait for the JTAG UART to accept data before it fails and the "
+            "UART disconnects, "
+            f"{MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {WRITE_TIMEOUT:g})"
+        ),
+    )
+    result.add_argument(
+        "--memory-timeout",
+        metavar="SECONDS",
+        type=seconds(MAX_MEMORY_TIMEOUT),
+        default=MEMORY_TIMEOUT,
+        help=(
+            "time limit for one :memset or :memget run, "
+            f"{MIN_TIMEOUT:g}-{MAX_MEMORY_TIMEOUT:g} (default: {MEMORY_TIMEOUT:g})"
+        ),
+    )
     return result
 
 
@@ -99,7 +157,9 @@ def resolve_driver(driver: str, system: str | None = None) -> str:
     return expected
 
 
-def create_session(transport, target, memory, *, concurrent_io: bool):
+def create_session(
+    transport, target, memory, *, concurrent_io: bool, write_timeout: float = WRITE_TIMEOUT
+):
     """Build a session whose logger reports its own failures as session notices."""
     from juart.logging import JsonLogger
     from juart.session import Session
@@ -115,6 +175,7 @@ def create_session(transport, target, memory, *, concurrent_io: bool):
         target,
         logger=JsonLogger(on_error=log_error),
         memory=memory,
+        write_timeout=write_timeout,
         concurrent_io=concurrent_io,
     )
     return session
@@ -148,9 +209,9 @@ async def run(args: argparse.Namespace) -> int:
     if args.list_cables:
         try:
             cables = (
-                await macos.list_cables()
+                await macos.list_cables(timeout=args.connect_timeout)
                 if driver == "macos"
-                else await quartus.list_cables(args.quartus_root)
+                else await quartus.list_cables(args.quartus_root, timeout=args.connect_timeout)
             )
         except (TransportError, OSError, ValueError) as exc:
             print(f"juart: {exc}", file=sys.stderr)
@@ -172,17 +233,20 @@ async def run(args: argparse.Namespace) -> int:
     from juart.terminal import run_terminal
 
     transport = (
-        macos.MacOSTransport() if driver == "macos" else quartus.QuartusTransport(args.quartus_root)
+        macos.MacOSTransport(connect_timeout=args.connect_timeout)
+        if driver == "macos"
+        else quartus.QuartusTransport(args.quartus_root, connect_timeout=args.connect_timeout)
     )
     session = create_session(
         transport,
         Target(args.cable, args.device, args.instance),
         (
-            MacOSMemory(args.hdl_dir)
+            MacOSMemory(args.hdl_dir, timeout=args.memory_timeout)
             if driver == "macos"
-            else QuartusMemory(args.quartus_root, args.hdl_dir)
+            else QuartusMemory(args.quartus_root, args.hdl_dir, timeout=args.memory_timeout)
         ),
         concurrent_io=driver == "macos",
+        write_timeout=args.write_timeout,
     )
     return await run_terminal(session, shell=args.shell)
 
