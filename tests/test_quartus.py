@@ -1659,7 +1659,7 @@ async def test_list_cables_gives_discovery_the_configured_timeout(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
-async def test_real_discovery_process_runs_in_its_own_session(tmp_path, monkeypatch):
+async def test_real_discovery_process_stays_in_this_process_group(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     executable = Path(sys._base_executable)
     installation = quartus.Installation(
@@ -1669,8 +1669,9 @@ async def test_real_discovery_process_runs_in_its_own_session(tmp_path, monkeypa
     report = "import os; print(os.getsid(0), os.getpgrp())"
     output = await quartus._discover(installation, ["-I", "-S", "-c", report], 8, owner=transport)
     session, group = map(int, output.split())
-    # Terminal signals for this process's group or session do not reach discovery.
-    assert session != os.getsid(0) and group != os.getpgrp()
+    # A terminal signal that ends this process ends discovery too: jtagconfig holds
+    # a copy of the hardware lease and has no other tie to this process's life.
+    assert session == os.getsid(0) and group == os.getpgrp()
     assert transport._lease is None and transport._discovery_process is None
 
 

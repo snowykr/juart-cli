@@ -333,9 +333,10 @@ def signal_isolation() -> dict:
     closed terminal go to the foreground process group. A helper in its own
     session (POSIX) or process group (Windows, where this covers Ctrl+C) leaves
     that group, so only its owner ends it: by protocol, by closing its pipes, or
-    by kill. No helper relies on the group to follow its owner's death: workers
-    end on stdin end-of-file or watch their parent, the Linux memory launcher
-    holds a parent-death signal and the Windows one a job object.
+    by kill. Every helper started this way follows its owner's death by itself:
+    workers end on stdin end-of-file or watch their parent, the Linux memory
+    launcher holds a parent-death signal and the Windows one a job object.
+    Discovery (jtagconfig) has no such tie and is not started this way.
     """
     if sys.platform == "win32":
         return {"creationflags": 0x00000200}  # CREATE_NEW_PROCESS_GROUP
@@ -396,7 +397,7 @@ class HardwareLease:
             lease.close()
             raise
 
-    def _launch(self, env: dict) -> tuple[int, dict]:
+    def _launch(self, env: dict, *, isolate: bool = True) -> tuple[int, dict]:
         if self._lease is None or self._spawn_pending or self._launch_handles:
             raise _error("Hardware lease is not ready to launch a child.")
         if self._process is not None and self._process.returncode is None:
@@ -404,7 +405,9 @@ class HardwareLease:
         lease = self._lease.duplicate()
         self._launch_handles.append(lease)
         try:
-            kwargs: dict = {"env": env, "close_fds": True, **signal_isolation()}
+            kwargs: dict = {"env": env, "close_fds": True}
+            if isolate:
+                kwargs.update(signal_isolation())
             if sys.platform == "win32":
                 startup = subprocess.STARTUPINFO()
                 startup.lpAttributeList = {"handle_list": [lease]}
@@ -438,7 +441,10 @@ class HardwareLease:
             raise ValueError("discovery argv must contain non-NUL strings")
         # Unlike the isolated worker bootstrap, native discovery must keep the
         # inherited copy open across exec to protect hardware after parent death.
-        _, kwargs = self._launch(env)
+        # It is a vendor executable with no tie to this process's life, and it
+        # holds that copy of the lease, so it stays in the terminal's process
+        # group: the signal that ends this process there ends discovery too.
+        _, kwargs = self._launch(env, isolate=False)
         return argv, kwargs
 
     def spawned(self, process=None) -> None:

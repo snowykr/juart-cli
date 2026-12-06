@@ -162,6 +162,9 @@ import time
 
 _limit = time.monotonic() + 60
 if "{kind}" == "discovery":
+    # Like the vendor executable, discovery keeps the default signal actions.
+    for _terminal_signal in (_signal.SIGINT, _signal.SIGHUP):
+        _signal.signal(_terminal_signal, _signal.SIG_DFL)
     while _os.path.exists(_os.environ["JUART_TEST_GATE"]) and time.monotonic() < _limit:
         time.sleep(0.02)
     print("1) {cable}")
@@ -259,14 +262,15 @@ class Installation:
         self.tmp_path = tmp_path
         self.juart = None
 
-    def start(self, driver):
+    def start(self, driver, *arguments):
         if driver == "macos":
-            self.juart = _Juart(self.tmp_path, script=_MACOS_CLI, env=self.environment)
+            self.juart = _Juart(self.tmp_path, *arguments, script=_MACOS_CLI, env=self.environment)
         else:
             self.juart = _Juart(
                 self.tmp_path,
                 "--quartus-root",
                 str(self.root),
+                *arguments,
                 script=_QUARTUS_CLI,
                 env=self.environment,
             )
@@ -357,7 +361,7 @@ def test_group_signal_leaves_the_uart_worker_to_the_orderly_release(installation
     _signal_group(installation, signum)
     assert juart.exit_status() == (0 if signum == signal.SIGINT else 128 + signum)
     _gone(worker)
-    installation.assert_untouched("uart", "discovery")
+    installation.assert_untouched("uart")
     if driver == "macos":
         # The worker was asked to close, and did so, before juart ended.
         assert installation.helpers("uart")[worker][-2:] == ["op close", "engine closed"]
@@ -375,7 +379,7 @@ def test_terminal_hangup_leaves_the_uart_worker_to_the_orderly_release(installat
     juart.hang_up()
     assert juart.exit_status() == 128 + signal.SIGHUP
     _gone(worker)
-    installation.assert_untouched("uart", "discovery")
+    installation.assert_untouched("uart")
     if driver == "macos":
         assert installation.helpers("uart")[worker][-2:] == ["op close", "engine closed"]
 
@@ -394,16 +398,48 @@ def test_killed_juart_takes_the_uart_worker_down(installation, driver):
     installation.assert_untouched("uart")
 
 
+def _lease_is_free(installation, monkeypatch):
+    from juart import _memory_owner as ownership
+
+    monkeypatch.setenv("XDG_STATE_HOME", installation.environment["XDG_STATE_HOME"])
+    lease = ownership.HardwareLease()
+    lease.acquire()
+    lease.close()
+    return True
+
+
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGHUP])
-def test_group_signal_during_discovery_leaves_jtagconfig_to_juart(installation, signum):
+def test_group_signal_during_discovery_ends_jtagconfig_with_juart(
+    installation, monkeypatch, signum
+):
     installation.gate.touch()
     juart = installation.start("quartus")
     discovery = installation.helper("discovery")
+    # Discovery is a vendor executable with a copy of the hardware lease and no tie
+    # to juart's life: it stays in the terminal's group and gets the signal itself.
+    assert installation.session("discovery", discovery) == juart.process.pid
     _signal_group(installation, signum)
     juart.exit_status()
-    # juart killed and reaped the discovery process it had started.
     _gone(discovery)
-    installation.assert_untouched("discovery")
+    assert _lease_is_free(installation, monkeypatch)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM])
+def test_cable_listing_ended_by_a_group_signal_leaves_no_discovery_and_no_lease(
+    installation, monkeypatch, signum
+):
+    """`--list-cables` has no orderly shutdown: the signal's default action ends it.
+
+    A stalled jtagconfig must end with it, or its copy of the lease would block
+    every later hardware operation.
+    """
+    installation.gate.touch()
+    juart = installation.start("quartus", "--list-cables")
+    discovery = installation.helper("discovery")
+    _signal_group(installation, signum)
+    assert juart.exit_status() == -signum
+    _gone(discovery)
+    assert _lease_is_free(installation, monkeypatch)
 
 
 def _memory_command(installation, driver):
@@ -442,7 +478,7 @@ def test_interrupt_during_memory_cancels_through_juart_only(installation, driver
     assert len(installation.helpers("uart")) == 2
     juart.command(":q", "Discarded 0 pending byte(s).")
     assert juart.exit_status() == 0
-    installation.assert_untouched("uart", kind, "discovery")
+    installation.assert_untouched("uart", kind)
     assert not installation.output.exists()
 
 
@@ -452,7 +488,7 @@ def test_hangup_during_memory_ends_the_tool_through_juart(installation, driver):
     _signal_group(installation, signal.SIGHUP)
     assert juart.exit_status() == 128 + signal.SIGHUP
     _gone(tool)
-    installation.assert_untouched("uart", kind, "discovery")
+    installation.assert_untouched("uart", kind)
 
 
 @pytest.mark.parametrize("driver", _MEMORY_DRIVERS)

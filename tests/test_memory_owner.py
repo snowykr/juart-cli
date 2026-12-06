@@ -823,7 +823,23 @@ def _launch(path, name):
     return owner, owner.launch_worker({}, module=f"juart.backends._{name}")[1]
 
 
-_LAUNCHES = ["quartus_worker", "macos_worker", "discovery", "memory launcher", "macos memory tool"]
+_LAUNCHES = ["quartus_worker", "macos_worker", "memory launcher", "macos memory tool"]
+
+
+def test_discovery_stays_in_the_terminal_process_group(journal, monkeypatch):
+    """jtagconfig holds a copy of the lease and nothing ties it to this process.
+
+    A terminal signal that ends this process must end discovery as well, or a stalled
+    discovery would keep the hardware lease after its owner is gone.
+    """
+    path, _, locked = journal
+    owner, kwargs = _launch(path, "discovery")
+    assert "start_new_session" not in kwargs and "creationflags" not in kwargs
+    assert "preexec_fn" not in kwargs
+    assert kwargs["close_fds"] is True and len(kwargs["pass_fds"]) == 1
+    owner.spawned(None)
+    owner.close()
+    assert not locked
 
 
 @pytest.mark.parametrize("name", _LAUNCHES)
