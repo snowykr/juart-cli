@@ -804,6 +804,12 @@ def _pidfd_exited(fd: int) -> bool:
 
 
 def assert_hardware_clear() -> None:
+    """Raise unless the lease is free and no journal remains; the lease is not kept.
+
+    Nothing in juart calls this: hardware access goes through the acquire() methods,
+    which apply the same gate and keep the lease. The ownership tests use it, in-process
+    and from fresh processes, as their oracle for "hardware is released".
+    """
     path = _state_path()
     path, lease = _reserve(path)
     try:
