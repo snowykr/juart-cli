@@ -183,16 +183,18 @@ async def _reap(process: asyncio.subprocess.Process, timeout: float = 1.0) -> No
         ) from exc
 
 
-def _local_discovery_output(output: str) -> str:
+def _local_discovery_output(output: str, cable: str | None = None) -> str:
+    """Drop remote-server sections and, once a cable is selected, other cables' sections."""
     lines = []
-    remote = False
+    ignored = False
     for line in output.splitlines():
         if match := _CABLE.match(line):
-            remote = match.group(1).startswith("Remote server ")
+            name = match.group(1)
+            ignored = name.startswith("Remote server ") or (cable is not None and name != cable)
         elif line and not line[0].isspace():
-            # Unsectioned diagnostics are global, not part of an ignored remote server.
-            remote = False
-        if not remote:
+            # Unsectioned diagnostics are global, not part of an ignored section.
+            ignored = False
+        if not ignored:
             lines.append(line)
     return "\n".join(lines)
 
@@ -203,7 +205,9 @@ async def _discover(
     timeout: float,
     *,
     owner: "QuartusTransport",
+    cable: str | None = None,
 ) -> str:
+    """Run jtagconfig; with a cable, only its section and unsectioned lines can fail the run."""
     if owner._discovery_process is not None or owner._discovery_spawn is not None:
         raise TransportError(
             "A Quartus discovery process is still owned; retry disconnect.", code="release"
@@ -212,7 +216,7 @@ async def _discover(
     if temporary:
         owner._acquire_lease()
     try:
-        return await _discover_owned(installation, arguments, timeout, owner=owner)
+        return await _discover_owned(installation, arguments, timeout, owner=owner, cable=cable)
     finally:
         if temporary and owner._discovery_process is None and owner._discovery_spawn is None:
             owner._close_lease()
@@ -224,6 +228,7 @@ async def _discover_owned(
     timeout: float,
     *,
     owner: "QuartusTransport",
+    cable: str | None = None,
 ) -> str:
     argv, kwargs = owner._lease.launch_discovery(
         [str(installation.jtagconfig), *arguments], _environment(installation)
@@ -293,16 +298,17 @@ async def _discover_owned(
         )
     output = stdout.decode("utf-8", "replace")
     diagnostic = stderr.decode("utf-8", "replace")
-    local_output = _local_discovery_output(output)
-    local_diagnostic = _local_discovery_output(diagnostic)
+    local_output = _local_discovery_output(output, cable)
+    local_diagnostic = _local_discovery_output(diagnostic, cable)
     if process.returncode or _FAILURE.search(local_output + "\n" + local_diagnostic):
+        # A selected cable's error never quotes the sections that were left out for it.
+        everything = "" if cable is not None else diagnostic.strip() or output.strip()
         raise TransportError(
             "jtagconfig discovery failed: "
             + (
                 local_diagnostic.strip()
                 or local_output.strip()
-                or diagnostic.strip()
-                or output.strip()
+                or everything
                 or f"exit {process.returncode}"
             )
             + ". Check the JTAG server, cable OS driver, permissions and board power.",
@@ -593,7 +599,11 @@ class QuartusTransport:
                         try:
                             nodes = _parse_nodes(
                                 await _discover(
-                                    installation, ["--nodes"], self.operation_timeout, owner=self
+                                    installation,
+                                    ["--nodes"],
+                                    self.operation_timeout,
+                                    owner=self,
+                                    cable=cable,
                                 ),
                                 cable=cable,
                                 device=target.device,

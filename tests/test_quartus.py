@@ -220,7 +220,7 @@ def test_dependency_environment_excludes_cwd(installation, monkeypatch):
 
 
 async def test_list_cables_invokes_hardware_discovery(installation, monkeypatch):
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         assert actual == installation
         assert args == ["--listhardware"]
         return f"1) {CABLE}\n"
@@ -340,6 +340,127 @@ async def test_discovery_remote_sections_do_not_hide_local_failures(
     assert error.value.code == "discovery"
     assert owner._discovery_process is None
     assert process.returncode == returncode
+
+
+OTHER = "USB-BlasterII [2-3]"
+HEALTHY = f"{CABLE}\n  01234567   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
+# The helper below replaces the attribute it is looked up through.
+_create_subprocess_exec = asyncio.create_subprocess_exec
+
+
+async def _discovery_printing(monkeypatch, output, diagnostic="", returncode=0):
+    process = await _create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1]); print(sys.argv[2], file=sys.stderr); "
+        "sys.exit(int(sys.argv[3]))",
+        output,
+        diagnostic,
+        str(returncode),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        f"1) {OTHER}\n  Unable to lock chain\n2) {HEALTHY}",
+        f"1) {HEALTHY}2) {OTHER}\n  Unable to lock chain\n",
+        f"1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}"
+        "3) Remote server unused: not connected\n",
+    ],
+    ids=["other-first", "other-last", "other-and-remote"],
+)
+async def test_selected_cable_discovery_ignores_failures_of_other_cables(
+    installation, monkeypatch, output
+):
+    await _discovery_printing(monkeypatch, output)
+    owner = quartus.QuartusTransport()
+    discovered = await quartus._discover(installation, ["--nodes"], 1, owner=owner, cable=CABLE)
+    assert quartus._parse_nodes(discovered, cable=CABLE) == {CABLE: {1: [7]}}
+    # Without a selected cable every local section still counts.
+    await _discovery_printing(monkeypatch, output)
+    with pytest.raises(TransportError) as error:
+        await quartus._discover(installation, ["--nodes"], 1, owner=owner)
+    assert error.value.code == "discovery"
+
+
+@pytest.mark.parametrize(
+    "output,diagnostic,returncode,quoted",
+    [
+        (
+            f"1) {OTHER}\n  Error: local chain failed\n2) {CABLE}\n  Unable to lock chain\n",
+            "",
+            0,
+            "Unable to lock chain",
+        ),
+        (
+            f"Error: local driver failed\n1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}",
+            "",
+            0,
+            "Error: local driver failed",
+        ),
+        (
+            f"1) {OTHER}\n  Error: local chain failed\nError: local driver failed\n2) {HEALTHY}",
+            "",
+            0,
+            "Error: local driver failed",
+        ),
+        (
+            f"1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}",
+            "Error: local driver failed",
+            0,
+            "Error: local driver failed",
+        ),
+        (f"1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}", "", 1, CABLE),
+    ],
+    ids=["own-section", "leading-line", "line-after-section", "stderr", "exit-status"],
+)
+async def test_selected_cable_discovery_rejects_and_quotes_only_relevant_failures(
+    installation, monkeypatch, output, diagnostic, returncode, quoted
+):
+    await _discovery_printing(monkeypatch, output, diagnostic, returncode)
+    owner = quartus.QuartusTransport()
+    with pytest.raises(TransportError) as error:
+        await quartus._discover(installation, ["--nodes"], 1, owner=owner, cable=CABLE)
+    assert error.value.code == "discovery"
+    assert quoted in str(error.value)
+    assert OTHER not in str(error.value) and "local chain failed" not in str(error.value)
+    assert owner._discovery_process is None
+
+
+async def test_connect_to_selected_cable_survives_another_cable_failing_its_scan(
+    installation, monkeypatch
+):
+    original_spawn = asyncio.create_subprocess_exec
+    outputs = {
+        "--listhardware": f"1) {OTHER}\n2) {CABLE}\n",
+        "--nodes": f"1) {OTHER}\n  Unable to lock chain\n2) {HEALTHY}",
+    }
+
+    async def spawn(*args, **kwargs):
+        if args[0] == str(installation.jtagconfig):
+            return await original_spawn(
+                sys.executable, "-c", f"print({outputs[args[1]]!r})", **kwargs
+            )
+        return await original_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(FakeHardwareLease, "mode", "normal")
+    transport = quartus.QuartusTransport(str(installation.root), operation_timeout=2)
+    try:
+        await transport.connect(Target(cable=CABLE))
+        assert transport.info()["connected"]
+        assert (transport.info()["cable"], transport.info()["device"]) == (CABLE, 1)
+        assert transport.info()["instance"] == 7
+    finally:
+        await transport.close()
 
 
 # A real child process with controllable RPC behavior; no vendor library fallback.
@@ -553,7 +674,7 @@ async def test_close_failure_is_bounded_and_reaped(mode):
 async def test_connect_resolves_actual_target_and_reconnect_identity(
     installation, monkeypatch, mode
 ):
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         if args == ["--listhardware"]:
             return f"1) {CABLE}\n"
         return f"1) {CABLE}\n  12345678   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
@@ -592,7 +713,7 @@ async def test_connect_selected_target_ignores_unrelated_uart_ambiguity(
         "    + Node 0C006E07 JTAG UART #7\n" + unrelated_device
     )
 
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         return output
 
     monkeypatch.setattr(quartus, "_discover", discover)
@@ -618,7 +739,7 @@ async def test_connect_selected_target_ignores_unrelated_uart_ambiguity(
 async def test_connect_selected_target_rejects_relevant_uart_ambiguity(
     installation, monkeypatch, device, invalid
 ):
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         return f"1) {CABLE}\n  01234567   FPGA\n" + invalid
 
     monkeypatch.setattr(quartus, "_discover", discover)
@@ -640,7 +761,7 @@ async def test_automatic_device_selection_rejects_unrelated_device_hierarchy(
         "       + Node 0C006E09 JTAG UART #9\n"
     )
 
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         return output
 
     monkeypatch.setattr(quartus, "_discover", discover)
@@ -816,7 +937,7 @@ async def test_discovery_reap_failure_keeps_ownership_until_close_retry(
     async def bounded_reap(child):
         await original_reap(child, 0.01)
 
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         if args == arguments:
             return await original_discover(actual, args, timeout, owner=owner)
         return f"1) {CABLE}\n"
