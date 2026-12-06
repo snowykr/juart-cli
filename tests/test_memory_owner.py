@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -92,6 +93,7 @@ def test_default_state_path_rejects_relative_home_across_cwd(monkeypatch, tmp_pa
             ) as error:
                 factory()
             assert error.value.code == "release"
+            assert ownership._RECOVERY not in str(error.value)
         assert ownership._state_path(Path("explicit.json")) == cwd / "explicit.json"
         assert list(cwd.iterdir()) == []
 
@@ -162,7 +164,31 @@ def test_windows_state_path_rejects_unavailable_or_relative_localappdata(
         with pytest.raises(TransportError, match=f"LOCALAPPDATA.*{detail}") as error:
             ownership._state_path()
         assert error.value.code == "release"
+        assert ownership._RECOVERY not in str(error.value)
         assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o077])
+def test_state_directory_components_are_private_whatever_the_umask(monkeypatch, tmp_path, umask):
+    if os.name == "nt":
+        pytest.skip("POSIX umask and mode-based ancestry policy")
+    home = tmp_path / "home"
+    home.mkdir()
+    home.chmod(0o700)
+    state = home / ".local" / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    previous = os.umask(umask)
+    try:
+        # The second acquisition is a later run validating what the first one created.
+        for _ in range(2):
+            lease = ownership.HardwareLease()
+            lease.acquire()
+            lease.close()
+    finally:
+        os.umask(previous)
+    for directory in (home / ".local", state, state / "juart"):
+        assert stat.S_IMODE(directory.lstat().st_mode) == 0o700, directory
+    assert stat.S_IMODE(home.lstat().st_mode) == 0o700
 
 
 @pytest.mark.parametrize("mode", [0o770, 0o777])
@@ -186,11 +212,47 @@ def test_state_directory_rejects_replaceable_ancestors_before_creation(
         with pytest.raises(TransportError, match="directory ancestry") as error:
             ownership.HardwareLease(path).acquire()
         assert error.value.code == "release"
+        message = str(error.value)
+        assert f"can be replaced by another account: {unsafe.resolve()}" in message
+        assert "XDG_STATE_HOME" in message and "LOCALAPPDATA" not in message
+        assert ownership._RECOVERY not in message
         assert not path.with_suffix(".json.lock").exists()
         assert not path.exists()
         assert directory.exists() is existing_leaf
     finally:
         unsafe.chmod(0o700)
+
+
+def test_state_directory_does_not_change_existing_directories(journal, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX mode-based ancestry policy")
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent.chmod(0o755)
+    lease = ownership.HardwareLease(parent / "created" / "state" / "memory.json")
+    lease.acquire()
+    lease.close()
+    assert stat.S_IMODE(parent.lstat().st_mode) == 0o755
+    assert stat.S_IMODE((parent / "created").lstat().st_mode) == 0o700
+
+
+def test_windows_state_directory_error_names_localappdata(journal, monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX mode-based ancestry policy stands in for a Windows ACL fault")
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    try:
+        with pytest.raises(TransportError, match="directory ancestry") as error:
+            ownership._directory(unsafe / "juart" / "memory.json")
+    finally:
+        unsafe.chmod(0o700)
+    message = str(error.value)
+    assert str(unsafe.resolve()) in message
+    assert "LOCALAPPDATA" in message and "XDG_STATE_HOME" not in message
+    assert ownership._RECOVERY not in message
+    assert not (unsafe / "juart").exists()
 
 
 @pytest.mark.parametrize("mode", [0o700, 0o1777])
@@ -278,7 +340,8 @@ def test_state_consumers_use_canonical_path_after_reservation(
     assert read.call_count
     assert all(call.args[0] == canonical for call in read.call_args_list)
     assert all(call.args[0] == canonical for call in write.call_args_list)
-    assert canonical.with_suffix(".json.lock").is_file()
+    # With nothing to recover, reconcile never opens the lease.
+    assert canonical.with_suffix(".json.lock").is_file() is (consumer != "reconcile")
     assert not canonical.exists()
 
 
@@ -526,6 +589,87 @@ def test_dirty_gate_never_implicitly_reconciles(journal, monkeypatch):
     assert not path.exists()
 
 
+_HELD = "Another juart process holds the hardware; its memory operation record remains."
+_RECOVERED = "Recovered an interrupted memory operation; its hardware result is unknown."
+
+
+def _sharing_violation():
+    # The shape of ctypes.WinError(32) from CreateFileW on a lease that is already open.
+    error = PermissionError(errno.EACCES, "The process cannot access the file")
+    error.winerror = 32
+    return error
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_idle_reconcile_needs_no_lease_while_another_process_holds_it(
+    journal, monkeypatch, platform
+):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", platform)
+    holder = ownership.HardwareLease()
+    holder.acquire()
+    try:
+        assert ownership.reconcile() is None
+        assert locked == {path.with_suffix(".json.lock")}
+    finally:
+        holder.close()
+    assert ownership.reconcile() is None
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_reconcile_reports_a_record_whose_lease_is_held(journal, monkeypatch, platform):
+    path, _, _ = journal
+    owner = ownership.MemoryOwner()
+    owner.acquire()
+    record = path.read_bytes()
+    monkeypatch.setattr(ownership.sys, "platform", platform)
+    if platform == "win32":
+        monkeypatch.setattr(ownership, "_Lease", Mock(side_effect=_sharing_violation()))
+    # The owner is alive and holds the lease: another session's :d is not a failure.
+    assert ownership.reconcile() == _HELD
+    assert path.read_bytes() == record
+    monkeypatch.setattr(ownership.sys, "platform", "linux")
+    owner.finish()
+
+
+@pytest.mark.parametrize(
+    "failure", [PermissionError(errno.EACCES, "denied"), OSError(errno.EIO, "failed")]
+)
+def test_reconcile_still_fails_when_the_lease_cannot_be_opened(journal, monkeypatch, failure):
+    path, _, _ = journal
+    owner = ownership.MemoryOwner()
+    owner.acquire()
+    owner._lease.close()
+    owner._lease = None
+    record = path.read_bytes()
+    monkeypatch.setattr(ownership, "_Lease", Mock(side_effect=failure))
+    with pytest.raises(TransportError, match="lease cannot be acquired"):
+        ownership.reconcile()
+    assert path.read_bytes() == record
+
+
+def test_reconcile_rechecks_the_record_after_acquiring_the_lease(journal, monkeypatch):
+    path, _, locked = journal
+    owner = ownership.MemoryOwner()
+    owner.acquire()
+    owner._lease.close()
+    owner._lease = None
+    lease = ownership._Lease
+    alive = Mock(side_effect=AssertionError("a finished operation has no evidence to check"))
+
+    def finishing(lock):
+        # The owner finishes between the first read and the lease being granted.
+        path.unlink()
+        return lease(lock)
+
+    monkeypatch.setattr(ownership, "_Lease", finishing)
+    monkeypatch.setattr(ownership, "_alive", alive)
+    assert ownership.reconcile() is None
+    assert not locked
+    alive.assert_not_called()
+
+
 def test_reconcile_refuses_live_child_even_with_free_lock(journal, monkeypatch):
     path, identity, _ = journal
     owner = ownership.MemoryOwner()
@@ -643,8 +787,8 @@ def test_hardware_lease_excludes_memory_without_pidfds_or_journal(journal, monke
     assert "Hardware" in str(busy.value)
     assert "disconnect the owning juart session" in str(busy.value)
     assert ":disconnect" in str(busy.value)
-    with pytest.raises(TransportError, match="lease"):
-        ownership.reconcile()
+    # Recovery has nothing to do without a record; only hardware access needs the lease.
+    assert ownership.reconcile() is None
     lease.close()
     assert not locked and not path.exists()
     ownership.assert_hardware_clear()
@@ -1417,9 +1561,9 @@ def test_native_uart_worker_lease_and_isolated_bootstrap(native_state, layout):
     lease.spawned(process)
     try:
         assert not path.exists()
-        for action in (ownership.assert_hardware_clear, ownership.reconcile):
-            with pytest.raises(TransportError, match="lease"):
-                action()
+        with pytest.raises(TransportError, match="lease"):
+            ownership.assert_hardware_clear()
+        assert ownership.reconcile() is None
         with pytest.raises(TransportError, match="lease"):
             ownership.MemoryOwner(path).acquire()
         with pytest.raises(TransportError, match="waited/reaped"):
@@ -1504,8 +1648,7 @@ def test_native_uart_worker_retains_lease_after_cli_parent_death(native_state):
         # The test's writer keeps worker stdin open even after its CLI dies.
         with pytest.raises(TransportError, match="lease"):
             ownership.MemoryOwner(path).acquire()
-        with pytest.raises(TransportError, match="lease"):
-            ownership.reconcile()
+        assert ownership.reconcile() is None
         process.stdin.close()  # EOF asks the real worker to exit normally.
         _until(lambda: not ownership._alive(worker))
 
@@ -1601,14 +1744,14 @@ def test_native_pending_unregistered_launcher_retains_lease_after_owner_crash(na
         process.wait(timeout=8)
         assert not ownership._alive(owner_identity)
         assert ownership._read(native_state[0])["child"] is None
-        with pytest.raises(TransportError, match="lease"):
-            ownership.reconcile()
+        assert ownership.reconcile() == _HELD
+        assert ownership._read(native_state[0])["child"] is None
         _fresh_gate(native_state[1])
         release.touch()
 
         def recovered():
             try:
-                return ownership.reconcile() is not None
+                return ownership.reconcile() == _RECOVERED
             except TransportError:
                 return False
 

@@ -42,13 +42,18 @@ def _error(detail: str) -> TransportError:
     return TransportError(f"{detail} {_RECOVERY}", code="release")
 
 
+def _configuration_error(detail: str) -> TransportError:
+    # Where the state lives is the user's setup; no session holds anything to release.
+    return TransportError(detail, code="release")
+
+
 def state_directory() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA")
         if not base:
-            raise _error("LOCALAPPDATA is unavailable.")
+            raise _configuration_error("LOCALAPPDATA is unavailable.")
         if not Path(base).is_absolute():
-            raise _error("LOCALAPPDATA must be an absolute path.")
+            raise _configuration_error("LOCALAPPDATA must be an absolute path.")
         return Path(base) / "juart"
     base = os.environ.get("XDG_STATE_HOME")
     if base and Path(base).is_absolute():
@@ -61,7 +66,7 @@ def _state_path(path: Path | None = None) -> Path:
         return Path(path).absolute()
     directory = state_directory()
     if not directory.is_absolute():
-        raise _error("Default memory state directory must be an absolute path.")
+        raise _configuration_error("Default memory state directory must be an absolute path.")
     return directory / "memory.json"
 
 
@@ -88,13 +93,21 @@ def _directory(path: Path) -> Path:
         # Resolving must not silently accept an existing symlink state leaf.
         _safe_stat(ancestor.lstat(), directory=True)
     try:
-        canonical = validate_directory(ancestor)
-        directory = canonical.joinpath(*reversed(missing))
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = validate_directory(ancestor)
+        for name in reversed(missing):
+            directory = directory / name
+            # mkdir(parents=True) gives intermediate directories the umask default, which
+            # the validation below then refuses on this run and on every later one.
+            directory.mkdir(mode=0o700, exist_ok=True)
         _safe_stat(directory.lstat(), directory=True)
         directory = validate_directory(directory, private_windows=True)
     except OSError as exc:
-        raise _error("Memory state directory ancestry cannot be trusted.") from exc
+        variable = "LOCALAPPDATA" if sys.platform == "win32" else "XDG_STATE_HOME"
+        raise _configuration_error(
+            f"Memory state directory ancestry cannot be trusted: {exc}. Correct the ownership "
+            f"and permissions of that directory, or set {variable} to a directory that only "
+            "your account can modify."
+        ) from exc
     return directory / path.name
 
 
@@ -791,6 +804,12 @@ def _pidfd_exited(fd: int) -> bool:
 
 
 def assert_hardware_clear() -> None:
+    """Raise unless the lease is free and no journal remains; the lease is not kept.
+
+    Nothing in juart calls this: hardware access goes through the acquire() methods,
+    which apply the same gate and keep the lease. The ownership tests use it, in-process
+    and from fresh processes, as their oracle for "hardware is released".
+    """
     path = _state_path()
     path, lease = _reserve(path)
     try:
@@ -798,6 +817,11 @@ def assert_hardware_clear() -> None:
             raise _error("An unreconciled memory journal blocks hardware access.")
     finally:
         lease.close()
+
+
+# Another juart process (or its tool) holds the lease and may still own the record; it
+# stays in place and keeps blocking hardware access until then.
+_HELD = "Another juart process holds the hardware; its memory operation record remains."
 
 
 def reconcile() -> str | None:
@@ -812,9 +836,21 @@ def reconcile() -> str | None:
         if sys.platform == "darwin" and record["platform"] == "darwin":
             return _reconcile_darwin(path)
         raise _error("Memory recovery requires the original native platform.")
-    path, lease = _reserve(path)
+    path = _directory(path)
+    # A session that owns nothing has nothing to recover, whoever holds the lease.
+    if _read(path) is None:
+        return None
+    try:
+        lease = _Lease(path.with_suffix(path.suffix + ".lock"))
+    except OSError as exc:
+        # flock reports a held lease as EWOULDBLOCK, CreateFileW as ERROR_SHARING_VIOLATION.
+        if isinstance(exc, BlockingIOError) or getattr(exc, "winerror", None) == 32:
+            return _HELD
+        raise _error("Hardware is in use or its lease cannot be acquired.") from exc
     job = None
     try:
+        # The record read above may have been finished or replaced before the lease was
+        # granted; only one read under the lease is evidence.
         record = _read(path)
         if record is None:
             return None
@@ -848,9 +884,7 @@ def _reconcile_darwin(path: Path) -> str | None:
     try:
         lease = _Lease(path.with_suffix(path.suffix + ".lock"))
     except BlockingIOError:
-        # Another juart process (or its tool) holds the lease and may still own this
-        # record; it stays in place and keeps blocking hardware access until then.
-        return "Another juart process holds the hardware; its memory operation record remains."
+        return _HELD
     except OSError as exc:
         raise _error("Hardware is in use or its lease cannot be acquired.") from exc
     try:

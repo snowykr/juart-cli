@@ -1,6 +1,8 @@
 import asyncio
+import dataclasses
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -113,6 +115,91 @@ def test_auto_device_excludes_only_known_non_uart_devices():
     )
 
 
+def _selection_error(target, cables, nodes):
+    with pytest.raises(TransportError) as error:
+        quartus._resolve_target(target, cables, nodes)
+    assert error.value.code == "target"
+    return str(error.value)
+
+
+def test_cable_selection_messages_name_the_candidates():
+    assert _selection_error(Target(), [], None).startswith("No JTAG cable found.")
+    message = _selection_error(Target(), [CABLE, "USB-BlasterII [2-3]"], None)
+    assert message == (
+        f"Several JTAG cables found: {CABLE}, USB-BlasterII [2-3]. Select one with --cable."
+    )
+    # Explicit --device/--instance do not choose a cable.
+    assert _selection_error(Target(device=1, instance=0), [CABLE, "Other"], None) == (
+        f"Several JTAG cables found: {CABLE}, Other. Select one with --cable."
+    )
+
+
+@pytest.mark.parametrize(
+    "target,nodes",
+    [
+        (Target(), {CABLE: {1: None}}),
+        (Target(), {CABLE: {1: None, 2: None}}),
+        (Target(), {CABLE: {1: []}}),
+        (Target(), {CABLE: {1: [], 2: []}}),
+        (Target(instance=3), {CABLE: {1: []}}),
+        (Target(device=1), {CABLE: {1: None}}),
+        (Target(device=1), {CABLE: {1: []}}),
+    ],
+)
+def test_missing_uart_message_asks_whether_the_fpga_is_programmed(target, nodes):
+    message = _selection_error(target, [CABLE], nodes)
+    assert message.startswith(
+        f"No JTAG UART found on {CABLE}; is the FPGA programmed with a design that contains "
+        "a JTAG UART?"
+    )
+    assert "Several" not in message
+
+
+@pytest.mark.parametrize(
+    "target,nodes,listed",
+    [
+        (Target(), {CABLE: {1: [7, 2], 2: []}}, "device 1 instance 7, device 1 instance 2"),
+        (Target(device=1), {CABLE: {1: [7, 2]}}, "device 1 instance 7, device 1 instance 2"),
+        (Target(), {CABLE: {1: [0], 2: [0]}}, "device 1 instance 0, device 2 instance 0"),
+        (
+            Target(instance=0),
+            {CABLE: {1: [0, 1], 2: [0]}},
+            "device 1 instance 0, device 2 instance 0",
+        ),
+        (
+            Target(),
+            {CABLE: {1: [4], 3: [5, 6]}},
+            "device 1 instance 4, device 3 instance 5, device 3 instance 6",
+        ),
+    ],
+)
+def test_several_uarts_message_lists_device_and_instance_pairs(target, nodes, listed):
+    assert _selection_error(target, [CABLE], nodes) == (
+        f"Several JTAG UARTs found: {listed}. Select one with --device and --instance."
+    )
+
+
+def test_unmatched_instance_message_lists_the_uarts_that_exist():
+    message = _selection_error(Target(instance=9), [CABLE], {CABLE: {1: [0], 2: [3]}})
+    assert "instance 9" in message
+    assert "device 1 instance 0, device 2 instance 3" in message
+    assert not message.startswith("No JTAG UART found on")
+
+
+def test_unscanned_device_beside_a_uart_is_reported_as_such():
+    message = _selection_error(Target(), [CABLE], {CABLE: {1: None, 2: [0], 3: None}})
+    assert "device 2 instance 0" in message
+    assert "devices 1, 3" in message
+    assert "specify --device and --instance" in message
+    assert not message.startswith(("Several", "No JTAG UART found"))
+
+
+def test_empty_node_listing_names_the_cable():
+    for nodes in ({}, None, {"Other": {1: [0]}}):
+        message = _selection_error(Target(), [CABLE], nodes)
+        assert CABLE in message and "specify both --device and --instance" in message
+
+
 @pytest.mark.parametrize("nodes", [{CABLE: {1: [0], 2: None}}, {CABLE: {1: None}}, {}, None])
 def test_incomplete_scan_requires_explicit_target(nodes):
     with pytest.raises(TransportError, match="specify"):
@@ -194,7 +281,182 @@ def test_availability_checks_only_trusted_root_files(installation, monkeypatch, 
 
 def test_missing_root_guidance(installation, monkeypatch):
     monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
-    assert "--quartus-root" in quartus.availability()["detail"]
+    monkeypatch.setenv("PATH", "")
+    result = quartus.availability()
+    assert "--quartus-root" in result["detail"] and "PATH" in result["detail"]
+    assert result["root"] is None
+
+
+def _linux_tree(root):
+    directory = root / "linux64"
+    directory.mkdir(parents=True)
+    for name in ("libjtag_client.so", "libjtag_atlantic.so", "jtagconfig"):
+        (directory / name).write_bytes(b"")
+    return root.resolve()
+
+
+@pytest.mark.parametrize(
+    "tool", ["linux64/jtagconfig", "bin/jtagconfig", "bin/quartus_stp", "linux64/quartus_stp"]
+)
+def test_root_is_derived_from_a_tool_on_path(installation, monkeypatch, tmp_path, tool):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    location = installation.root / tool
+    location.parent.mkdir(exist_ok=True)
+    location.write_bytes(b"")
+    entries = [str(tmp_path / "absent"), str(tmp_path / "empty"), str(location.parent)]
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join(entries))
+    assert quartus._installation() == installation
+    assert quartus.availability() == {
+        "available": True,
+        "detail": quartus.availability(str(installation.root))["detail"],
+        "root": str(installation.root),
+    }
+    assert quartus._environment(quartus._installation())["QUARTUS_ROOTDIR"] == str(
+        installation.root
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink creation")
+@pytest.mark.parametrize("link", ["file", "directory"])
+def test_root_from_path_follows_symlinks_to_the_installation(
+    installation, monkeypatch, tmp_path, link
+):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    local = tmp_path / "local"
+    if link == "file":
+        (local / "tools").mkdir(parents=True)
+        (local / "tools" / "jtagconfig").symlink_to(installation.jtagconfig)
+        entry = local / "tools"
+    else:
+        local.mkdir()
+        (local / "tools").symlink_to(installation.directory, target_is_directory=True)
+        entry = local / "tools"
+    monkeypatch.setenv("PATH", str(entry))
+    assert quartus._installation().root == installation.root
+
+
+@pytest.mark.parametrize("entry", ["", ".", "linux64", "../linux64"])
+def test_root_from_path_never_uses_the_current_directory(installation, monkeypatch, entry):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    monkeypatch.chdir(installation.directory if entry in {"", "."} else installation.root)
+    if entry == "../linux64":
+        monkeypatch.chdir(installation.directory)
+    monkeypatch.setenv("PATH", os.pathsep.join([entry, entry]))
+    with pytest.raises(TransportError, match="--quartus-root") as error:
+        quartus._installation()
+    assert error.value.code == "installation"
+    assert quartus.availability()["root"] is None
+
+
+def test_root_from_path_requires_a_recognised_tool_directory(installation, monkeypatch, tmp_path):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    tools = tmp_path / "opt" / "tools"
+    tools.mkdir(parents=True)
+    (tools / "jtagconfig").write_bytes(b"")
+    (tools / "linux64").mkdir()  # a directory named like a tool is not a tool
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tools), str(installation.root)]))
+    with pytest.raises(TransportError, match="--quartus-root") as error:
+        quartus._installation()
+    assert error.value.code == "installation"
+
+
+def test_root_from_path_skips_tool_directories_without_an_installation(
+    installation, monkeypatch, tmp_path
+):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    wrappers = tmp_path / "home" / "bin"
+    wrappers.mkdir(parents=True)
+    (wrappers / "jtagconfig").write_bytes(b"")
+    monkeypatch.setenv("PATH", str(wrappers))
+    with pytest.raises(TransportError, match="--quartus-root") as error:
+        quartus._installation()
+    assert error.value.code == "installation"
+    assert quartus.availability()["root"] is None
+    monkeypatch.setenv("PATH", os.pathsep.join([str(wrappers), str(installation.directory)]))
+    assert quartus._installation() == installation
+
+
+def test_explicit_roots_keep_priority_over_path(installation, monkeypatch, tmp_path):
+    from_path = installation.root
+    from_environment = _linux_tree(tmp_path / "environment")
+    from_option = _linux_tree(tmp_path / "option")
+    monkeypatch.setenv("PATH", str(from_path / "linux64"))
+    monkeypatch.setenv("QUARTUS_ROOTDIR", str(from_environment))
+    assert quartus._installation().root == from_environment
+    assert quartus._installation(str(from_option)).root == from_option
+    # A broken explicit setting is reported, never silently replaced by PATH.
+    (from_environment / "linux64" / "jtagconfig").unlink()
+    with pytest.raises(TransportError, match="Missing Quartus") as error:
+        quartus._installation()
+    assert str(from_environment) in str(error.value)
+    monkeypatch.setenv("QUARTUS_ROOTDIR", str(tmp_path / "absent"))
+    assert quartus.availability()["root"] == str(tmp_path / "absent")
+    assert not quartus.availability()["available"]
+
+
+def test_incomplete_root_from_path_is_reported_with_its_location(installation, monkeypatch):
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    monkeypatch.setenv("PATH", str(installation.directory))
+    installation.atlantic.unlink()
+    result = quartus.availability()
+    assert not result["available"]
+    assert str(installation.atlantic) in result["detail"]
+    assert result["root"] == str(installation.root)
+
+
+@pytest.mark.parametrize("subdirectory", ["quartus", "qprogrammer"])
+@pytest.mark.parametrize("source", ["option", "environment", "path"])
+def test_version_directory_resolves_to_its_installation_subdirectory(
+    installation, monkeypatch, tmp_path, subdirectory, source
+):
+    version = tmp_path / "25.1std"
+    expected = _linux_tree(version / subdirectory)
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    monkeypatch.setenv("PATH", "")
+    if source == "option":
+        root = str(version)
+    elif source == "environment":
+        root = None
+        monkeypatch.setenv("QUARTUS_ROOTDIR", str(version))
+    else:
+        root = None
+        (version / "bin").mkdir()
+        (version / "bin" / "jtagconfig").write_bytes(b"")
+        monkeypatch.setenv("PATH", str(version / "bin"))
+    actual = quartus._installation(root)
+    assert actual.root == expected
+    assert actual.directory == expected / "linux64"
+    assert quartus.availability(root)["root"] == str(expected)
+    # The worker receives the resolved root and must resolve it to the same place.
+    assert quartus._installation(str(actual.root)) == actual
+
+
+def test_root_with_its_own_library_directory_is_not_redirected(installation, monkeypatch):
+    _linux_tree(installation.root / "quartus")
+    installation.atlantic.unlink()
+    with pytest.raises(TransportError, match="Missing Quartus") as error:
+        quartus._installation(str(installation.root))
+    assert str(installation.atlantic) in str(error.value)
+
+
+def test_windows_root_is_derived_from_bin64_on_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(quartus.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(quartus.platform, "machine", lambda: "AMD64")
+    monkeypatch.delenv("QUARTUS_ROOTDIR", raising=False)
+    directory = tmp_path / "quartus" / "bin64"
+    directory.mkdir(parents=True)
+    for name in ("jtag_client.dll", "jtag_atlantic.dll", "jtagconfig.exe"):
+        (directory / name).write_bytes(b"")
+    (directory / "jtagconfig").write_bytes(b"")
+    monkeypatch.setenv("PATH", str(directory))
+    actual = quartus._installation()
+    assert actual.root == (tmp_path / "quartus").resolve()
+    assert actual.jtagconfig == actual.directory / "jtagconfig.exe"
+    (directory / "jtagconfig.exe").unlink()
+    # Only the platform's executable name identifies an installation.
+    with pytest.raises(TransportError, match="--quartus-root"):
+        quartus._installation()
 
 
 def test_invalid_root_returns_diagnostic(installation):
@@ -219,8 +481,39 @@ def test_dependency_environment_excludes_cwd(installation, monkeypatch):
     assert quartus._environment(installation)["LD_LIBRARY_PATH"] == str(installation.directory)
 
 
+class _WindowsEnviron(dict):
+    """os.environ on Windows: lookups ignore case, and copy() is a plain upper-cased dict."""
+
+    def __init__(self, values):
+        super().__init__({key.upper(): value for key, value in values.items()})
+
+    def get(self, key, default=None):
+        return super().get(key.upper(), default)
+
+    def copy(self):
+        return dict(self)
+
+
+@pytest.mark.parametrize("system_root", ["absolute", "relative", "", None])
+def test_windows_dependency_path_uses_the_real_system_root(
+    installation, monkeypatch, tmp_path, system_root
+):
+    values = {"Path": os.pathsep.join([".", str(tmp_path / "unsafe")])}
+    if system_root is not None:
+        values["SystemRoot"] = str(tmp_path / "WinNT") if system_root == "absolute" else system_root
+    monkeypatch.setattr(quartus.os, "environ", _WindowsEnviron(values))
+    windows = dataclasses.replace(installation, system="Windows")
+    root = tmp_path / "WinNT" if system_root == "absolute" else Path(r"C:\Windows")
+    environment = quartus._environment(windows)
+    assert environment["PATH"] == os.pathsep.join(
+        map(str, (installation.directory, root / "System32", root))
+    )
+    assert environment["QUARTUS_ROOTDIR"] == str(installation.root)
+    assert "LD_LIBRARY_PATH" not in environment
+
+
 async def test_list_cables_invokes_hardware_discovery(installation, monkeypatch):
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         assert actual == installation
         assert args == ["--listhardware"]
         return f"1) {CABLE}\n"
@@ -340,6 +633,127 @@ async def test_discovery_remote_sections_do_not_hide_local_failures(
     assert error.value.code == "discovery"
     assert owner._discovery_process is None
     assert process.returncode == returncode
+
+
+OTHER = "USB-BlasterII [2-3]"
+HEALTHY = f"{CABLE}\n  01234567   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
+# The helper below replaces the attribute it is looked up through.
+_create_subprocess_exec = asyncio.create_subprocess_exec
+
+
+async def _discovery_printing(monkeypatch, output, diagnostic="", returncode=0):
+    process = await _create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import sys; print(sys.argv[1]); print(sys.argv[2], file=sys.stderr); "
+        "sys.exit(int(sys.argv[3]))",
+        output,
+        diagnostic,
+        str(returncode),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        f"1) {OTHER}\n  Unable to lock chain\n2) {HEALTHY}",
+        f"1) {HEALTHY}2) {OTHER}\n  Unable to lock chain\n",
+        f"1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}"
+        "3) Remote server unused: not connected\n",
+    ],
+    ids=["other-first", "other-last", "other-and-remote"],
+)
+async def test_selected_cable_discovery_ignores_failures_of_other_cables(
+    installation, monkeypatch, output
+):
+    await _discovery_printing(monkeypatch, output)
+    owner = quartus.QuartusTransport()
+    discovered = await quartus._discover(installation, ["--nodes"], 1, owner=owner, cable=CABLE)
+    assert quartus._parse_nodes(discovered, cable=CABLE) == {CABLE: {1: [7]}}
+    # Without a selected cable every local section still counts.
+    await _discovery_printing(monkeypatch, output)
+    with pytest.raises(TransportError) as error:
+        await quartus._discover(installation, ["--nodes"], 1, owner=owner)
+    assert error.value.code == "discovery"
+
+
+@pytest.mark.parametrize(
+    "output,diagnostic,returncode,quoted",
+    [
+        (
+            f"1) {OTHER}\n  Error: local chain failed\n2) {CABLE}\n  Unable to lock chain\n",
+            "",
+            0,
+            "Unable to lock chain",
+        ),
+        (
+            f"Error: local driver failed\n1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}",
+            "",
+            0,
+            "Error: local driver failed",
+        ),
+        (
+            f"1) {OTHER}\n  Error: local chain failed\nError: local driver failed\n2) {HEALTHY}",
+            "",
+            0,
+            "Error: local driver failed",
+        ),
+        (
+            f"1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}",
+            "Error: local driver failed",
+            0,
+            "Error: local driver failed",
+        ),
+        (f"1) {OTHER}\n  Error: local chain failed\n2) {HEALTHY}", "", 1, CABLE),
+    ],
+    ids=["own-section", "leading-line", "line-after-section", "stderr", "exit-status"],
+)
+async def test_selected_cable_discovery_rejects_and_quotes_only_relevant_failures(
+    installation, monkeypatch, output, diagnostic, returncode, quoted
+):
+    await _discovery_printing(monkeypatch, output, diagnostic, returncode)
+    owner = quartus.QuartusTransport()
+    with pytest.raises(TransportError) as error:
+        await quartus._discover(installation, ["--nodes"], 1, owner=owner, cable=CABLE)
+    assert error.value.code == "discovery"
+    assert quoted in str(error.value)
+    assert OTHER not in str(error.value) and "local chain failed" not in str(error.value)
+    assert owner._discovery_process is None
+
+
+async def test_connect_to_selected_cable_survives_another_cable_failing_its_scan(
+    installation, monkeypatch
+):
+    original_spawn = asyncio.create_subprocess_exec
+    outputs = {
+        "--listhardware": f"1) {OTHER}\n2) {CABLE}\n",
+        "--nodes": f"1) {OTHER}\n  Unable to lock chain\n2) {HEALTHY}",
+    }
+
+    async def spawn(*args, **kwargs):
+        if args[0] == str(installation.jtagconfig):
+            return await original_spawn(
+                sys.executable, "-c", f"print({outputs[args[1]]!r})", **kwargs
+            )
+        return await original_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(quartus.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(FakeHardwareLease, "mode", "normal")
+    transport = quartus.QuartusTransport(str(installation.root), operation_timeout=2)
+    try:
+        await transport.connect(Target(cable=CABLE))
+        assert transport.info()["connected"]
+        assert (transport.info()["cable"], transport.info()["device"]) == (CABLE, 1)
+        assert transport.info()["instance"] == 7
+    finally:
+        await transport.close()
 
 
 # A real child process with controllable RPC behavior; no vendor library fallback.
@@ -553,7 +967,7 @@ async def test_close_failure_is_bounded_and_reaped(mode):
 async def test_connect_resolves_actual_target_and_reconnect_identity(
     installation, monkeypatch, mode
 ):
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         if args == ["--listhardware"]:
             return f"1) {CABLE}\n"
         return f"1) {CABLE}\n  12345678   FPGA\n   + Node 0C006E07 JTAG UART #7\n"
@@ -592,7 +1006,7 @@ async def test_connect_selected_target_ignores_unrelated_uart_ambiguity(
         "    + Node 0C006E07 JTAG UART #7\n" + unrelated_device
     )
 
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         return output
 
     monkeypatch.setattr(quartus, "_discover", discover)
@@ -618,7 +1032,7 @@ async def test_connect_selected_target_ignores_unrelated_uart_ambiguity(
 async def test_connect_selected_target_rejects_relevant_uart_ambiguity(
     installation, monkeypatch, device, invalid
 ):
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         return f"1) {CABLE}\n  01234567   FPGA\n" + invalid
 
     monkeypatch.setattr(quartus, "_discover", discover)
@@ -640,7 +1054,7 @@ async def test_automatic_device_selection_rejects_unrelated_device_hierarchy(
         "       + Node 0C006E09 JTAG UART #9\n"
     )
 
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         return output
 
     monkeypatch.setattr(quartus, "_discover", discover)
@@ -816,7 +1230,7 @@ async def test_discovery_reap_failure_keeps_ownership_until_close_retry(
     async def bounded_reap(child):
         await original_reap(child, 0.01)
 
-    async def discover(actual, args, timeout, *, owner):
+    async def discover(actual, args, timeout, *, owner, cable=None):
         if args == arguments:
             return await original_discover(actual, args, timeout, owner=owner)
         return f"1) {CABLE}\n"
