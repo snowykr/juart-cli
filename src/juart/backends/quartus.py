@@ -26,6 +26,46 @@ class Installation:
     system: str
 
 
+def _library_root(base: Path, libraries: str) -> Path | None:
+    """Return base, or the installation one level below a version directory."""
+    for candidate in (base, base / "quartus", base / "qprogrammer"):
+        if (candidate / libraries).is_dir():
+            return candidate.resolve()
+    return None
+
+
+def _root_from_path(system: str) -> Path | None:
+    """Derive the installation root from the first Quartus tool on PATH that has one."""
+    suffix = ".exe" if system == "Windows" else ""
+    libraries = "bin64" if system == "Windows" else "linux64"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        # An empty or relative entry is the current directory, which never selects
+        # the installation whose libraries the worker loads.
+        if not entry or not Path(entry).is_absolute():
+            continue
+        for name in ("jtagconfig", "quartus_stp"):
+            try:
+                tool = Path(entry) / (name + suffix)
+                if not tool.is_file():
+                    continue
+                # A link to the tool resolves into the installation; a tool directory
+                # that is itself linked is found through the resolved directory.
+                for location in (tool.resolve(), Path(entry).resolve() / tool.name):
+                    if location.parent.name.lower() not in {"bin64", "linux64", "bin"}:
+                        continue
+                    # "bin" also names directories of unrelated wrappers; only a parent
+                    # that holds the libraries is an installation.
+                    if root := _library_root(location.parent.parent, libraries):
+                        return root
+            except (OSError, ValueError, RuntimeError):
+                continue
+    return None
+
+
+def _configured_root(root: str | None) -> str | None:
+    return root if root is not None else os.environ.get("QUARTUS_ROOTDIR")
+
+
 def _installation(root: str | None = None) -> Installation:
     system = platform.system()
     if (
@@ -41,20 +81,26 @@ def _installation(root: str | None = None) -> Installation:
             "Quartus requires native Windows x64 or Linux x64 Python and matching libraries.",
             code="architecture",
         )
-    value = root if root is not None else os.environ.get("QUARTUS_ROOTDIR")
-    if not value:
-        raise TransportError(
-            "Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory.",
-            code="installation",
-        )
-    try:
-        base = Path(value).expanduser().resolve()
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise TransportError(
-            f"Invalid Quartus installation root: {exc}. Set --quartus-root to a readable installation directory.",
-            code="installation",
-        ) from exc
-    directory = base / ("bin64" if system == "Windows" else "linux64")
+    libraries = "bin64" if system == "Windows" else "linux64"
+    # Explicit settings win; PATH is consulted only when neither is given.
+    if value := _configured_root(root):
+        try:
+            base = Path(value).expanduser().resolve()
+            base = _library_root(base, libraries) or base
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise TransportError(
+                f"Invalid Quartus installation root: {exc}. Set --quartus-root to a readable installation directory.",
+                code="installation",
+            ) from exc
+    else:
+        base = _root_from_path(system)
+        if base is None:
+            raise TransportError(
+                "Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory; "
+                "no Quartus installation was found through jtagconfig or quartus_stp on PATH.",
+                code="installation",
+            )
+    directory = base / libraries
     names = (
         ("jtag_client.dll", "jtag_atlantic.dll", "jtagconfig.exe")
         if system == "Windows"
@@ -70,7 +116,8 @@ def _installation(root: str | None = None) -> Installation:
         raise TransportError(
             "Missing Quartus x64 libraries/tools: "
             + ", ".join(missing)
-            + ". Set --quartus-root to the installation containing bin64/linux64.",
+            + ". Set --quartus-root to the installation containing bin64/linux64"
+            " (its quartus and qprogrammer subdirectories are also tried).",
             code="library",
         )
     return Installation(base, directory, *files, system)
@@ -81,10 +128,12 @@ def availability(root: str | None = None) -> dict[str, Any]:
     try:
         installation = _installation(root)
     except TransportError as exc:
+        configured = _configured_root(root)
+        found = None if configured else _root_from_path(platform.system())
         return {
             "available": False,
             "detail": str(exc),
-            "root": root or os.environ.get("QUARTUS_ROOTDIR"),
+            "root": configured or (str(found) if found else None),
         }
     return {
         "available": True,
@@ -350,8 +399,33 @@ def _resolve_cable(cable: str | None, cables: list[str]) -> str:
         return cable
     if len(cables) == 1:
         return cables[0]
+    if not cables:
+        raise TransportError(
+            "No JTAG cable found. Check the cable, its OS driver and the JTAG server.",
+            code="target",
+        )
     raise TransportError(
-        "No unique cable; select an exact --cable from --list-cables.", code="target"
+        f"Several JTAG cables found: {', '.join(cables)}. Select one with --cable.",
+        code="target",
+    )
+
+
+def _pairs(uarts: list[tuple[int, int]]) -> str:
+    return ", ".join(f"device {device} instance {instance}" for device, instance in uarts)
+
+
+def _no_uart(cable: str, detail: str = "") -> TransportError:
+    return TransportError(
+        f"No JTAG UART found on {cable}; is the FPGA programmed with a design that contains "
+        f"a JTAG UART?{detail}",
+        code="target",
+    )
+
+
+def _several_uarts(uarts: list[tuple[int, int]]) -> TransportError:
+    return TransportError(
+        f"Several JTAG UARTs found: {_pairs(uarts)}. Select one with --device and --instance.",
+        code="target",
     )
 
 
@@ -372,32 +446,54 @@ def _resolve_target(
     devices = (nodes or {}).get(cable, {})
     if not devices:
         raise TransportError(
-            "UART discovery unavailable; specify both --device and --instance.", code="target"
+            f"UART discovery listed no JTAG device on {cable}; check board power, or specify "
+            "both --device and --instance.",
+            code="target",
         )
     if target.device is None:
-        # None means no node records; aji_get_nodes may fail even at exit status 0.
-        if any(instances is None for instances in devices.values()):
+        found = [
+            (number, instance)
+            for number, instances in devices.items()
+            for instance in instances or ()
+        ]
+        # None means no node records; aji_get_nodes may fail even at exit status 0, so a
+        # device without them is never ruled out and nothing is selected automatically.
+        unscanned = [number for number, instances in devices.items() if instances is None]
+        if unscanned and found:
             raise TransportError(
-                "Incomplete UART node scan; specify --device and --instance explicitly.",
+                f"Found JTAG UART {_pairs(found)} on {cable}, but "
+                f"{'devices' if len(unscanned) > 1 else 'device'} "
+                f"{', '.join(map(str, unscanned))} returned no node records, so it is not "
+                "selected automatically; specify --device and --instance.",
                 code="target",
             )
-        candidates = [
-            number
-            for number, instances in devices.items()
-            if instances and (target.instance is None or target.instance in instances)
-        ]
-        if len(candidates) != 1:
+        if unscanned:
+            raise _no_uart(cable, " To connect anyway, specify --device and --instance.")
+        if not found:
+            raise _no_uart(cable)
+        matching = [uart for uart in found if target.instance is None or uart[1] == target.instance]
+        if not matching:
             raise TransportError(
-                "No unique UART device; specify --device and --instance.", code="target"
+                f"No JTAG UART with instance {target.instance} on {cable}; found "
+                f"{_pairs(found)}. Select one with --device and --instance.",
+                code="target",
             )
-        device = candidates[0]
+        if len({number for number, _ in matching}) != 1:
+            raise _several_uarts(matching)
+        device = matching[0][0]
     else:
         device = target.device
-    instances = devices.get(device) or []
-    if target.instance is None and len(instances) != 1:
-        raise TransportError(
-            "No unique UART instance; specify --instance (and --device if needed).", code="target"
-        )
+    instances = devices.get(device)
+    if target.instance is None and len(instances or ()) != 1:
+        if instances is None:
+            raise _no_uart(
+                cable,
+                f" Device {device} returned no node records; to connect anyway, specify "
+                "--instance as well.",
+            )
+        if not instances:
+            raise _no_uart(cable, f" Device {device} lists none.")
+        raise _several_uarts([(device, instance) for instance in instances])
     return Target(cable, device, target.instance if target.instance is not None else instances[0])
 
 
