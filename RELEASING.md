@@ -30,6 +30,7 @@ A version is `X.Y.Z`, or `X.Y.ZaN`, `X.Y.ZbN` or `X.Y.ZrcN` for a prerelease. Th
    - Add a new, empty `## [Unreleased]` section above it.
    - Update the link definitions at the end of the file: `[Unreleased]` compares `vX.Y.Z...HEAD`, and `[X.Y.Z]` compares the previous tag with `vX.Y.Z`.
    - Write each entry on one line. The section becomes the release notes, and GitHub renders a line break inside a release note as a line break.
+   - A prerelease has its own section, `## [X.Y.ZrcN]`. For the final version, rename that section to `## [X.Y.Z]` so the final section carries all entries since the last final release.
 5. Run the checks from [AGENTS.md](AGENTS.md). `tests/test_repository_files.py` fails when `CHANGELOG.md` has no entries for the new version.
 6. Open a pull request to `main` titled `chore: prepare X.Y.Z release`, and squash-merge it after the required checks pass.
 7. Run **Actions → Prepare release → Run workflow** on `main` (or `gh workflow run release.yml --ref main`). On any other branch the workflow skips its jobs. On `main` it:
