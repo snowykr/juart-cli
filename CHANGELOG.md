@@ -54,6 +54,7 @@ for prereleases). Release dates are the UTC date of publication.
 - The state directory and its missing parents are created private to the user under any umask, and the error for a directory that another account can replace names that directory and the variable that relocates the state. (#40)
 - On Windows, the worker's `PATH` uses the directory named by `SystemRoot`. (#40)
 - On Linux, the Quartus UART worker ends about 5 seconds after its `juart` process is killed, also while it waits in a Quartus library call. (#45)
+- On macOS and Linux, a memory command that is cancelled or stops at its time limit ends every process its Tcl script started together with the tool, and `juart` releases the hardware once they have ended. (#45)
 
 ## [0.2.0] - 2026-12-03
 

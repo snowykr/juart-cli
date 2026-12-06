@@ -448,6 +448,7 @@ Python과 Homebrew의 아키텍처를 맞춥니다. arm64 Python에는 `/opt/hom
 
 - 스크립트의 출력이 터미널에 표시됩니다. 출력이 1 MiB를 넘거나 실행이 `--memory-timeout`의 시간(기본값 120초, §2.4)을 넘으면 명령이 멈춥니다.
 - `Ctrl+C`로 명령을 취소할 수 있습니다. 그 밖의 키 입력과 붙여넣기는 버려집니다.
+- 명령이 취소되거나 제한 시간에 멈추면, `juart`는 스크립트와 스크립트가 시작한 모든 프로세스를 함께 끝내고, 그 프로세스가 모두 끝난 뒤에 다시 연결합니다.
 - 도중에 멈추거나 취소한 `:mset`은 파일의 일부만 썼을 수 있습니다. `juart`는 `Memory may be partially modified; read back before retrying. No automatic retry.`를 출력합니다. 다음에 쓰기 전에 인스턴스를 다시 읽어 확인하세요.
 
 **계정마다 소유자 하나**

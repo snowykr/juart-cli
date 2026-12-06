@@ -1224,6 +1224,8 @@ def test_linux_terminate_pins_only_verified_registered_birth(journal, monkeypatc
     )
     monkeypatch.setattr(ownership, "_linux_process", lambda pid: (current, "S", os.getpid()))
     polls = [True] if evidence == "dead-before" else [False, evidence == "dead-after"]
+    if evidence == "matching":
+        polls.append(False)  # The check that precedes the group kill.
     monkeypatch.setattr(ownership, "_pidfd_exited", Mock(side_effect=polls))
     send = Mock()
     monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
@@ -2166,3 +2168,204 @@ def test_startup_recovery_leaves_every_refusal_to_hardware_access(journal, monke
         if refusal in {"unreadable", "unwritable"}:
             path.parent.chmod(0o700)
     assert path.exists() and not locked
+
+
+_POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+# A helper that starts what a custom script's `exec ... &` starts: a child with no
+# terminal streams that stays in the helper's process group.
+_HELPER_WITH_CHILD = (
+    "import subprocess, sys, time\n"
+    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+    "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "print(child.pid, flush=True)\n"
+    "time.sleep(60)\n"
+)
+
+
+def _helper_with_child(**kwargs):
+    helper = subprocess.Popen(
+        [sys.executable, "-c", _HELPER_WITH_CHILD], stdout=subprocess.PIPE, **kwargs
+    )
+    return helper, int(helper.stdout.readline())
+
+
+def _running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        # Linux: exited, and its new parent has not collected the status yet.
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return True
+    return state not in {"Z", "X"}
+
+
+def _wait_gone(pid):
+    deadline = time.monotonic() + 5
+    while _running(pid):
+        assert time.monotonic() < deadline, f"process {pid} is still running"
+        time.sleep(0.01)
+
+
+@_POSIX
+@pytest.mark.real_process_group
+def test_end_group_ends_an_isolated_helper_with_everything_it_started():
+    helper, descendant = _helper_with_child(**ownership.signal_isolation())
+    try:
+        assert os.getpgid(descendant) == helper.pid != os.getpgrp()
+        assert ownership._end_group(helper.pid) == helper.pid
+        assert helper.wait(5) == -signal.SIGKILL
+        assert ownership._group_ended(helper.pid)
+        _wait_gone(descendant)
+    finally:
+        helper.kill()
+        helper.stdout.close()
+
+
+@_POSIX
+@pytest.mark.real_process_group
+def test_end_group_signals_nothing_for_a_helper_in_this_process_group():
+    # Such a helper shares the group of juart itself and of the user's shell job.
+    helper, descendant = _helper_with_child()
+    try:
+        assert os.getpgid(helper.pid) == os.getpgrp()
+        assert ownership._end_group(helper.pid) is None
+        time.sleep(0.1)
+        assert helper.poll() is None and _running(descendant)
+    finally:
+        os.kill(descendant, signal.SIGKILL)
+        helper.kill()
+        helper.wait(5)
+        helper.stdout.close()
+
+
+@_POSIX
+@pytest.mark.real_process_group
+def test_end_group_signals_nothing_once_the_helper_is_collected():
+    helper = subprocess.Popen([sys.executable, "-c", "pass"], **ownership.signal_isolation())
+    helper.wait(5)
+    # The number names no process of ours any more.
+    assert ownership._end_group(helper.pid) is None
+
+
+@_POSIX
+@pytest.mark.real_process_group
+def test_group_counts_as_running_until_its_last_member_has_exited():
+    helper, descendant = _helper_with_child(**ownership.signal_isolation())
+    try:
+        os.kill(helper.pid, signal.SIGKILL)
+        helper.wait(5)
+        # The helper is gone and collected; what it started still runs in its group.
+        assert _running(descendant)
+        assert ownership._group_running(helper.pid)
+        assert not ownership._group_ended(helper.pid, 0.05)
+        os.killpg(helper.pid, signal.SIGKILL)
+        assert ownership._group_ended(helper.pid)
+    finally:
+        helper.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+@pytest.mark.real_process_group
+def test_exited_but_uncollected_members_do_not_keep_a_group_running():
+    helper, descendant = _helper_with_child(**ownership.signal_isolation())
+    try:
+        os.killpg(helper.pid, signal.SIGKILL)
+        _wait_gone(descendant)
+        # The helper has exited and this test has not collected it: the kernel still
+        # lists it in the group, as it lists an orphan in a container without init.
+        deadline = time.monotonic() + 5
+        while _running(helper.pid):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        os.killpg(helper.pid, 0)
+        assert not ownership._group_running(helper.pid)
+        assert ownership._group_ended(helper.pid, 0)
+    finally:
+        helper.wait(5)
+        helper.stdout.close()
+
+
+def test_macos_tool_owner_ends_the_tool_group_and_confirms_it_before_release(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    ended, group_gone = [], [False]
+    monkeypatch.setattr(ownership, "_end_group", lambda pid: ended.append(pid) or pid)
+    monkeypatch.setattr(ownership, "_group_ended", lambda pgid: group_gone[0] and pgid == 4321)
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    record = ownership._read(path)
+    owner.launch(["juart.backends._macos_memory", "1"], {})
+    process = SimpleNamespace(returncode=None, pid=4321, kill=Mock())
+    owner.spawned(process)
+    owner.terminate()
+    assert ended == [4321]
+    process.kill.assert_called_once_with()
+    process.returncode = -9
+    # The tool is collected, but something a script started is still running: the
+    # operation record and the lease stay.
+    for _ in range(2):
+        with pytest.raises(TransportError, match="process group still has live processes"):
+            owner.finish()
+        assert ownership._read(path) == record and locked
+    # A retry signals nothing again: the tool's PID no longer names it.
+    owner.terminate()
+    assert ended == [4321]
+    group_gone[0] = True
+    owner.finish()
+    assert not path.exists() and not locked
+
+
+def test_macos_tool_owner_checks_no_group_after_a_run_that_ended_by_itself(journal, monkeypatch):
+    path, _, locked = journal
+    monkeypatch.setattr(ownership.sys, "platform", "darwin")
+    monkeypatch.setattr(ownership, "_end_group", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(ownership, "_group_ended", Mock(side_effect=AssertionError))
+    owner = ownership.LeasedToolOwner()
+    owner.acquire()
+    owner.launch(["juart.backends._macos_memory", "1"], {})
+    process = SimpleNamespace(returncode=0, pid=4321, kill=Mock())
+    owner.spawned(process)
+    owner.terminate()
+    owner.finish()
+    process.kill.assert_not_called()
+    assert not path.exists() and not locked
+
+
+@pytest.mark.parametrize("launcher_exited", [False, True])
+def test_linux_owner_ends_the_launcher_group_only_while_the_launcher_is_pinned_alive(
+    journal, monkeypatch, launcher_exited
+):
+    path, _, locked = journal
+    owner = ownership.MemoryOwner()
+    owner.acquire()
+    argv, _ = owner.launch(["native"], {})
+    process = SimpleNamespace(pid=456, returncode=None)
+    owner.spawned(process)
+    monkeypatch.setattr(os, "pidfd_open", Mock(return_value=901), raising=False)
+    monkeypatch.setattr(ownership, "_linux_process", lambda pid: ({}, "S", os.getpid()))
+    cmdline = b"".join(os.fsencode(arg) + b"\x00" for arg in argv)
+    monkeypatch.setattr(Path, "read_bytes", lambda path: cmdline)
+    send = Mock()
+    monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
+    close = os.close
+    monkeypatch.setattr(os, "close", lambda fd: None if fd == 901 else close(fd))
+    # Pinning sees a live launcher; the check just before the group kill may not.
+    polls = iter([False, False, launcher_exited])
+    monkeypatch.setattr(ownership, "_pidfd_exited", lambda fd: next(polls, True))
+    ended, group_gone = [], [False]
+    monkeypatch.setattr(ownership, "_end_group", lambda pid: ended.append(pid) or pid)
+    monkeypatch.setattr(ownership, "_group_ended", lambda pgid: group_gone[0] and pgid == 456)
+    owner.terminate()
+    assert ended == ([] if launcher_exited else [456])
+    send.assert_called_once_with(901, signal.SIGKILL)
+    process.returncode = -9
+    if not launcher_exited:
+        with pytest.raises(TransportError, match="process group still has live processes"):
+            owner.finish()
+        assert path.exists() and locked
+        group_gone[0] = True
+    owner.finish()
+    assert not path.exists() and not locked

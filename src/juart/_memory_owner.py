@@ -337,10 +337,69 @@ def signal_isolation() -> dict:
     workers end on stdin end-of-file or watch their parent, the Linux memory
     launcher holds a parent-death signal and the Windows one a job object.
     Discovery (jtagconfig) has no such tie and is not started this way.
+
+    On POSIX the helper leads a process group of its own. Whatever it starts, such
+    as a child of a custom memory script, stays in that group unless it leaves by
+    itself, so a memory owner ends the whole group with _end_group().
     """
     if sys.platform == "win32":
         return {"creationflags": 0x00000200}  # CREATE_NEW_PROCESS_GROUP
     return {"start_new_session": True}
+
+
+def _end_group(pid: int) -> int | None:
+    """SIGKILL the process group that the live, unreaped helper ``pid`` leads.
+
+    Returns the group to confirm with _group_ended(), or None when the helper
+    leads no group of its own and nothing was signalled. Only a group whose id
+    is the helper's PID is signalled, never this process's own group, and only
+    before the helper is reaped: afterwards the number may name something else.
+    """
+    try:
+        if os.getpgid(pid) != pid or pid == os.getpgrp():
+            return None
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass  # Nothing could be signalled; _group_ended() decides.
+    return pid
+
+
+def _group_running(pgid: int) -> bool:
+    """Whether the group has a member that still runs; one that has exited does not count."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers this while members that have exited wait to be collected.
+        return True
+    if sys.platform != "linux":
+        return True
+    # Linux counts exited members until their parent collects them, which no one
+    # may do in a container without an init process.
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if int(fields[2]) == pgid and fields[0] not in {"Z", "X"}:
+            return True
+    return False
+
+
+def _group_ended(pgid: int, timeout: float = 1.0) -> bool:
+    """Wait for every member of a group ended by _end_group() to be gone."""
+    deadline = time.monotonic() + timeout
+    while _group_running(pgid):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
+    return True
 
 
 def _close_handles(handles: list[int]) -> None:
@@ -477,7 +536,10 @@ class LeasedToolOwner:
 
     The tool loads no vendor code and starts no children of its own, so the
     shared hardware lease plus waiting/reaping the adopted process is complete
-    release evidence. Once spawned, the tool may have changed memory.
+    release evidence for a run that ends by itself. A custom script can start
+    processes; they stay in the tool's process group, which terminate() ends as
+    a whole and finish() confirms gone. Once spawned, the tool may have changed
+    memory.
 
     A journal written under the lease before any launch marks the operation as in
     progress. Only finish() clears it, after the child is reaped and while this
@@ -488,6 +550,7 @@ class LeasedToolOwner:
     def __init__(self, state_path: Path | None = None):
         self._lease = HardwareLease(state_path)
         self._process = None
+        self._group: int | None = None
         self._started = False
         self._operation: str | None = None
 
@@ -531,6 +594,9 @@ class LeasedToolOwner:
 
     def terminate(self) -> None:
         if self._process is not None and self._process.returncode is None:
+            if sys.platform != "win32":
+                # The tool and everything a custom script started.
+                self._group = _end_group(self._process.pid) or self._group
             try:
                 self._process.kill()
             except ProcessLookupError:
@@ -539,6 +605,10 @@ class LeasedToolOwner:
     def finish(self) -> None:
         """Only after the adopted child (or failed spawn) has been waited/reaped."""
         self._lease.check_released()
+        if self._group is not None:
+            if not _group_ended(self._group):
+                raise _error("Memory tool process group still has live processes.")
+            self._group = None
         if self._operation is not None:
             _owned(self._lease.path, self._operation)
             # Cleared while the lease is still held, so no other process can observe
@@ -557,6 +627,7 @@ class MemoryOwner:
         self._launch_handles: list[int] = []
         self._operation: str | None = None
         self._pidfd: int | None = None
+        self._group: int | None = None
         self._process = None
         self._launcher_argv: tuple[str, ...] | None = None
         self._attempted = False
@@ -694,6 +765,10 @@ class MemoryOwner:
             if self._pidfd is None:
                 self._pin_linux_child()
             if self._pidfd is not None:
+                if not _pidfd_exited(self._pidfd):
+                    # The pinned launcher is alive, so its PID still names its own
+                    # group: the native tool and everything a script started.
+                    self._group = _end_group(self._process.pid) or self._group
                 try:
                     signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
                 except ProcessLookupError:
@@ -798,6 +873,10 @@ class MemoryOwner:
                 raise _error("Adopted memory child has not exited.")
         if self._job is not None and not _job_clear(self._job):
             raise _error("Memory job still contains live processes.")
+        if self._group is not None:
+            if not _group_ended(self._group):
+                raise _error("Memory launcher process group still has live processes.")
+            self._group = None
         self._started = self.started
         # Check all release evidence before clearing anything.
         self.path.unlink()

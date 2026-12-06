@@ -448,6 +448,7 @@ The log keeps recording while a `:!` shell runs, including when `Ctrl+C` is pres
 
 - The output of the script appears in the terminal. More than 1 MiB of output, or a run longer than `--memory-timeout` (120 seconds by default, §2.4), stops the command.
 - `Ctrl+C` cancels the command. Other keys and pastes are discarded.
+- When the command is cancelled or stops at its time limit, `juart` ends the script together with every process the script started, and connects again once they have ended.
 - A stopped or cancelled `:mset` may have written part of the file. `juart` prints `Memory may be partially modified; read back before retrying. No automatic retry.` Read the instance back before the next write.
 
 **One owner per account**

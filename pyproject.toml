@@ -70,7 +70,10 @@ include = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-markers = ["hardware: opt-in physical FPGA echo acceptance; never programs hardware"]
+markers = [
+    "hardware: opt-in physical FPGA echo acceptance; never programs hardware",
+    "real_process_group: the test starts its own helper processes and lets a memory owner end their group",
+]
 
 [tool.ruff]
 line-length = 100
