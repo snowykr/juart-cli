@@ -214,7 +214,7 @@ macOS에서는 POSIX 경로를 지정합니다.
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다. macOS에서 `begin_memory_edit`는 해당 장치에서 가장 최근에 `get_editable_mem_instances`가 돌려준 목록과 다른 인스턴스를 거부합니다. 또 각 데이터 명령은 데이터 전송 직전에 해당 메모리 노드의 정보를 다시 읽고(확인한 보드에서 약 50 ms), 편집 중에 인스턴스가 바뀌었으면 실행하지 않습니다. 메모리 명령이 데이터를 전송하는 도중의 FPGA 재구성은 이 확인 범위 밖이므로, 메모리 명령 실행 중에는 FPGA를 재구성하지 마세요.
+macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령들과 메시지를 출력하는 `post_message`입니다. `package require ::quartus::insystem_memory_edit`는 성공하지만, 그 밖의 Quartus Tcl 패키지와 명령, `quartus(version)` 같은 변수는 없습니다. 스크립트는 Python 설치에 포함된 Tcl(8.6 또는 9.0)에서 실행되며, 케이블 이름은 `--list-cables`가 표시하는 형식입니다. macOS에서 `begin_memory_edit`는 해당 장치에서 가장 최근에 `get_editable_mem_instances`가 돌려준 목록과 다른 인스턴스를 거부합니다. 또 각 데이터 명령은 데이터 전송 직전에 해당 메모리 노드의 정보를 다시 읽고(확인한 보드에서 약 50 ms), 편집 중에 인스턴스가 바뀌었으면 실행하지 않습니다. 메모리 명령이 데이터를 전송하는 도중의 FPGA 재구성은 이 확인 범위 밖이므로, 메모리 명령 실행 중에는 FPGA를 재구성하지 마세요.
 
 와일드카드 없이 유일하게 식별되는 메모리 인스턴스의 정확한 이름과 소문자 `.mif` 또는 `.hex` 확장자를 사용합니다. 상대 메모리 파일 경로는 현재 작업 디렉터리를 기준으로 해석하며 공백이 있는 경로는 따옴표로 감쌉니다. Windows 프로세스에 절대 경로를 전달할 때는 `/cygdrive/...`가 아닌 네이티브 Windows 경로(예: `"C:/work/memory files/input.mif"`)를 사용합니다.
 
@@ -223,7 +223,7 @@ macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `ge
 :memget ram_inst "memory files/readback.hex"
 ```
 
-`:mset`과 `:mget`은 별칭입니다. `:memget` / `:mget`에는 새 출력 파일을 지정하세요. 기존 파일은 덮어쓰지 않습니다. 안전 검사는 선택한 UART 대상과 일치하는 단일 케이블·단일 FPGA 및 유일하게 일치하는 정확한 메모리 이름만 허용합니다. `juart` 자체는 FPGA 프로그래밍이나 플래시 쓰기를 요청하지 않습니다. 다만 **Tcl 스크립트는 샌드박스가 아닌 신뢰해야 할 코드**이며, 사용자 권한으로 하드웨어 프로그래밍·플래시 쓰기나 다른 도구 실행을 할 수 있습니다. 사용자 지정 대체 스크립트를 포함해 검토한 메모리 전용 스크립트만 사용하세요. 대상 검사는 스크립트의 임의 동작까지 제한하지 않습니다.
+`:mset`과 `:mget`은 별칭입니다. `:memget` / `:mget`에는 새 출력 파일을 지정하세요. 기존 파일은 덮어쓰지 않습니다. 안전 검사는 세션에서 선택한 케이블을 사용합니다(선택한 케이블이 없으면 연결된 케이블이 정확히 하나여야 합니다). 그 케이블의 체인에 있는 단일 FPGA와 유일하게 일치하는 정확한 메모리 이름만 허용합니다. `juart` 자체는 FPGA 프로그래밍이나 플래시 쓰기를 요청하지 않습니다. 다만 **Tcl 스크립트는 샌드박스가 아닌 신뢰해야 할 코드**이며, 사용자 권한으로 하드웨어 프로그래밍·플래시 쓰기나 다른 도구 실행을 할 수 있습니다. 사용자 지정 대체 스크립트를 포함해 검토한 메모리 전용 스크립트만 사용하세요. 대상 검사는 스크립트의 임의 동작까지 제한하지 않습니다.
 
 도구 실행 전에 UART 연결을 자동으로 해제합니다. 도구 실행이 실패해도 프로세스가 안전하게 종료·회수된 후에는 이전에 연결되어 있던 UART만 재연결하며, 그렇지 않으면 연결 해제 상태를 유지합니다. 미전송 버퍼는 보존하며 자동 재전송하지 않습니다. 도구 출력은 터미널에 실시간으로 표시되고 stdout/stderr 합산 한도는 1 MiB, 타임아웃은 120초입니다. 도구 실패와 재연결 실패도 표시합니다. 기존 `:!` 셸 전환은 계속 사용할 수 있으며 여전히 `:d`로 먼저 연결을 해제해야 합니다.
 

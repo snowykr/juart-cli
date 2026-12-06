@@ -202,6 +202,8 @@ class QuartusMemory:
             input_filename = path
             if operation == "memeset":
                 input_filename = self._snapshot_input(path)
+            else:
+                self._probe_destination(path.parent)
             request = MemoryRequest(
                 operation, instance, path, input_filename, script, executable, installation
             )
@@ -214,6 +216,56 @@ class QuartusMemory:
             raise
         self._prepared = request
         return request
+
+    def _probe_destination(self, directory: Path) -> None:
+        """Prove before the hardware read that a dump can be published in ``directory``.
+
+        Publication hard-links a temporary file to the destination name inside this
+        directory, so the probe links two private names there and removes both.
+        """
+        source = directory / f".juart-memory-{os.urandom(8).hex()}.probe"
+        link = source.with_suffix(".probe-link")
+        try:
+            descriptor = os.open(
+                source,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError as exc:
+            raise ValueError(
+                f"cannot create files in memory destination directory {directory}: "
+                f"{exc.strerror or exc}"
+            ) from exc
+        identity = None
+        linked = False
+        try:
+            try:
+                current = os.fstat(descriptor)
+                identity = (current.st_dev, current.st_ino)
+                try:
+                    # As in publication: the source is still open and symlinks are not followed.
+                    os.link(source, link, follow_symlinks=False)
+                    linked = True
+                except OSError as exc:
+                    raise ValueError(
+                        f"cannot create a hard link in memory destination directory "
+                        f"{directory} ({exc.strerror or exc}); its filesystem must support "
+                        "hard links"
+                    ) from exc
+            finally:
+                os.close(descriptor)
+        finally:
+            # Remove only our own entries; a failed link created none under that name.
+            for path in (link, source) if linked else (source,):
+                if self._matches_file(path, identity):
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
 
     def _snapshot_input(self, path: Path) -> Path:
         # Open once, then validate the opened object rather than a prior pathname lookup.
@@ -534,7 +586,12 @@ class QuartusMemory:
                 self._process = None
                 self._reader = None
             if request.operation == "memget":
-                self._publish_output(request.filename)
+                try:
+                    self._publish_output(request.filename)
+                except OSError as exc:
+                    raise TransportError(
+                        f"Cannot publish memory dump to {request.filename}: {exc}", code="memory"
+                    ) from exc
         except BaseException as exc:
             cleanup = asyncio.create_task(self._release())
             cancelled = await _finish(cleanup)

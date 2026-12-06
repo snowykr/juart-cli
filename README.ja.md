@@ -214,7 +214,7 @@ macOS では POSIX パスを指定します。
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS のカスタムスクリプトでも、Quartus のインシステムメモリ用 Tcl コマンド `get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file`（`-timeout` オプションを含む）と `qexit -success` / `qexit -error`（`quartus_stp` と同じく終了ステータス 0 / 3）を同じように使えます。macOS で使えるのはこれらのコマンドだけで、その他の Quartus Tcl パッケージやコマンドはありません。macOS では、`begin_memory_edit` はそのデバイスで直近に `get_editable_mem_instances` が返した一覧と異なるインスタンスを拒否します。また各データコマンドは、データ転送の直前にそのメモリノードの記述を読み直し（確認したボードで約 50 ms）、編集中にインスタンスが変わっていれば実行しません。メモリコマンドがデータを転送している最中の FPGA 再構成はこの確認の対象外のため、メモリコマンドの実行中は FPGA を再構成しないでください。
+macOS のカスタムスクリプトでも、Quartus のインシステムメモリ用 Tcl コマンド `get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file`（`-timeout` オプションを含む）と `qexit -success` / `qexit -error`（`quartus_stp` と同じく終了ステータス 0 / 3）を同じように使えます。macOS で使えるのは、これらのコマンドと、メッセージを出力する `post_message` です。`package require ::quartus::insystem_memory_edit` は成功しますが、その他の Quartus Tcl パッケージやコマンド、`quartus(version)` などの変数はありません。スクリプトは Python に含まれる Tcl（8.6 または 9.0）で動作し、ケーブル名は `--list-cables` が表示する形式です。macOS では、`begin_memory_edit` はそのデバイスで直近に `get_editable_mem_instances` が返した一覧と異なるインスタンスを拒否します。また各データコマンドは、データ転送の直前にそのメモリノードの記述を読み直し（確認したボードで約 50 ms）、編集中にインスタンスが変わっていれば実行しません。メモリコマンドがデータを転送している最中の FPGA 再構成はこの確認の対象外のため、メモリコマンドの実行中は FPGA を再構成しないでください。
 
 ワイルドカードを使わず、一意に識別できるメモリインスタンスの正確な名前と小文字の `.mif` または `.hex` 拡張子を指定します。相対メモリファイルパスは現在の作業ディレクトリ基準で解決され、空白を含むパスは引用符で囲みます。Windows プロセスに絶対パスを渡す場合は `/cygdrive/...` ではなく、ネイティブ Windows パス（例: `"C:/work/memory files/input.mif"`）を使用します。
 
@@ -223,7 +223,7 @@ macOS のカスタムスクリプトでも、Quartus のインシステムメモ
 :memget ram_inst "memory files/readback.hex"
 ```
 
-`:mset` と `:mget` は別名です。`:memget` / `:mget` には新規出力ファイルを指定してください。既存ファイルは上書きしません。安全チェックでは、選択した UART 対象と一致する単一ケーブル・単一 FPGA、および一意に完全一致するメモリ名のみを許可します。`juart` 自体は FPGA のプログラミングやフラッシュ書き込みを要求しません。ただし、**Tcl スクリプトはサンドボックス化されていない信頼対象のコード**であり、ユーザー権限でハードウェアのプログラミング・フラッシュ書き込みや他のツール実行が可能です。カスタムの置き換えも含め、確認済みのメモリ専用スクリプトのみ使用してください。対象の検査はスクリプトの任意の動作までは制限しません。
+`:mset` と `:mget` は別名です。`:memget` / `:mget` には新規出力ファイルを指定してください。既存ファイルは上書きしません。安全チェックでは、セッションで選択したケーブルを使用します（ケーブルを選択していない場合は、接続されているケーブルがちょうど 1 本である必要があります）。そのケーブルのチェーン上の単一 FPGA と、一意に完全一致するメモリ名のみを許可します。`juart` 自体は FPGA のプログラミングやフラッシュ書き込みを要求しません。ただし、**Tcl スクリプトはサンドボックス化されていない信頼対象のコード**であり、ユーザー権限でハードウェアのプログラミング・フラッシュ書き込みや他のツール実行が可能です。カスタムの置き換えも含め、確認済みのメモリ専用スクリプトのみ使用してください。対象の検査はスクリプトの任意の動作までは制限しません。
 
 ツール実行前に UART を自動切断します。ツールが失敗した場合も、プロセスが安全に終了・回収された後で、実行前に接続していた UART のみ再接続します。それ以外は切断状態を維持します。未送信バッファは保持され、自動再送されません。ツール出力は端末へリアルタイム表示され、stdout/stderr 合計の上限は 1 MiB、タイムアウトは 120 秒です。ツールや再接続の失敗も表示されます。既存の `:!` シェル連携は引き続き利用でき、事前に `:d` による手動切断が必要です。
 

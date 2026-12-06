@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import os
 import shutil
 import stat
@@ -447,6 +448,119 @@ def test_prepare_rejects_dangling_destination_symlink(configured, tmp_path):
         pytest.skip("symlinks unavailable")
     with pytest.raises(TransportError, match="already exists"):
         runner.prepare("memget", "ram", str(link))
+
+
+def test_prepare_probes_destination_hard_links_and_leaves_no_trace(
+    configured, monkeypatch, tmp_path
+):
+    runner, source = configured
+    directory = tmp_path / "dumps"
+    directory.mkdir()
+    (directory / "kept.hex").write_bytes(b"kept")
+    destination = directory / "new.hex"
+    links = []
+    original_link = os.link
+
+    def link(first, second, **kwargs):
+        # The same relationship as publication: both names in the destination directory.
+        assert kwargs == {"follow_symlinks": False}
+        assert Path(first).parent == Path(second).parent == directory
+        assert destination not in {Path(first), Path(second)}
+        original_link(first, second, **kwargs)
+        assert Path(first).samefile(second)
+        links.append((first, second))
+
+    monkeypatch.setattr(os, "link", link)
+    request = runner.prepare("memget", "ram", str(destination))
+    assert len(links) == 1 and not os.path.lexists(destination)
+    assert os.listdir(directory) == ["kept.hex"]
+    runner.discard(request)
+    # Only a dump is published by hard link.
+    links.clear()
+    runner.discard(runner.prepare("memeset", "ram", str(source)))
+    assert links == []
+
+
+def test_prepare_rejects_destination_without_hard_links(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    directory = tmp_path / "exfat volume"
+    directory.mkdir()
+
+    def link(first, second, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted", str(first))
+
+    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(
+        memory.asyncio,
+        "create_subprocess_exec",
+        lambda *args, **kwargs: pytest.fail("the tool must not run"),
+    )
+    with pytest.raises(TransportError) as error:
+        runner.prepare("memget", "ram", str(directory / "new.hex"))
+    message = str(error.value)
+    assert message.startswith("Cannot prepare memory operation: cannot create a hard link in ")
+    assert str(directory) in message and "Operation not permitted" in message
+    assert message.endswith("its filesystem must support hard links")
+    assert os.listdir(directory) == [] and not runner.busy and runner._prepared is None
+
+
+def test_prepare_rejects_destination_directory_it_cannot_write(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    original_open = os.open
+
+    def open_file(path, flags, *args, **kwargs):
+        if Path(path).parent == tmp_path and flags & os.O_CREAT:
+            assert flags & os.O_EXCL  # Never open an existing shared pathname for writing.
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_file)
+    with pytest.raises(
+        TransportError, match="cannot create files in memory destination directory .*denied"
+    ):
+        runner.prepare("memget", "ram", str(tmp_path / "new.hex"))
+    assert runner._prepared is None
+
+
+@pytest.fixture(params=[0o022, 0o027, 0o077])
+def umask(request):
+    """Run under an explicit umask, whatever the ambient one is."""
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits")
+    previous = os.umask(request.param)
+    try:
+        yield request.param
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+async def test_published_dump_is_owner_only_whatever_the_umask(
+    configured, monkeypatch, tmp_path, umask
+):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    spawn_child(monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump"))
+    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    assert destination.read_bytes() == b"dump"
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert os.umask(umask) == umask  # The process umask is never changed.
+
+
+async def test_failed_publication_leaves_no_staging_file(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    request = runner.prepare("memget", "ram", str(destination))
+
+    def collide(args, kwargs):
+        Path(args[5]).write_bytes(b"dump")
+        destination.write_bytes(b"other")  # Appears after the preflight check.
+
+    spawn_child(monkeypatch, Child(), collide)
+    with pytest.raises(TransportError, match="Cannot publish memory dump"):
+        await runner.run(request, Target(), lambda text: None)
+    assert destination.read_bytes() == b"other"
+    assert not list(tmp_path.glob(".juart-memory-*"))
 
 
 @pytest.mark.parametrize("which", ["script", "tool"])
@@ -994,15 +1108,14 @@ async def test_get_copies_binary_chunks_to_same_directory_open_fd(
         pinned = os.fstat(publication_fds[0])  # FD stays open through publication.
         current = Path(source).stat()
         assert (pinned.st_dev, pinned.st_ino) == (current.st_dev, current.st_ino)
-        if os.name != "nt":
-            assert stat.S_IMODE(pinned.st_mode) == 0o600
         original_link(source, target, **kwargs)
 
+    request = runner.prepare("memget", "ram", str(destination))
     spawn_child(monkeypatch, Child(), write_dump)
     monkeypatch.setattr(os, "fdopen", fdopen)
     monkeypatch.setattr(os, "open", open_file)
     monkeypatch.setattr(os, "link", link)
-    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    await runner.run(request, Target(), lambda text: None)
     assert destination.read_bytes() == payload and len(reads) > 1
     assert len(publication_fds) == 1 and not private.parent.exists() and not runner.busy
 
@@ -1078,15 +1191,14 @@ async def test_get_shared_temp_symlink_cannot_redirect_copy(
         stream = original_fdopen(descriptor, mode, *args, **kwargs)
         return Writer(stream) if mode == "wb" and timing == "during-copy" else stream
 
+    request = runner.prepare("memget", "ram", str(destination))
     spawn_child(
         monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump" * 50000)
     )
     monkeypatch.setattr(memory.tempfile, "mkstemp", mkstemp)
     monkeypatch.setattr(os, "fdopen", fdopen)
     with pytest.raises(TransportError, match="publication temporary file was replaced"):
-        await runner.run(
-            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
-        )
+        await runner.run(request, Target(), lambda text: None)
     assert victim.read_bytes() == b"unrelated victim bytes"
     assert not os.path.lexists(destination) and publication.is_symlink()
     assert publication.resolve() == victim and not runner.busy
@@ -1138,13 +1250,17 @@ async def test_get_publication_failure_preserves_unowned_entries(
             replacement.write_bytes(b"unrelated destination")
             replacement.replace(destination)
 
+    request = runner.prepare("memget", "ram", str(destination))
     spawn_child(monkeypatch, Child(), write_dump)
     monkeypatch.setattr(os, "link", link)
-    with pytest.raises(TransportError):
-        await runner.run(
-            runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None
-        )
+    with pytest.raises(TransportError) as error:
+        await runner.run(request, Target(), lambda text: None)
+    if fault in {"link-error", "collision"}:
+        # A failed publication step is named as such, not as a failure of the tool.
+        assert str(error.value).startswith(f"Cannot publish memory dump to {destination}: ")
+        assert "operation failed" not in str(error.value)
     if fault == "link-error":
+        assert "publication unavailable" in str(error.value)
         assert not destination.exists()
     elif fault == "source-replaced":
         assert destination.read_bytes() == publication.read_bytes() == b"unrelated source"
@@ -1352,7 +1468,12 @@ async def test_close_cancellation_still_finishes_reaping(configured, monkeypatch
         ("safe", True),
         ("auto", True),
         ("no_cables", False),
-        ("two_cables", False),
+        ("no_cables_auto", False),
+        ("two_cables", True),
+        ("two_cables_second", True),
+        ("two_cables_absent", False),
+        ("two_cables_auto", False),
+        ("duplicate_cables", False),
         ("wrong_cable", False),
         ("no_devices", False),
         ("two_devices", False),
@@ -1372,6 +1493,12 @@ async def test_close_cancellation_still_finishes_reaping(configured, monkeypatch
         ("second_wrong_cable", False),
         ("second_wrong_device", False),
         ("second_extra_arg", False),
+        ("second_duplicate_option", False),
+        ("second_missing_value", False),
+        ("second_unknown_option", False),
+        ("second_reordered", True),
+        ("no_instances", False),
+        ("unnamed", False),
         ("second_unrelated", True),
         ("second_equivalent_record", True),
     ],
@@ -1390,6 +1517,18 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         'if {$case eq "second_wrong_device"} {set dev "Device B"}\n'
         "set selection [list -hardware_name $hw -device_name $dev]\n"
         'if {$case eq "second_extra_arg"} {lappend selection -unexpected}\n'
+        'if {$case eq "second_duplicate_option"} {\n'
+        "  set selection [list -hardware_name $hw -hardware_name $hw]\n"
+        "}\n"
+        'if {$case eq "second_missing_value"} {\n'
+        "  set selection [list -hardware_name $hw -device_name]\n"
+        "}\n"
+        'if {$case eq "second_unknown_option"} {\n'
+        "  set selection [list -hardware_name $hw -device $dev]\n"
+        "}\n"
+        'if {$case eq "second_reordered"} {\n'
+        "  set selection [list -device_name $dev -hardware_name $hw]\n"
+        "}\n"
         "set selected {}\n"
         "foreach candidate [get_editable_mem_instances {*}$selection] {\n"
         "  if {[string match [lindex $argv 0] [lindex $candidate 5]]} {\n"
@@ -1416,14 +1555,19 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         "  global case hardware_calls\n"
         "  incr hardware_calls\n"
         '  if {$hardware_calls > 1} {return [list "UNSAFE Cable"]}\n'
-        '  if {$case eq "no_cables"} {return {}}\n'
-        '  if {$case eq "two_cables"} {return [list "Cable A" "Cable B"]}\n'
+        "  if {$case in {no_cables no_cables_auto}} {return {}}\n"
+        '  if {$case in {two_cables two_cables_auto}} {return [list "Cable A" "Cable B"]}\n'
+        '  if {$case eq "two_cables_second"} {return [list "Cable B" "Cable A"]}\n'
+        '  if {$case eq "two_cables_absent"} {return [list "Cable B" "Cable C"]}\n'
+        '  if {$case eq "duplicate_cables"} {return [list "Cable A" "Cable A"]}\n'
         '  return [list "Cable A"]\n'
         "}\n"
         "proc get_device_names {args} {\n"
         "  global case device_calls\n"
         "  incr device_calls\n"
         '  if {$device_calls > 1} {return [list "UNSAFE Device"]}\n'
+        # The guard asks for the devices of the selected cable only.
+        '  if {$args ne [list -hardware_name "Cable A"]} {error "wrong cable queried"}\n'
         '  if {$case eq "no_devices"} {return {}}\n'
         '  if {$case eq "two_devices"} {return [list "Device A" "Device B"]}\n'
         '  return [list "Device A"]\n'
@@ -1431,6 +1575,12 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         "proc get_editable_mem_instances {args} {\n"
         "  global case instance_calls\n"
         "  incr instance_calls\n"
+        # The guard forwards one canonical argument list, whatever order the script used.
+        '  if {$args ne [list -hardware_name "Cable A" -device_name "Device A"]} {\n'
+        '    error "noncanonical selection"\n'
+        "  }\n"
+        '  if {$case eq "no_instances"} {return {}}\n'
+        '  if {$case eq "unnamed"} {return [list [list 0 16 8 RW RAM] [list 1 32 8 RW RAM ""]]}\n'
         '  if {$case eq "missing"} {return [list [list 0 x x x x other]]}\n'
         '  if {$case eq "wrong_index"} {return [list [list 0 x x x "ram exact" other]]}\n'
         '  if {$case eq "prefix"} {return [list [list 0 x x x x "ram exact extra"]]}\n'
@@ -1459,6 +1609,7 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         "set device 1\n"
         'set instance "ram exact"\n'
         'if {$case eq "auto"} {set cable ""; set device ""}\n'
+        'if {$case in {no_cables_auto two_cables_auto}} {set cable ""}\n'
         'if {$case eq "wrong_cable"} {set cable "Cable B"}\n'
         'if {$case eq "wrong_device"} {set device 2}\n'
         'if {$case eq "wildcard"} {set instance "ram*"}\n'
@@ -1480,10 +1631,140 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         assert result.returncode == 7
         assert "QEXIT -error" in result.stderr
         assert "SCRIPT_OK" not in result.stdout
+        if case == "script_error":
+            # The script's own failure keeps its file and line, without guard frames.
+            line = script.read_text().splitlines().index('error "script failed"') + 1
+            assert "juart memory script error: script failed\n" in result.stderr
+            assert f'external script.tcl" line {line})' in result.stderr
+            assert "juart_memory_guard" not in result.stderr
+            assert "juart memory guard:" not in result.stderr
+            return
+        # Guard refusals stay one short message without a Tcl stack.
+        assert "juart memory guard: " in result.stderr
+        assert "while executing" not in result.stderr
+        assert "juart memory script error" not in result.stderr
         if case.startswith("second_"):
             expected = (
-                "Unexpected memory hardware/device selection"
-                if case in {"second_wrong_cable", "second_wrong_device", "second_extra_arg"}
-                else "Editable memory instance changed after validation"
+                "Editable memory instance changed after validation"
+                if case
+                in {
+                    "second_duplicate",
+                    "second_changed_index",
+                    "second_changed_depth",
+                    "second_changed_width",
+                    "second_changed_metadata",
+                    "second_missing",
+                }
+                else "Unexpected memory hardware/device selection"
             )
             assert expected in result.stderr
+        unselected = (
+            "Memory operations without a selected cable require exactly one hardware cable; "
+            "a session connected with --cable selects one. "
+        )
+        expected = {
+            "no_cables": "Memory cable 'Cable A' (the session's selected cable) was not found. "
+            "No cables found.\n",
+            "wrong_cable": "Memory cable 'Cable B' (the session's selected cable) was not "
+            "found. Cables found:\n  Cable A\n",
+            "two_cables_absent": "Memory cable 'Cable A' (the session's selected cable) was "
+            "not found. Cables found:\n  Cable B\n  Cable C\n",
+            "duplicate_cables": "2 cables are named 'Cable A'; the name must be unique. "
+            "Cables found:\n  Cable A\n  Cable A\n",
+            "no_cables_auto": unselected + "No cables found.\n",
+            "two_cables_auto": unselected + "Cables found:\n  Cable A\n  Cable B\n",
+        }.get(case)
+        if expected is not None:
+            assert "juart memory guard: " + expected in result.stderr
+        listing = "Instances found, as index: name (depth x width):\n"
+        expected = {
+            "missing": "No editable memory instance is named 'ram exact' (names are "
+            f"case-sensitive). {listing}  0: other (x x x)\n",
+            "prefix": f"(names are case-sensitive). {listing}  0: ram exact extra (x x x)\n",
+            "wrong_index": f"(names are case-sensitive). {listing}  0: other (x x x)\n",
+            "unnamed": f"{listing}  0: (unnamed) (16 x 8)\n  1: (unnamed) (32 x 8)\n",
+            "duplicate": "2 editable memory instances are named 'ram exact'; the name must "
+            f"be unique. {listing}  4: ram exact (1024 x 8)\n  4: ram exact (1024 x 8)\n",
+            "no_instances": "The design has no editable memory instances; cannot select "
+            "'ram exact'\n",
+        }.get(case)
+        if expected is not None:
+            assert expected in result.stderr
+
+
+def test_tcl_guard_cable_listing_is_bounded_printable_ascii(tmp_path):
+    tclsh = shutil.which("tclsh")
+    if tclsh is None:
+        pytest.skip("tclsh unavailable")
+    harness = tmp_path / "harness.tcl"
+    harness.write_text(
+        "proc get_hardware_names {} {\n"
+        '  set names [list "a\\x1b\\[31m\\u00e9\\nb" [string repeat N 300]]\n'
+        '  for {set index 2} {$index < 40} {incr index} {lappend names "Cable $index"}\n'
+        "  return $names\n"
+        "}\n"
+        "proc qexit {arg} {exit 7}\n"
+        "set guard [lindex $argv 0]\n"
+        "set argc 5\n"
+        'set argv [list unused.tcl ram out.hex "caf\\u00e9" ""]\n'
+        "source $guard\n"
+    )
+    result = subprocess.run(
+        [tclsh, str(harness), str(memory._GUARD)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 7
+    lines = result.stderr.splitlines()
+    assert lines[0] == (
+        "juart memory guard: Memory cable 'caf?' (the session's selected cable) was not "
+        "found. Cables found:"
+    )
+    # Cable names are long identifiers: 256 characters each, the first 32 cables.
+    assert lines[1] == "  a?[31m??b"
+    assert lines[2] == "  " + "N" * 256 + "..."
+    assert lines[3:33] == [f"  Cable {index}" for index in range(2, 32)]
+    assert lines[33:] == ["  ... and 8 more"]
+    assert result.stderr.isascii()
+
+
+def test_tcl_guard_instance_listing_is_bounded_printable_ascii(tmp_path):
+    tclsh = shutil.which("tclsh")
+    if tclsh is None:
+        pytest.skip("tclsh unavailable")
+    harness = tmp_path / "harness.tcl"
+    harness.write_text(
+        "proc get_hardware_names {} {return [list cable]}\n"
+        "proc get_device_names {args} {return [list device]}\n"
+        "proc get_editable_mem_instances {args} {\n"
+        '  set records [list [list 0 8 8 RW RAM "a\\x1b\\[31m\\u00e9\\nb"]]\n'
+        "  lappend records [list 1 8 8 RW RAM [string repeat N 100]]\n"
+        "  for {set index 2} {$index < 40} {incr index} {\n"
+        '    lappend records [list $index 8 8 RW RAM "M$index"]\n'
+        "  }\n"
+        "  return $records\n"
+        "}\n"
+        "proc qexit {arg} {exit 7}\n"
+        "set guard [lindex $argv 0]\n"
+        "set argc 5\n"
+        'set argv [list unused.tcl "caf\\u00e9" out.hex "" ""]\n'
+        "source $guard\n"
+    )
+    result = subprocess.run(
+        [tclsh, str(harness), str(memory._GUARD)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 7
+    lines = result.stderr.splitlines()
+    assert lines[0].startswith("juart memory guard: No editable memory instance is named 'caf?'")
+    # The first 32 records, one per line, then the count of the rest.
+    assert lines[1] == "  0: a?[31m??b (8 x 8)"
+    assert lines[2] == "  1: " + "N" * 64 + "... (8 x 8)"
+    assert lines[3:33] == [f"  {index}: M{index} (8 x 8)" for index in range(2, 32)]
+    assert lines[33:] == ["  ... and 8 more"]
+    assert result.stderr.isascii()

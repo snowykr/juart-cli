@@ -867,6 +867,45 @@ def test_hex_lines_are_not_collected_into_a_list() -> None:
     assert _peak_bytes(parse, data, ".hex", 8, 4) < 2 * len(data)
 
 
+def test_hex_line_longer_than_any_record_is_refused_before_conversion() -> None:
+    # One 4 MiB line: only the decoded text may grow with the input, so the line is
+    # never sliced, matched or converted.
+    for data in (b":" + b"0" * (4 * 1024 * 1024), b"\x00" * (4 * 1024 * 1024)):
+        with pytest.raises(
+            MemoryFileError,
+            match=rf"HEX line 1: line has {len(data)} characters; the longest Intel HEX "
+            "record has 521",
+        ):
+            parse(data, ".hex", 8, 4)
+        assert _peak_bytes(parse, data, ".hex", 8, 4) < 2 * len(data)
+    # The line number counts the lines before it.
+    with pytest.raises(MemoryFileError, match="HEX line 3: line has 600 characters"):
+        parse(b"\n:0100000001FE\n" + b"0" * 600 + b"\n:00000001FF\n", ".hex", 8, 4)
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_longest_hex_record_is_accepted_and_one_more_character_is_not(eol: str) -> None:
+    word = (1 << 2040) - 2
+    record = _memfile._hex_record(0x00, 0, word.to_bytes(255, "big"))
+    assert len(record) == _memfile.MAX_HEX_LINE == 521
+    end = ":00000001FF"
+    assert parse((record + eol + end + eol).encode(), ".hex", 2040, 1) == [word]
+    # The limit applies to the line as written, padding included.
+    for longer in (record + " ", " " + record, record + "0"):
+        with pytest.raises(MemoryFileError, match="HEX line 1: line has 522 characters"):
+            parse((longer + eol + end + eol).encode(), ".hex", 2040, 1)
+        # A last line without a line ending has the same limit.
+        with pytest.raises(MemoryFileError, match="HEX line 2: line has 522 characters"):
+            parse((eol + longer).encode(), ".hex", 2040, 1)
+    # Shorter records keep their tolerated padding.
+    assert parse(f" :01000000AB54 \t{eol}{end}".encode(), ".hex", 8, 1) == [0xAB]
+
+
+def test_overlong_line_after_the_hex_eof_record_is_still_ignored() -> None:
+    data = b":0100000007F8\n:00000001FF\n" + b"junk" * 1000
+    assert parse(data, ".hex", 8, 2) == [7, 0]
+
+
 def test_mif_allocates_only_words_that_reach_the_instance() -> None:
     text = (
         "WIDTH=8;\nDEPTH=16777216;\nCONTENT BEGIN\n"

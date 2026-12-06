@@ -97,7 +97,7 @@ macOS에서는 POSIX 경로를 지정합니다.
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령뿐이며, 그 밖의 Quartus Tcl 패키지와 명령은 없습니다. macOS에서 `begin_memory_edit`는 해당 장치에서 가장 최근에 `get_editable_mem_instances`가 돌려준 목록과 다른 인스턴스를 거부합니다. 또 각 데이터 명령은 데이터 전송 직전에 해당 메모리 노드의 정보를 다시 읽고(확인한 보드에서 약 50 ms), 편집 중에 인스턴스가 바뀌었으면 실행하지 않습니다. 메모리 명령이 데이터를 전송하는 도중의 FPGA 재구성은 이 확인 범위 밖이므로, 메모리 명령 실행 중에는 FPGA를 재구성하지 마세요. 사용자 스크립트가 사용자 권한으로 실행되는 신뢰 대상 코드라는 점도 같습니다(SOP 4).
+macOS의 사용자 스크립트도 Quartus 인시스템 메모리 Tcl 명령 `get_hardware_names`, `get_device_names`, `get_editable_mem_instances`, `begin_memory_edit`, `end_memory_edit`, `read_content_from_memory`, `write_content_to_memory`, `save_content_from_memory_to_file`, `update_content_to_memory_from_file`(`-timeout` 옵션 포함)과 `qexit -success` / `qexit -error`(`quartus_stp`와 같이 종료 상태 0 / 3)를 똑같이 사용합니다. macOS에서 쓸 수 있는 것은 이 명령들과 메시지를 출력하는 `post_message`입니다. `package require ::quartus::insystem_memory_edit`는 성공하지만, 그 밖의 Quartus Tcl 패키지와 명령, `quartus(version)` 같은 변수는 없습니다. 스크립트는 Python 설치에 포함된 Tcl(8.6 또는 9.0)에서 실행되며, 케이블 이름은 `--list-cables`가 표시하는 형식입니다. macOS에서 `begin_memory_edit`는 해당 장치에서 가장 최근에 `get_editable_mem_instances`가 돌려준 목록과 다른 인스턴스를 거부합니다. 또 각 데이터 명령은 데이터 전송 직전에 해당 메모리 노드의 정보를 다시 읽고(확인한 보드에서 약 50 ms), 편집 중에 인스턴스가 바뀌었으면 실행하지 않습니다. 메모리 명령이 데이터를 전송하는 도중의 FPGA 재구성은 이 확인 범위 밖이므로, 메모리 명령 실행 중에는 FPGA를 재구성하지 마세요. 사용자 스크립트가 사용자 권한으로 실행되는 신뢰 대상 코드라는 점도 같습니다(SOP 4).
 
 메모리 파일 인수는 **Python을 실행하는 OS의 네이티브 경로** 또는 해당 프로세스의 현재 작업 디렉터리 기준 상대 경로여야 합니다. Windows Python은 `/cygdrive/...` 파일 경로를 직접 사용할 수 없으므로 명령에 입력하기 전에 변환하세요. 공백이 있는 파일명이나 경로는 따옴표로 감싸세요. `--shell` 설정은 이 경로 규칙을 바꾸지 않습니다.
 
@@ -379,7 +379,7 @@ Linux와 macOS의 잠금 상태는 절대 경로인 `XDG_STATE_HOME/juart`에 �
 
 Linux 메모리 작업에는 **커널 5.3 이상**과 사용 가능한 `pidfd_open` / `pidfd_send_signal`이 필요합니다. 미지원 커널이나 시스템 호출이 차단된 환경은 도구 실행 전에 거부합니다. 같은 OS 계정·상태 디렉터리에서는 프로세스 간 공통 잠금으로 한 `juart`만 하드웨어를 소유합니다. UART 연결은 워커 종료·회수까지 잠금을 유지하므로 다른 CLI의 메모리 작업은 연결 해제 후에 실행해야 합니다.
 
-번들 메모리 전용 스크립트 또는 검토한 사용자 메모리 전용 스크립트를 사용할 때 이 명령은 FPGA 프로그래밍이나 플래시 쓰기를 요청하지 않고 **이미 로드된 디자인의 메모리**에 접근합니다. 외부 Tcl은 **샌드박스로 제한되지 않으며** 사용자 권한으로 하드웨어 프로그래밍·플래시 쓰기나 다른 도구 실행을 할 수 있습니다. 대상 검사는 임의 Tcl 동작까지 제한하지 않으므로, 사용 전에 스크립트를 검토하고 신뢰할 수 있는지 확인하세요. 안전하게 식별된 **단일 케이블·단일 디바이스가 현재 UART 대상과 일치**해야 하며, 메모리 인스턴스 이름도 **정확히 일치하는 항목이 하나뿐**이어야 합니다. 모호하거나 여러 개인 대상, 중복되거나 없는 인스턴스는 거부합니다. `--cable` / `--device`를 지정해도 안전하지 않은 다중 대상 구성이 허용되지는 않습니다. UART 인스턴스 번호가 아닌 메모리 인스턴스 이름을 사용하고 와일드카드는 사용하지 마세요.
+번들 메모리 전용 스크립트 또는 검토한 사용자 메모리 전용 스크립트를 사용할 때 이 명령은 FPGA 프로그래밍이나 플래시 쓰기를 요청하지 않고 **이미 로드된 디자인의 메모리**에 접근합니다. 외부 Tcl은 **샌드박스로 제한되지 않으며** 사용자 권한으로 하드웨어 프로그래밍·플래시 쓰기나 다른 도구 실행을 할 수 있습니다. 대상 검사는 임의 Tcl 동작까지 제한하지 않으므로, 사용 전에 스크립트를 검토하고 신뢰할 수 있는지 확인하세요. 이 명령은 **세션에서 선택한 케이블**을 사용합니다. 선택한 케이블이 없으면 연결된 케이블이 정확히 하나여야 합니다. 디바이스는 **그 케이블의 체인에서 유일한 디바이스**여야 하며, 메모리 인스턴스 이름도 **정확히 일치하는 항목이 하나뿐**이어야 합니다. 선택한 케이블을 찾을 수 없는 경우, 선택 없이 케이블이 여러 개인 경우, 디바이스가 여러 개인 경우, 중복되거나 없는 인스턴스는 거부합니다. `--device`를 지정해도 다중 디바이스 체인이 허용되지는 않습니다. UART 인스턴스 번호가 아닌 메모리 인스턴스 이름을 사용하고 와일드카드는 사용하지 마세요.
 
 1. §1.3의 환경 구성을 완료하세요. 실제 인스턴스 이름을 확인하고(아래 `RAM_A`는 예시), 기존 입력 파일과 출력 디렉터리를 준비하세요. 확장자는 소문자 `.mif` 또는 `.hex`여야 합니다(`.MIF` / `.HEX` 불가).
 2. UART 전송이 끝날 때까지 기다리세요. 전송 중에는 메모리 명령이 대기열에 들어가지 않고 거부됩니다.

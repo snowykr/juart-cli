@@ -33,7 +33,9 @@ _INFO, _READ, _WRITE, _ADDRESS = 1, 2, 4, 8
 _FLAG_CONSTANT, _FLAG_READABLE, _FLAG_NAME, _FLAG_BACKPRESSURE = 1, 2, 4, 8
 # Bounded per-scan payloads: each read/write scan stays below 64 Kibit.
 _SCAN_BITS = 65536
-MAX_WIDTH = 4095
+# Widest instance a descriptor can report: its width field is three nibbles. The file
+# codec's own bound, _memfile.MAX_WIDTH, is a separate parser limit that is not below it.
+MAX_DESCRIPTOR_WIDTH = 0xFFF
 MAX_DEPTH = 1 << 24
 
 
@@ -92,7 +94,6 @@ class MemoryNodeAccess:
             raise ProtocolError(-8, f"No JTAG device matches device_nr {device_nr}")
         self.chain = chain
         self.device_nr = device_nr
-        self.ir_captures: list[int] = []
 
     def _dr(self, bits: int, value: int = 0) -> int:
         result = self.chain.dr_scan(self.device_nr, bits, value)
@@ -100,13 +101,11 @@ class MemoryNodeAccess:
             raise MemoryNodeError(f"Invalid {bits}-bit memory scan response")
         return result
 
-    def _select(self, node: Node, instruction: int) -> int:
-        """Select a node's virtual instruction; return its virtual IR capture."""
+    def _select(self, node: Node, instruction: int) -> None:
+        """Select a node's virtual instruction."""
         self.chain.ir_scan(self.device_nr, 0x0E)
-        capture = self._dr(node.total_vir_width, (node.address << node.vir_width) | instruction)
+        self._dr(node.total_vir_width, (node.address << node.vir_width) | instruction)
         self.chain.ir_scan(self.device_nr, 0x0C)
-        self.ir_captures.append(capture)
-        return capture
 
     def _nibbles(self, count: int) -> int:
         value = 0
@@ -152,7 +151,7 @@ class MemoryNodeAccess:
         fifo_size = 0
         if not constant and readable and backpressure:
             fifo_size = self._nibbles(2)
-        if not 1 <= width <= MAX_WIDTH or not 1 <= depth <= MAX_DEPTH:
+        if not 1 <= width <= MAX_DESCRIPTOR_WIDTH or not 1 <= depth <= MAX_DEPTH:
             raise MemoryNodeError(
                 f"Memory instance {node.instance_nr} reported invalid geometry {width}x{depth}"
             )

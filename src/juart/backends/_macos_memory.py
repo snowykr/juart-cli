@@ -9,6 +9,10 @@ interpreter (Python's ``tkinter``). The ``::quartus::insystem_memory_edit`` and
 ``::quartus::jtag`` enumeration commands used by memory scripts are provided
 here and backed by the first-party USB-Blaster/JTAG/SLD engine. Script output is
 written to standard output; the exit status reports success.
+
+``package require ::quartus::insystem_memory_edit`` succeeds and ``post_message``
+prints its message, so scripts written for ``quartus_stp`` reach the memory commands.
+No other Quartus package, command or variable (such as ``quartus(version)``) exists.
 """
 
 from __future__ import annotations
@@ -25,7 +29,6 @@ from juart import _memfile
 
 from . import _macos_ismce as ismce
 
-_FILE_LIMIT = 64 * 1024 * 1024
 # Longest tool lifetime in seconds; MacOSMemory refuses longer timeouts up front.
 MAX_TIMEOUT = 3600.0
 _HEX_DIGITS = re.compile(r"[0-9A-Fa-f]+")
@@ -65,6 +68,37 @@ proc ::qexit {{option -success}} {
         -error { ::juart_native::exit 3 }
         default { return -code error "qexit: unsupported option $option" }
     }
+}
+# The memory commands above are this package; no other Quartus package exists here.
+package provide ::quartus::insystem_memory_edit 1.0
+set ::juart_native::package_unknown [package unknown]
+proc ::juart_native::package_missing {name args} {
+    if {[string match ::quartus::* $name]} {
+        return -code error "package $name is not available in juart's macOS memory tool"
+    }
+    if {$::juart_native::package_unknown ne ""} {
+        uplevel #0 [list {*}$::juart_native::package_unknown $name {*}$args]
+    }
+}
+package unknown ::juart_native::package_missing
+# Prints the message: on stderr for -type error, otherwise on stdout.
+proc ::post_message {args} {
+    set type info
+    set words {}
+    for {set index 0} {$index < [llength $args]} {incr index} {
+        set word [lindex $args $index]
+        if {$word eq "-type" && $index + 1 < [llength $args]} {
+            set type [lindex $args [incr index]]
+        } else {
+            lappend words $word
+        }
+    }
+    if {[llength $words] != 1 ||
+            $type ni {info extra_info warning critical_warning error}} {
+        return -code error "post_message: expected ?-type\
+            info|extra_info|warning|critical_warning|error? message"
+    }
+    puts [expr {$type eq "error" ? "stderr" : "stdout"}] [lindex $words 0]
 }
 fconfigure stdout -buffering line
 fconfigure stderr -buffering line
@@ -440,12 +474,14 @@ class Native:
         suffix = self._suffix(parsed["mem_file_type"])
         resolved = self._instance(parsed["instance_index"])
         instance = resolved[1]
+        # The codec's limit, read when the command runs: one more byte proves the excess.
+        limit = _memfile.MAX_FILE_BYTES
         try:
             with open(str(parsed["mem_file_path"]), "rb") as source:
-                data = source.read(_FILE_LIMIT + 1)
+                data = source.read(limit + 1)
         except OSError as exc:
             raise ToolError(f"The specified memory file cannot be opened: {exc}") from exc
-        if len(data) > _FILE_LIMIT:
+        if len(data) > limit:
             raise ToolError("The specified memory file is too large.")
         try:
             words = _memfile.parse(data, suffix, instance.width, instance.depth)

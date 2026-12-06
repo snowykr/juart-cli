@@ -22,12 +22,18 @@ proc ::juart_examples::transfer {operation arguments} {
     if {[llength $devices] != 1} { error "Exactly one FPGA device is required" }
     set device [lindex $devices 0]
     set matches {}
+    set found {}
     foreach entry [get_editable_mem_instances -hardware_name $cable -device_name $device] {
+        lappend found "[lindex $entry 0]: [lindex $entry 5] ([lindex $entry 1] x [lindex $entry 2])"
         if {[llength $entry] >= 6 && [lindex $entry 5] eq $name} {
             lappend matches $entry
         }
     }
-    if {[llength $matches] != 1} { error "Exactly one instance named '$name' is required" }
+    if {[llength $matches] != 1} {
+        if {![llength $found]} { set found none }
+        error "[llength $matches] instances are named '$name'; exactly one is required.\
+            Instances found, as index: name (depth x width): [join $found {, }]"
+    }
     set entry [lindex $matches 0]
     set index [lindex $entry 0]
     puts "hardware : $cable"

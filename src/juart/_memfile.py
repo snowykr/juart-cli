@@ -31,9 +31,10 @@ counts each word it writes, so a file that rewrites the same addresses many time
 refused at that total even when its later assignments repeat earlier values.
 
 Intel HEX cannot carry words wider than :data:`MAX_HEX_WIDTH` bits (a record holds at
-most 255 data bytes), so ``.hex`` is refused for wider memories. ``serialize`` refuses a
-geometry whose dump could exceed :data:`MAX_FILE_BYTES` (see :func:`dump_bound`), so
-every dump it writes is one that ``parse`` accepts.
+most 255 data bytes), so ``.hex`` is refused for wider memories. A ``.hex`` line longer
+than the longest record (:data:`MAX_HEX_LINE` characters before its line ending) is
+refused. ``serialize`` refuses a geometry whose dump could exceed :data:`MAX_FILE_BYTES`
+(see :func:`dump_bound`), so every dump it writes is one that ``parse`` accepts.
 """
 
 from __future__ import annotations
@@ -48,6 +49,9 @@ MAX_WIDTH = 4096
 MAX_WORD_WRITES = 4 * MAX_DEPTH
 # One word per Intel HEX record and at most 255 data bytes per record.
 MAX_HEX_WIDTH = 255 * 8
+# Longest Intel HEX record: ":" and two digits for each of 255 data bytes, the count,
+# address, type and checksum bytes.
+MAX_HEX_LINE = 1 + 2 * (255 + 5)
 
 # Value Quartus writes to addresses that the file does not mention.
 UNSPECIFIED_FILL = 0
@@ -493,20 +497,36 @@ def _check_hex_width(width: int) -> int:
     return (width + 7) // 8
 
 
-def _lines(text: str) -> Iterator[str]:
-    """Yield lines one at a time, so no list of every line is ever built."""
+def _hex_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(number, line)`` one line at a time, so no list of every line is built.
+
+    A line longer than any record is refused before it is copied or converted, so the
+    memory used does not grow with the length of a line.
+    """
     start = 0
-    while (end := text.find("\n", start)) >= 0:
-        yield text[start:end]
+    number = 1
+    while start <= len(text):
+        end = text.find("\n", start)
+        if end < 0:
+            end = len(text)
+        length = end - start
+        if length and text[end - 1] == "\r":
+            length -= 1
+        if length > MAX_HEX_LINE:
+            raise MemoryFileError(
+                f"HEX line {number}: line has {length} characters; the longest Intel HEX "
+                f"record has {MAX_HEX_LINE}"
+            )
+        yield number, text[start:end]
         start = end + 1
-    yield text[start:]
+        number += 1
 
 
 def _parse_hex(text: str, width: int, depth: int) -> list[int]:
     word_bytes = _check_hex_width(width)
     memory = _Memory(depth)
     base = 0
-    for number, raw in enumerate(_lines(text), start=1):
+    for number, raw in _hex_lines(text):
         record = raw.strip(" \t\r")
         if not record:
             continue

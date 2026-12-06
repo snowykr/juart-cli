@@ -27,10 +27,15 @@ SCRIPTS = PACKAGE / "examples" / "scripts"
 CABLE = "usbblaster:6001:1:3:3931643238343038"
 
 
+OTHER_CABLE = "usbblaster:6001:1:4:AAAA"
+
+
 class Hardware:
-    def __init__(self, *nodes, cables=(CABLE,), extra=()):
+    def __init__(self, *nodes, cables=(CABLE,), extra=(), chains=None):
         self.cables = list(cables)
         self.chain = SimHubChain(nodes, extra=extra)
+        # Chains of cables other than the default one, by cable name.
+        self.chains = dict(chains or {})
         self.connects = []
 
     def native(self, timeout=30.0):
@@ -40,7 +45,7 @@ class Hardware:
 
         def connect(hardware, deadline):
             self.connects.append(hardware)
-            return self.chain
+            return self.chains.get(hardware, self.chain)
 
         return tool.Native(
             time.monotonic() + timeout, enumerate_cables=enumerate_cables, connect=connect
@@ -97,9 +102,40 @@ def test_hex_dump_round_trips_through_memset(tmp_path):
 @pytest.mark.parametrize(
     ("instance", "cable", "device", "cables", "message"),
     [
-        ("NOPE", CABLE, "1", (CABLE,), "exactly one exact named"),
-        ("DMEM", "usbblaster:6001:1:4:-", "1", (CABLE,), "does not match"),
-        ("DMEM", "", "1", (CABLE, "usbblaster:6001:1:4:-"), "exactly one hardware cable"),
+        (
+            "NOPE",
+            CABLE,
+            "1",
+            (CABLE,),
+            "juart memory guard: No editable memory instance is named 'NOPE' (names are "
+            "case-sensitive). Instances found, as index: name (depth x width):\n"
+            "  0: DMEM (256 x 32)\n",
+        ),
+        ("dmem", CABLE, "1", (CABLE,), "No editable memory instance is named 'dmem'"),
+        (
+            "DMEM",
+            "usbblaster:6001:1:4:-",
+            "1",
+            (CABLE,),
+            "juart memory guard: Memory cable 'usbblaster:6001:1:4:-' (the session's selected "
+            f"cable) was not found. Cables found:\n  {CABLE}\n",
+        ),
+        (
+            "DMEM",
+            "",
+            "1",
+            (CABLE, OTHER_CABLE),
+            "juart memory guard: Memory operations without a selected cable require exactly "
+            "one hardware cable; a session connected with --cable selects one. Cables found:\n"
+            f"  {CABLE}\n  {OTHER_CABLE}\n",
+        ),
+        (
+            "DMEM",
+            CABLE,
+            "1",
+            (CABLE, OTHER_CABLE, CABLE),
+            f"juart memory guard: 2 cables are named '{CABLE}'; the name must be unique.",
+        ),
         ("DMEM", CABLE, "2", (CABLE,), "sole device"),
         ("DM*", CABLE, "1", (CABLE,), "exact nonempty name"),
     ],
@@ -118,13 +154,56 @@ def test_guard_rejections_never_touch_memory_data(
     assert dmem.words == [0] * 256
 
 
+@pytest.mark.parametrize("cables", [(CABLE, OTHER_CABLE), (OTHER_CABLE, CABLE)])
+@pytest.mark.parametrize("selected", [CABLE, OTHER_CABLE])
+def test_selected_cable_is_used_when_several_are_attached(tmp_path, capfd, cables, selected):
+    nodes = {
+        CABLE: SimMemory("DMEM", 8, 4, words=[1, 2, 3, 4]),
+        OTHER_CABLE: SimMemory("DMEM", 8, 4, words=[9, 8, 7, 6]),
+    }
+    hardware = Hardware(
+        cables=cables, chains={name: SimHubChain([node]) for name, node in nodes.items()}
+    )
+    (unselected,) = set(nodes) - {selected}
+    expected = list(nodes[selected].words)
+    output = tmp_path / "dump.hex"
+    assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", str(output), selected, "1") == 0
+    assert _memfile.parse(output.read_bytes(), ".hex", 8, 4) == expected
+    assert f"hardware : {selected}" in capfd.readouterr().out
+    source = tmp_path / "input.mif"
+    source.write_bytes(_memfile.serialize([5, 6, 7, 8], ".mif", 8))
+    assert hardware.run(SCRIPTS / "memset.tcl", "DMEM", str(source), selected, "1") == 0
+    assert nodes[selected].words == [5, 6, 7, 8]
+    # The other cable is enumerated by name only: never opened, never scanned.
+    assert hardware.connects == [selected, selected]
+    assert not nodes[unselected].scans
+    assert nodes[unselected].words != [5, 6, 7, 8]
+
+
 def test_duplicate_names_are_rejected_by_the_guard(tmp_path, capfd):
     first, second = SimMemory("DMEM", 32, 8), SimMemory("DMEM", 32, 8, instance=1)
     hardware = Hardware(first, second)
     output = tmp_path / "dump.mif"
     assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", str(output), CABLE, "1") == 3
+    assert (
+        "juart memory guard: 2 editable memory instances are named 'DMEM'; the name must be "
+        "unique. Instances found, as index: name (depth x width):\n"
+        "  0: DMEM (8 x 32)\n  1: DMEM (8 x 32)\n"
+    ) in capfd.readouterr().err
     assert not output.exists()
     assert not data_scans(first) and not data_scans(second)
+
+
+def test_guard_names_the_instances_it_found(tmp_path, capfd):
+    unnamed = SimMemory("", 8, 16, flags=0b0010)
+    hardware = Hardware(unnamed, SimMemory("AB", 16, 4, instance=1))
+    assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", "x.mif", CABLE, "1") == 3
+    assert "  0: (unnamed) (16 x 8)\n  1: AB (4 x 16)\n" in capfd.readouterr().err
+    empty = Hardware(extra=(node_word(0, 0x80, 1),))
+    assert empty.run(SCRIPTS / "memget.tcl", "DMEM", "x.mif", CABLE, "1") == 3
+    assert capfd.readouterr().err == (
+        "juart memory guard: The design has no editable memory instances; cannot select 'DMEM'\n"
+    )
 
 
 def test_memset_rejects_geometry_mismatch_before_writing(tmp_path, capfd):
@@ -153,6 +232,130 @@ def custom(tmp_path, body):
         "set device [lindex [get_device_names -hardware_name $cable] 0]\n" + body
     )
     return script
+
+
+def test_guard_accepts_selection_options_in_either_order(tmp_path, capfd):
+    words = pattern(8, 16, 6)
+    node = SimMemory("AB", 8, 16, words=words)
+    body = (
+        "set entry [lindex [get_editable_mem_instances -device_name $device "
+        "-hardware_name $cable] 0]\n"
+        "begin_memory_edit -device_name $device -hardware_name $cable\n"
+        "puts [read_content_from_memory -instance_index [lindex $entry 0] -start_address 0 "
+        "-word_count 1 -content_in_hex]\n"
+        "end_memory_edit\n"
+    )
+    assert Hardware(node).run(custom(tmp_path, body), "AB", "x.mif", CABLE, "1") == 0
+    assert capfd.readouterr().out.splitlines()[-1] == f"{words[0]:02X}"
+
+
+def test_script_error_reports_its_tcl_stack(tmp_path, capfd):
+    node = SimMemory("AB", 8, 16)
+    script = custom(tmp_path, "proc transfer {} {\n  error {transfer failed}\n}\ntransfer\n")
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 3
+    err = capfd.readouterr().err
+    assert err.startswith("juart memory script error: transfer failed\n")
+    assert '(procedure "transfer" line 2)' in err
+    # custom() writes three lines before the body; the failing call is the body's line 4.
+    assert f'(file "{script}" line 7)' in err
+    assert "juart_memory_guard" not in err and "juart memory guard:" not in err
+
+
+def test_guard_refusal_inside_a_script_stays_a_short_guard_error(tmp_path, capfd):
+    node = SimMemory("AB", 8, 16)
+    script = custom(tmp_path, "get_editable_mem_instances -hardware_name $cable\n")
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 3
+    assert capfd.readouterr().err == (
+        "juart memory guard: Unexpected memory hardware/device selection\n"
+    )
+
+
+def test_long_script_error_stack_is_truncated(tmp_path, capfd):
+    script = custom(tmp_path, "error [string repeat x 100000]\n")
+    assert Hardware(SimMemory("AB", 8, 16)).run(script, "AB", "x.mif", CABLE, "1") == 3
+    err = capfd.readouterr().err
+    assert err.startswith("juart memory script error: xxx")
+    assert err.endswith("\n    ... (stack truncated)\n") and len(err) < 4100
+
+
+def test_quartus_stp_script_preamble_runs(tmp_path, capfd):
+    words = pattern(8, 16, 7)
+    script = tmp_path / "custom.tcl"
+    script.write_text(
+        "package require ::quartus::insystem_memory_edit\n"
+        'puts "package [package require ::quartus::insystem_memory_edit 1.0]"\n'
+        "lassign $argv name filename\n"
+        "set cable [lindex [get_hardware_names] 0]\n"
+        "set device [lindex [get_device_names -hardware_name $cable] 0]\n"
+        'post_message "reading $name"\n'
+        "post_message -type info {plain info}\n"
+        "post_message -type extra_info {extra info}\n"
+        "post_message -type warning {a warning}\n"
+        "post_message {a critical warning} -type critical_warning\n"
+        "post_message -type error {an error}\n"
+        "begin_memory_edit -hardware_name $cable -device_name $device\n"
+        "puts [read_content_from_memory -instance_index 0 -start_address 0 -word_count 1 "
+        "-content_in_hex]\n"
+        "end_memory_edit\n"
+        # A script that branches on the Quartus version sees that this is not Quartus.
+        'puts "quartus [info exists quartus(version)] [info exists ::quartus]"\n'
+    )
+    node = SimMemory("AB", 8, 16, words=words)
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 0
+    captured = capfd.readouterr()
+    assert captured.out.splitlines() == [
+        "package 1.0",
+        "reading AB",
+        "plain info",
+        "extra info",
+        "a warning",
+        "a critical warning",
+        f"{words[0]:02X}",
+        "quartus 0 0",
+    ]
+    assert captured.err == "an error\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        (
+            "package require ::quartus::jtag",
+            "package ::quartus::jtag is not available in juart's macOS memory tool",
+        ),
+        (
+            "package require ::quartus::insystem_memory_edit 2.0",
+            'version conflict for package "::quartus::insystem_memory_edit": have 1.0, need 2.0',
+        ),
+        ("package require juart_no_such_package", "can't find package juart_no_such_package"),
+        ("post_message", "post_message: expected ?-type"),
+        ("post_message one two", "post_message: expected ?-type"),
+        ("post_message -type fatal text", "post_message: expected ?-type"),
+    ],
+)
+def test_unsupported_quartus_tcl_is_a_clear_script_error(tmp_path, capfd, command, message):
+    node = SimMemory("AB", 8, 16)
+    script = custom(tmp_path, command + "\nputs unreachable\n")
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 3
+    captured = capfd.readouterr()
+    assert captured.err.startswith(f"juart memory script error: {message}")
+    assert f'(file "{script}" line 4)' in captured.err
+    assert "unreachable" not in captured.out and not data_scans(node)
+
+
+def test_ordinary_tcl_packages_still_load(tmp_path, capfd):
+    package = tmp_path / "packages" / "juart_sample"
+    package.mkdir(parents=True)
+    (package / "pkgIndex.tcl").write_text(
+        "package ifneeded juart_sample 1.2 {package provide juart_sample 1.2}\n"
+    )
+    script = custom(
+        tmp_path,
+        f"lappend auto_path {{{package.parent.as_posix()}}}\n"
+        'puts "sample [package require juart_sample]"\n',
+    )
+    assert Hardware(SimMemory("AB", 8, 16)).run(script, "AB", "x.mif", CABLE, "1") == 0
+    assert capfd.readouterr().out.splitlines()[-1] == "sample 1.2"
 
 
 def test_custom_script_content_strings_follow_quartus_order(tmp_path, capfd):
@@ -471,6 +674,17 @@ def test_oversized_reported_geometry_is_refused_before_any_data_scan(tmp_path, c
         body = _edit(f'if {{[catch {{{command}}} m]}} {{ puts "ERR<$m>" }}\n')
         assert hardware.run(custom(tmp_path, body), "BIG", "x.mif", CABLE, "1") == 0
         assert "ERR<ERROR: The memory instance is too large" in capfd.readouterr().out
+    assert not data_scans(node)
+
+
+def test_input_file_over_the_codec_limit_is_refused_as_too_large(monkeypatch, tmp_path, capfd):
+    # One limit for the tool and the codec: the file is not read past it.
+    source = tmp_path / "input.mif"
+    source.write_bytes(_memfile.serialize([7] * 16, ".mif", 8))
+    monkeypatch.setattr(_memfile, "MAX_FILE_BYTES", source.stat().st_size - 1)
+    node = SimMemory("AB", 8, 1)
+    assert Hardware(node).run(SCRIPTS / "memset.tcl", "AB", str(source), CABLE, "1") == 3
+    assert "ERROR: The specified memory file is too large." in capfd.readouterr().err
     assert not data_scans(node)
 
 
