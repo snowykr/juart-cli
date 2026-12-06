@@ -12,8 +12,8 @@ for prereleases). Release dates are the UTC date of publication.
 - A native macOS backend. JTAG UART sessions and the memory commands (`:mset` / `:memeset`, `:mget` / `:memget`) run on macOS over a USB-Blaster I with Homebrew `libftdi` and `libusb`, without Quartus. `--driver auto` selects `macos` on macOS, and `--list-drivers` and `--list-cables` support it. (#7)
 - Bundled example Tcl scripts (`memset.tcl`, `memget.tcl`) and FPGA test designs for the DE0-CV (UART echo, and UART echo with editable memory) in the wheel and the source distribution. (#6)
 - `--copy-examples DIRECTORY` copies the bundled scripts and FPGA examples to a new directory. (#6)
-- `--connect-timeout`, `--write-timeout` and `--memory-timeout` set the time limits for a connect and `--list-cables` (0.1 to 60 seconds, default 3), for a send that makes no progress (0.1 to 60 seconds, default 2) and for one memory command (0.1 to 3600 seconds, default 120). (#36)
-- Before its first connect and before `--list-cables` lists the cables, `juart` clears the record of a memory command whose process was killed and prints `Recovered an interrupted memory operation; its hardware result is unknown.` (#36)
+- `--connect-timeout`, `--write-timeout` and `--memory-timeout` set the time limits for a connect and `--list-cables` (0.1 to 60 seconds, default 3), for a send that makes no progress (0.1 to 60 seconds, default 2) and for one memory command (0.1 to 3600 seconds, default 120). (#45)
+- Before its first connect and before `--list-cables` lists the cables, `juart` clears the record of a memory command whose process was killed and prints `Recovered an interrupted memory operation; its hardware result is unknown.` (#45)
 - Quartus is found through `jtagconfig` or `quartus_stp` on `PATH` when neither `--quartus-root` nor `QUARTUS_ROOTDIR` is set. A directory that holds the installation in a `quartus` or `qprogrammer` subdirectory is accepted as the Quartus directory. (#40)
 - `JUART_LIBFTDI` and `JUART_LIBUSB` give the macOS driver the absolute paths of its `libftdi` and `libusb` files. (#44)
 - `:memset` names the memory write command, beside `:mset` and `:memeset`. (#42)
@@ -40,8 +40,8 @@ for prereleases). Release dates are the UTC date of publication.
 - The memory guard accepts `-hardware_name` and `-device_name` in either order, prints a script error as `juart memory script error:` with its Tcl stack, and lists the instances found when the instance name matches none or several. (#41)
 - `:mget` checks that the destination directory takes new files and hard links before it releases the UART. A failure to create the dump file reads `Cannot publish memory dump to <file>: ...`. (#41)
 - On macOS, a `.hex` line longer than 521 characters, the longest Intel HEX record, is refused. (#41)
-- Workers, `jtagconfig` and the memory tools run in their own session on macOS and Linux and in their own process group on Windows, so `Ctrl+C` in the terminal reaches `juart` alone and `juart` releases the hardware in order. (#43)
-- On macOS, the driver switches the cable's JTAG outputs off when it closes the cable after `:d`, `:q`, a termination signal or a memory command. (#25)
+- Workers, `jtagconfig` and the memory tools run in their own session on macOS and Linux and in their own process group on Windows, so `Ctrl+C` in the terminal reaches `juart` alone and `juart` releases the hardware in order. (#45)
+- On macOS, the driver switches the cable's JTAG outputs off when it closes the cable after `:d`, `:q`, a termination signal or a memory command. (#45)
 
 ### Fixed
 
@@ -53,7 +53,7 @@ for prereleases). Release dates are the UTC date of publication.
 - `--cable` connects to the selected cable when `jtagconfig` reports a failure for another cable. (#40)
 - The state directory and its missing parents are created private to the user under any umask, and the error for a directory that another account can replace names that directory and the variable that relocates the state. (#40)
 - On Windows, the worker's `PATH` uses the directory named by `SystemRoot`. (#40)
-- On Linux, the Quartus UART worker ends about 5 seconds after its `juart` process is killed, also while it waits in a Quartus library call. (#43)
+- On Linux, the Quartus UART worker ends about 5 seconds after its `juart` process is killed, also while it waits in a Quartus library call. (#45)
 
 ## [0.2.0] - 2026-12-03
 
