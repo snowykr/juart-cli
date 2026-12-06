@@ -1,6 +1,7 @@
 """Exercise the real prompt_toolkit parser without a terminal or FPGA."""
 
 import asyncio
+import re
 from contextlib import asynccontextmanager
 
 import pytest
@@ -12,7 +13,7 @@ from prompt_toolkit.output import DummyOutput
 from juart import terminal
 from juart.logging import JsonLogger
 from juart.session import Session
-from juart.terminal import _Terminal, render_rx, run_terminal
+from juart.terminal import RxLines, _Terminal, render_rx, run_terminal
 
 
 class RecordingOutput(DummyOutput):
@@ -188,6 +189,91 @@ def test_render_rx_escapes_all_unsafe_bytes_and_hex_preserves_every_byte():
     assert bytes.fromhex(render_rx(data, "hex")) == data
     assert render_rx(b"Hello\r\n\t!", "text") == "Hello\r\n\t!"
     assert render_rx(b"\x1b[2J\x07", "text") == "\\x1B[2J\\x07"
+
+
+def rx_rows(output):
+    return re.findall(r"\[RX\] ?([^\r\n]*)", output.text)
+
+
+def test_rx_lines_are_independent_of_read_boundaries():
+    stream = b"Hello, world\r\nsecond\rthird\n\nlast\r\n"
+    expected = [b"Hello, world", b"second", b"third", b"", b"last"]
+    whole = RxLines()
+    assert whole.feed(stream) == expected and not whole.pending
+    for first in range(len(stream) + 1):
+        for second in range(first, len(stream) + 1):
+            lines = RxLines()
+            chunks = (stream[:first], stream[first:second], stream[second:])
+            assert [line for chunk in chunks for line in lines.feed(chunk)] == expected
+            assert not lines.pending and lines.flush() == []
+
+
+def test_rx_lines_keep_and_release_an_unterminated_tail(monkeypatch):
+    lines = RxLines()
+    assert lines.feed(b"Hel") == [] and lines.feed(b"lo") == []
+    assert lines.pending
+    assert lines.flush() == [b"Hello"]
+    assert not lines.pending and lines.flush() == []
+    # The terminator of an already shown partial line ends it without an empty line.
+    for terminator in (b"\r\n", b"\r", b"\n"):
+        assert lines.feed(b"prompt> ") == [] and lines.flush() == [b"prompt> "]
+        assert lines.feed(terminator + b"next\n") == [b"next"]
+    assert lines.feed(b"shown") == [] and lines.flush() == [b"shown"]
+    assert lines.feed(b"\r") == [] and lines.feed(b"\n") == []
+    assert lines.feed(b"\n") == [b""]
+    monkeypatch.setattr(terminal, "RX_TAIL_LIMIT", 8)
+    assert lines.feed(b"1234567") == []
+    assert lines.feed(b"89") == [b"123456789"]
+    assert lines.feed(b"\nabc\n") == [b"abc"]
+
+
+async def test_rx_line_split_across_reads_is_one_row(monkeypatch):
+    monkeypatch.setattr(terminal, "RX_IDLE_FLUSH_SECONDS", 30)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        for chunk in (b"Hel", b"lo, wor", b"ld\r", b"\nnext line\r\n"):
+            await transport.incoming.put(chunk)
+        await eventually(lambda: "next line" in output.text)
+        assert rx_rows(output) == ["Hello, world", "next line"]
+        assert not ui.rx_lines.pending and ui.rx_timer is None
+
+
+async def test_rx_tail_is_shown_after_idle_period_without_an_empty_row(monkeypatch):
+    monkeypatch.setattr(terminal, "RX_IDLE_FLUSH_SECONDS", 0.02)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        await transport.incoming.put(b"login: ")
+        await eventually(lambda: "[RX] login: " in output.text)
+        await transport.incoming.put(b"\r\nwelcome\r\n")
+        await eventually(lambda: "welcome" in output.text)
+        assert rx_rows(output) == ["login: ", "welcome"]
+
+
+@pytest.mark.parametrize("trigger", ["notice", "view", "disconnect", "quit"])
+async def test_rx_tail_is_flushed_in_order_before_notices_and_state_changes(monkeypatch, trigger):
+    monkeypatch.setattr(terminal, "RX_IDLE_FLUSH_SECONDS", 30)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        await transport.incoming.put(b"partial")
+        await eventually(lambda: ui.rx_lines.pending)
+        assert "[RX]" not in output.text
+        if trigger == "notice":
+            ui.session.notify("a notice")
+            await eventually(lambda: "a notice" in output.text)
+            assert output.text.index("[RX] partial") < output.text.index("[juart] a notice")
+        elif trigger == "view":
+            pipe.send_text(":view hex\r")
+            await eventually(lambda: "[RX] partial" in output.text)
+            await transport.incoming.put(b"\r\n")
+            await eventually(lambda: "[RX] 0D 0A" in output.text)
+            assert rx_rows(output) == ["partial", "0D 0A"]
+        elif trigger == "disconnect":
+            pipe.send_text(":d\r")
+            await eventually(lambda: "[RX] partial" in output.text)
+        else:
+            pipe.send_text(":q\r")
+            # Closing is marked before the release that flushes the tail.
+            await eventually(lambda: ui.session.closed and not ui.rx_lines.pending)
+        assert not ui.rx_lines.pending and ui.rx_timer is None
+    assert output.text.index("[RX] partial") < output.text.index("Discarded 0 pending byte(s).")
+    assert rx_rows(output)[0] == "partial"
 
 
 async def test_actual_direct_sequences_controls_navigation_and_colon_escape():

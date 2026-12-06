@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import TYPE_CHECKING
 
 from prompt_toolkit import Application
@@ -24,6 +25,12 @@ if TYPE_CHECKING:
     from juart.session import Session
 
 
+# An unterminated tail (a prompt, for example) is shown after this much silence.
+RX_IDLE_FLUSH_SECONDS = 0.1
+# A device that never ends a line cannot hold back more than this many bytes.
+RX_TAIL_LIMIT = 4096
+
+
 def render_rx(data: bytes, view: str = "text") -> str:
     """Render bytes without allowing device-controlled terminal escape sequences."""
     if view == "hex":
@@ -31,6 +38,52 @@ def render_rx(data: bytes, view: str = "text") -> str:
     return "".join(
         chr(byte) if byte in (9, 10, 13) or 32 <= byte <= 126 else f"\\x{byte:02X}" for byte in data
     )
+
+
+class RxLines:
+    """Assemble text-view bytes into display lines, whatever the read boundaries.
+
+    CR, LF and CRLF each end exactly one line, as they do within a single read.
+    """
+
+    def __init__(self) -> None:
+        self._tail = bytearray()
+        # The last byte was CR; a directly following LF belongs to the same break.
+        self._after_cr = False
+        # The start of the current line was already shown by flush(); the
+        # terminator that ends it must not add an empty line.
+        self._shown = False
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._tail)
+
+    def feed(self, data: bytes) -> list[bytes]:
+        """Return the lines completed by ``data`` and keep the unterminated rest."""
+        if not data:
+            return []
+        if self._after_cr and data[:1] == b"\n":
+            data = data[1:]
+        self._after_cr = False
+        *lines, tail = re.split(rb"\r\n|\r|\n", bytes(self._tail) + data)
+        if lines:
+            if self._shown and not lines[0]:
+                del lines[0]
+            self._shown = False
+            self._after_cr = data.endswith(b"\r")
+        self._tail = bytearray(tail)
+        if len(self._tail) >= RX_TAIL_LIMIT:
+            lines.extend(self.flush())
+        return lines
+
+    def flush(self) -> list[bytes]:
+        """Release the unterminated tail as a line of its own."""
+        if not self._tail:
+            return []
+        line = bytes(self._tail)
+        self._tail.clear()
+        self._shown = True
+        return [line]
 
 
 def _safe_text(text: str, *, column: int = 0) -> str:
@@ -72,6 +125,8 @@ class _Terminal:
         self.shell_task: asyncio.Task | None = None
         self.shell_executable: str | None = None
         self.return_code = 0
+        self.rx_lines = RxLines()
+        self.rx_timer: asyncio.TimerHandle | None = None
         self.status_control = FormattedTextControl(self.status)
         self.editor_control = FormattedTextControl(self.editor, focusable=True, show_cursor=True)
         self.app: Application[int] = Application(
@@ -128,17 +183,46 @@ class _Terminal:
         )
 
     def notify(self, text: str) -> None:
+        # Received bytes held for line assembly precede the notice they arrived before.
+        self.flush_rx()
         # FormattedText is deliberately plain text, never ANSI/HTML.
         lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
         self.output_queue.put_nowait(("juart", "\n".join(_safe_text(line) for line in lines)))
         self.app.invalidate()
 
     def on_rx(self, data: bytes) -> None:
-        if data:
-            self.output_queue.put_nowait(("RX", render_rx(data, self.session.view)))
+        if data and self.session.view == "hex":
+            # Hex view has no line structure: each read stays one row of byte pairs.
+            self.flush_rx()
+            self.rx_lines = RxLines()
+            self.output_queue.put_nowait(("RX", render_rx(data, "hex")))
+        elif data:
+            self.queue_rx(self.rx_lines.feed(data))
+            self.cancel_rx_timer()
+            if self.rx_lines.pending:
+                self.rx_timer = asyncio.get_running_loop().call_later(
+                    RX_IDLE_FLUSH_SECONDS, self.flush_rx
+                )
         self.app.invalidate()
 
+    def queue_rx(self, lines: list[bytes]) -> None:
+        if lines:
+            self.output_queue.put_nowait(("RX", "\n".join(render_rx(line) for line in lines)))
+
+    def cancel_rx_timer(self) -> None:
+        if self.rx_timer is not None:
+            self.rx_timer.cancel()
+            self.rx_timer = None
+
+    def flush_rx(self) -> None:
+        self.cancel_rx_timer()
+        if self.rx_lines.pending:
+            self.queue_rx(self.rx_lines.flush())
+            self.app.invalidate()
+
     def changed(self) -> None:
+        if self.session.view != "text" or self.session.state != "CONNECTED":
+            self.flush_rx()
         if self.session.memory_active:
             # Input already queued with the command must not become UART data later.
             while not self.input_queue.empty():
@@ -365,6 +449,7 @@ class _Terminal:
                     failures.append(exc)
                 finally:
                     try:
+                        self.flush_rx()
                         # run_async restored cooked mode; show final discard/close notices.
                         if self.pending_output is not None:
                             self.print_message(*self.pending_output)
@@ -376,6 +461,7 @@ class _Terminal:
         except BaseException as exc:
             failures.append(exc)
         finally:
+            self.cancel_rx_timer()
             session.notify, session.on_rx, session.on_change = previous
         if failures:
             failure = failures[0]
