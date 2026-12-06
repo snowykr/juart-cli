@@ -35,13 +35,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
           python-version: ${{ matrix.python }}
       - run: uv sync --frozen --dev
-      - run: uv run --frozen ruff check src tests
-      - run: uv run --frozen ruff format --check src tests
       - run: uv run --frozen python -m pytest -q
 
   build:
@@ -53,10 +53,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+      # Lint lives in this required job, so a lint failure blocks a merge.
+      - name: Validate workflow syntax and shell scripts
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --location --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          shellcheck_path="$(command -v shellcheck)"
+          "$shellcheck_path" --version
+          "$RUNNER_TEMP/actionlint" -shellcheck "$shellcheck_path" .github/workflows/*.yml
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
           python-version: "3.12"
+      - run: uv sync --frozen --dev
+      - run: uv run --frozen ruff check src tests
+      - run: uv run --frozen ruff format --check src tests
       - name: Validate package, runtime, lockfile and release versions
         id: version
         env:
@@ -118,6 +138,7 @@ jobs:
           path: dist
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
           python-version: "3.12"
           enable-cache: false
       - name: Install wheel and source distribution with pip

@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Create a draft for the validated main commit
@@ -38,7 +39,34 @@ jobs:
             echo "Tag $TAG already exists; choose a new package version."
             exit 1
           fi
-          args=(--draft --generate-notes --target "$RELEASE_SHA" --title "$TAG")
+          # A draft has no tag. List the releases instead of calling `gh release view`,
+          # which reports "release not found" when its draft lookup fails.
+          existing="$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | .html_url')"
+          if [[ -n "$existing" ]]; then
+            echo "A release or draft for $TAG already exists; delete it or choose a new package version:"
+            echo "$existing"
+            exit 1
+          fi
+          version="${TAG#v}"
+          # The final section carries every entry since the last final release, so no
+          # prerelease section of the same version may remain beside it.
+          if [[ "$PRERELEASE" != "true" ]] &&
+            grep -Eq "^## \[${version//./\\.}(a|b|rc)[0-9]+\]" CHANGELOG.md; then
+            echo "CHANGELOG.md still has a prerelease section of $version; merge its entries into ## [$version]."
+            exit 1
+          fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v heading="## [${TAG#v}]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && (/^## / || /^\[.*\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md > "$notes"
+          if ! grep -Eqv '^(#.*|[[:space:]]*)$' "$notes"; then
+            echo "CHANGELOG.md has no entries under ## [${TAG#v}]."
+            exit 1
+          fi
+          args=(--draft --notes-file "$notes" --generate-notes --target "$RELEASE_SHA" --title "$TAG")
           if [[ "$PRERELEASE" == "true" ]]; then
             args+=(--prerelease)
           fi

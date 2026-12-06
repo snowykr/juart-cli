@@ -257,10 +257,10 @@ CI는 잠금 파일 고정 설치, Ruff, Windows/Linux/macOS 테스트, 빌드�
 1. 워크플로를 `main`에 push하고 저장소 Settings → Environments에서 **`pypi`** 환경을 만듭니다. 지원되는 경우 승인 보호도 설정합니다.
 2. [PyPI Publishing](https://pypi.org/manage/account/publishing/)에서 **pending publisher**를 등록합니다: 프로젝트 `juart-cli`, 소유자 `snowykr`, 저장소 `juart-cli`, 워크플로 파일명 **`publish.yml`**, 환경 **`pypi`**. 이미 PyPI 프로젝트가 있다면 해당 프로젝트의 trusted publisher를 설정합니다. API 토큰 secret은 필요 없습니다.
 
-릴리즈 절차:
+릴리즈 절차(전체 절차는 [RELEASING.md](https://github.com/snowykr/juart-cli/blob/main/RELEASING.md)에 있습니다):
 
-1. `pyproject.toml`과 `src/juart/__init__.py`의 버전을 동일하게 변경하고 `uv lock`을 실행한 뒤 `main`에 커밋·push합니다. `X.Y.Z` 또는 `X.Y.Zrc1` 같은 사전 릴리즈 버전을 사용합니다.
-2. **Actions → Prepare release → Run workflow**를 `main`에서 실행합니다. 검증을 통과하면 해당 커밋을 대상으로 자동 생성 릴리즈 노트가 포함된 `v<버전>` 초안을 만듭니다. 기존 태그는 재사용하지 않습니다.
+1. `pyproject.toml`과 `src/juart/__init__.py`의 버전을 동일하게 변경하고 `uv lock`을 실행합니다. `CHANGELOG.md`의 `## [Unreleased]` 섹션 이름을 `## [<버전>] - <날짜>`로 바꾸고 그 위에 빈 `## [Unreleased]`를 새로 둔 뒤, 이 변경을 `main`에 반영합니다. `X.Y.Z` 또는 `X.Y.Zrc1` 같은 사전 릴리즈 버전을 사용합니다.
+2. **Actions → Prepare release → Run workflow**를 `main`에서 실행합니다. 검증을 통과하면 해당 커밋을 대상으로 `v<버전>` 초안을 만들고, 릴리즈 노트는 changelog의 해당 버전 섹션에서 가져옵니다. 그 섹션이 없거나 비어 있으면 워크플로가 멈춥니다. 기존 태그는 재사용하지 않습니다.
 3. 초안을 검토하고 직접 **Publish release**를 누릅니다. **Publish release** 워크플로가 태그·버전·main 이력을 확인하고 CI를 다시 실행한 뒤, 검증된 wheel/sdist를 OIDC로 PyPI에 게시합니다. 같은 파일과 `SHA256SUMS`를 GitHub 릴리즈에도 첨부합니다.
 
 초안 생성만으로 PyPI에 게시되지는 않습니다. `GITHUB_TOKEN`을 사용하는 다른 워크플로가 릴리즈까지 게시하면 후속 게시 워크플로가 트리거되지 않으므로, 최종 게시는 직접 수행합니다. 저장소가 비공개여도 PyPI 패키지는 공개되며 게시한 버전은 덮어쓸 수 없습니다. 일부 파일만 업로드된 실패는 PyPI 상태를 확인한 뒤 처리해야 하며, 기존 파일을 자동으로 건너뛰지 않습니다. GitHub 첨부만 실패했다면 성공한 PyPI 작업이 아니라 실패한 첨부 작업만 재실행합니다.

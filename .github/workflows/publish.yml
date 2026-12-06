@@ -64,4 +64,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/*
+        run: |
+          # A re-run uploads only what is missing: an attached asset with the same
+          # name, size and SHA-256 stays in place. --clobber replaces an asset only
+          # when its upload is incomplete or its content is proven different.
+          assets="$(gh api "repos/$GH_REPO/releases/tags/$TAG" \
+            --jq '.assets[] | [.name, .state, (.size | tostring), (.digest // "")] | @tsv')"
+          check="$(mktemp -d)"
+          for file in dist/*; do
+            name="$(basename "$file")"
+            size="$(stat --format=%s "$file")"
+            digest="sha256:$(sha256sum "$file" | cut -d " " -f 1)"
+            attached_state=""
+            attached_size=""
+            attached_digest=""
+            while IFS=$'\t' read -r asset_name asset_state asset_size asset_digest; do
+              if [[ "$asset_name" == "$name" ]]; then
+                attached_state="$asset_state"
+                attached_size="$asset_size"
+                attached_digest="$asset_digest"
+              fi
+            done <<< "$assets"
+            if [[ "$attached_state" == "uploaded" && "$attached_size" == "$size" ]]; then
+              if [[ -z "$attached_digest" ]]; then
+                # The API reported no digest: hash the attached copy itself. A failed
+                # download stops the job here, before anything is replaced.
+                gh release download "$TAG" --pattern "$name" --dir "$check"
+                attached_digest="sha256:$(sha256sum "$check/$name" | cut -d " " -f 1)"
+              fi
+              if [[ "$attached_digest" == "$digest" ]]; then
+                echo "$name is already attached with the same content."
+                continue
+              fi
+            fi
+            gh release upload "$TAG" "$file" --clobber
+          done
