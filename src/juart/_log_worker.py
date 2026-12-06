@@ -2,6 +2,7 @@
 
 import errno
 import json
+import signal
 import sys
 
 
@@ -48,5 +49,13 @@ def run(path, source, replies, *, opener=open):
     return 0
 
 
+def ignore_interrupts():
+    """Only the parent ends this process: by a stop message or by closing stdin."""
+    for name in ("SIGINT", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+
+
 if __name__ == "__main__":
+    ignore_interrupts()
     raise SystemExit(run(sys.argv[1], sys.stdin, sys.stdout))

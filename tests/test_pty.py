@@ -1,17 +1,121 @@
 """Real POSIX terminal signals complement prompt_toolkit's synthetic pipe tests."""
 
+import json
 import os
 import re
 import select
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import time
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX PTY signal integration")
+
+# The real CLI with a connectable, hardware-free transport. The process becomes a
+# session leader that owns the PTY, so control characters raise real signals.
+_PEER_SCRIPT = """
+import asyncio, fcntl, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+from juart.backends import macos, quartus
+from juart.cli import main
+class Peer:
+    def __init__(self, *args, **kwargs): self.connected = False
+    async def connect(self, target): self.connected = True
+    async def close(self): self.connected = False
+    async def read(self, size, timeout):
+        await asyncio.sleep(min(timeout, 0.05))
+        return b''
+    async def write(self, data, timeout): return len(data)
+    def info(self): return {'driver': 'pty-peer', 'connected': self.connected}
+macos.MacOSTransport = quartus.QuartusTransport = Peer
+raise SystemExit(main())
+"""
+
+
+class _Juart:
+    """Drive the CLI through a PTY; every wait polls against a deadline."""
+
+    def __init__(self, *arguments):
+        import fcntl
+        import pty
+        import struct
+        import termios
+
+        self.master, self.slave = pty.openpty()
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", _PEER_SCRIPT, *arguments],
+            stdin=self.slave,
+            stdout=self.slave,
+            stderr=self.slave,
+            start_new_session=True,
+            env={**os.environ, "TERM": "xterm-256color"},
+        )
+        self.captured = bytearray()
+        self.answered = 0
+
+    def collect(self):
+        if self.master is None or not select.select([self.master], [], [], 0.02)[0]:
+            return
+        try:
+            self.captured.extend(os.read(self.master, 65536))
+        except OSError:
+            return
+        # prompt_toolkit waits for cursor position reports before printing.
+        requests = self.captured.count(b"\x1b[6n")
+        while self.answered < requests:
+            os.write(self.master, b"\x1b[1;1R")
+            self.answered += 1
+
+    def visible(self, offset=0):
+        return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", bytes(self.captured[offset:])).decode(
+            errors="replace"
+        )
+
+    def wait(self, text, *, offset=0, timeout=8):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if text in self.visible(offset):
+                return
+            self.collect()
+        pytest.fail(f"Missing {text!r} in terminal output: {self.visible()[-4000:]}")
+
+    def command(self, text, witness, *, timeout=8):
+        offset = len(self.captured)
+        os.write(self.master, text.encode() + b"\r")
+        self.wait(witness, offset=offset, timeout=timeout)
+
+    def connected(self):
+        # The status bar is redrawn by difference; only a notice is contiguous text.
+        self.wait("TX>")
+        self.command(":status", "[connected] [direct] [transmit]")
+
+    def exit_status(self, timeout=8):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self.process.poll()
+            if status is not None:
+                return status
+            self.collect()
+        pytest.fail(f"CLI did not exit: {self.visible()[-4000:]}")
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=5)
+        for descriptor in (self.master, self.slave):
+            if descriptor is not None:
+                os.close(descriptor)
+        self.master = self.slave = None
+
+
+def _state_codes(path):
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [row["code"] for row in rows if row["event"] == "state"]
 
 
 def test_shell_ctrl_c_returns_to_cli_in_real_terminal():
@@ -104,3 +208,38 @@ raise SystemExit(main())
                 pass
             os.waitpid(pid, 0)
         os.close(master)
+
+
+def test_log_keeps_recording_across_shell_ctrl_c(tmp_path):
+    shell = shutil.which("sh")
+    assert shell
+    log = tmp_path / "session.jsonl"
+    juart = _Juart("--shell", shell)
+    try:
+        juart.connected()
+        juart.command(f':log start "{log}"\r:status', "log=on")
+        juart.command(":d\r:status", "[disconnected] [direct] [transmit]")
+        child = "import time; print('JUART_' + 'READY', flush=True); time.sleep(30)"
+        juart.command(
+            f":! exec {shlex.quote(sys.executable)} -c {shlex.quote(child)}", "JUART_READY"
+        )
+        # Cooked mode during the shell: the terminal signals the whole foreground group.
+        offset = len(juart.captured)
+        os.write(juart.master, b"\x03")
+        juart.wait("Shell exited with status", offset=offset)
+        juart.command(":status", "log=on")
+        juart.command(":c\r:status", "[connected] [direct] [transmit]")
+        juart.command(":q", "Discarded 0 pending byte(s).")
+        assert juart.exit_status() == 0
+        assert "log worker exited" not in juart.visible()
+        assert _state_codes(log) == [
+            "log_started",
+            "disconnect_started",
+            "released",
+            "connect_started",
+            "connected",
+            "disconnect_started",
+            "released",
+        ]
+    finally:
+        juart.close()

@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import re
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
@@ -11,6 +12,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 _WORKER_PATH = Path(__file__).with_name("_log_worker.py")
+# Terminal signals (Ctrl+C during a `:!` child, hangup when the window closes)
+# go to the foreground process group. The worker must outlive them to record
+# the final events, so it starts outside that group. Its lifetime stays bound
+# to this process through the stdin pipe: end-of-file ends the worker.
+_WORKER_ISOLATION = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if sys.platform == "win32"
+    else {"start_new_session": True}
+)
 _EVENT_FIELDS = {
     "state": {"state", "code"},
     "tx": {"data"},
@@ -108,6 +118,7 @@ class JsonLogger:
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.DEVNULL,
+                        **_WORKER_ISOLATION,
                     )
                     line = await self._process.stdout.readline()
                     if not line:

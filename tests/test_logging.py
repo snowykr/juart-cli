@@ -2,6 +2,10 @@
 
 import asyncio
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -321,3 +325,46 @@ def test_invalid_queue_bounds(value):
 def test_invalid_deadlines(value):
     with pytest.raises(ValueError):
         JsonLogger(shutdown_timeout=value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions and signals")
+async def test_worker_is_outside_the_terminal_signal_group_and_ignores_interrupt(tmp_path):
+    path = tmp_path / "interrupted.jsonl"
+    logger = JsonLogger()
+    await logger.start(path)
+    try:
+        pid = logger._process.pid
+        # Terminal-generated signals reach only the foreground group of this session.
+        assert os.getsid(pid) != os.getsid(0)
+        assert os.getpgid(pid) != os.getpgrp()
+        os.kill(pid, signal.SIGINT)
+        logger.emit("rx", data="01")
+        async with asyncio.timeout(3):
+            while logger.last_written != 1 and logger.active:
+                await asyncio.sleep(0.005)
+    finally:
+        result = await logger.stop()
+    assert result == {"last_written": 1, "unwritten": 0, "error": None}
+    assert records(path)[0]["data"] == "01"
+
+
+def test_worker_ends_when_the_parent_pipe_closes(tmp_path):
+    path = tmp_path / "orphaned.jsonl"
+    process = subprocess.Popen(
+        [sys.executable, "-u", str(logging_module._WORKER_PATH), str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert json.loads(process.stdout.readline()) == {"kind": "ready"}
+        if hasattr(signal, "SIGINT") and sys.platform != "win32":
+            process.send_signal(signal.SIGINT)
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0
+        assert json.loads(process.stdout.readline()) == {"kind": "closed"}
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdout.close()
+    assert path.read_text(encoding="utf-8") == ""
