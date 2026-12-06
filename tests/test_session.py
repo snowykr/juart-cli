@@ -1685,14 +1685,43 @@ async def test_backend_timeout_message_arrives_before_the_session_deadline(
     if operation == "close":
         del messages[:]
         await session.disconnect()
-    prefix = (
-        "Connection failed"
+    expected = (
+        "Connection failed: backend timed out; worker reaped."
         if operation == "connect"
-        else "Release failed; transport ownership is unconfirmed"
+        else "Release failed; transport ownership is unconfirmed: "
+        "backend timed out; worker reaped. Use :disconnect to retry."
     )
-    assert messages == [f"{prefix}: backend timed out; worker reaped."]
-    expected = "timeout" if operation == "connect" else "release_failed"
-    assert ("ERROR", expected) in state_codes(logger)
+    assert messages == [expected]
+    # A timeout the backend reports is a timeout, whichever side noticed it.
+    assert ("ERROR", "timeout") in state_codes(logger)
+    assert ("ERROR", "release_failed") not in state_codes(logger)
+    if operation == "close":
+        # Ownership stays unconfirmed until a release succeeds.
+        assert session._owns_transport and session.state == "ERROR"
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
+
+
+async def test_close_failure_other_than_a_timeout_stays_a_release_failure(env):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    failed = False
+
+    async def close():
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise TransportError("driver refused the close.", code="driver")
+
+    transport.close = close
+    await session.connect()
+    del messages[:]
+    await session.disconnect()
+    assert messages == [
+        "Release failed; transport ownership is unconfirmed: driver refused the close."
+    ]
+    assert ("ERROR", "release_failed") in state_codes(logger)
+    assert session._owns_transport
     await session.disconnect()
     assert session.state == "DISCONNECTED"
 

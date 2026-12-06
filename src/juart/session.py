@@ -310,9 +310,16 @@ class Session:
             async with self._io_lock:
                 await asyncio.wait_for(self.transport.close(), timeout)
         except Exception as error:
-            timed_out = isinstance(error, TimeoutError)
-            if timed_out:
-                error = _timed_out("close", timeout, "Use :disconnect to retry.")
+            retry = "Use :disconnect to retry."
+            # The backend's own deadline expires first and reports in its own words;
+            # the session deadline only catches a driver that does not answer.
+            timed_out = isinstance(error, TimeoutError) or (
+                isinstance(error, TransportError) and error.code == "timeout"
+            )
+            if isinstance(error, TimeoutError):
+                error = _timed_out("close", timeout, retry)
+            elif timed_out:
+                error = f"{error} {retry}"
             self._owns_transport = True
             self._error(f"Release failed; transport ownership is unconfirmed: {error}")
             self._state("ERROR", "timeout" if timed_out else "release_failed")
