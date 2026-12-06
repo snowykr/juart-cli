@@ -1964,3 +1964,58 @@ async def test_transport_without_deadlines_never_strands_the_session(env, monkey
     transport.operation_timeout = 3.0
     await session.disconnect()
     assert session.state == "DISCONNECTED"
+
+
+_RECOVERED = "Recovered an interrupted memory operation; its hardware result is unknown."
+
+
+async def test_recovery_runs_once_before_the_first_requested_connect():
+    transport = FakeTransport()
+    messages = []
+    calls = []
+
+    def recover():
+        calls.append(len(transport.targets))
+        return _RECOVERED
+
+    session = Session(transport, notify=messages.append, recover=recover)
+    await session.connect()
+    # Before the transport was asked to connect, and shown before its result.
+    assert calls == [0]
+    assert messages == [_RECOVERED, "Connected: cable selected, device 2, instance 3."]
+    await session.disconnect()
+    await session.connect()
+    assert calls == [0] and session.state == "CONNECTED"
+    assert messages.count(_RECOVERED) == 1
+    await session.shutdown()
+
+
+async def test_recovery_with_nothing_to_do_shows_nothing():
+    transport = FakeTransport()
+    messages = []
+    calls = []
+    session = Session(transport, notify=messages.append, recover=lambda: calls.append(1))
+    await session.connect()
+    assert calls == [1]
+    assert messages == ["Connected: cable selected, device 2, instance 3."]
+    await session.shutdown()
+
+
+async def test_recovery_waits_for_a_requested_connect(memory_env):
+    session, transport, memory, messages = memory_env
+    calls = []
+    session._recover = lambda: calls.append(list(transport.events))
+    # A memory command on a session that never connected does not trigger it.
+    assert (await session.execute(':memget ram "dump.mif"')).ok
+    assert calls == [] and session.state == "DISCONNECTED"
+    await session.connect()
+    assert len(calls) == 1 and "uart.connect" not in calls[0]
+    assert transport.events[-1] == "uart.connect"
+
+
+async def test_recovery_is_skipped_once_the_session_is_closed():
+    calls = []
+    session = Session(FakeTransport(), recover=lambda: calls.append(1))
+    await session.shutdown()
+    await session.connect()
+    assert calls == [] and session.last_error == "Session is closed."

@@ -82,9 +82,9 @@ async def eventually(condition, timeout=3):
 
 
 @asynccontextmanager
-async def running(*, auto_connect=False, transport=None):
+async def running(*, auto_connect=False, transport=None, recover=None):
     transport = transport or MemoryTransport()
-    session = Session(transport, write_timeout=0.2)
+    session = Session(transport, write_timeout=0.2, recover=recover)
     output = RecordingOutput()
     with create_pipe_input() as pipe:
         ui = _Terminal(session, shell=None, input=pipe, output=output, auto_connect=auto_connect)
@@ -968,3 +968,18 @@ async def test_first_screen_shows_a_command_hint_and_the_connected_target():
         pipe.send_text(":i\r")
         await eventually(lambda: "[juart] state: CONNECTED" in output.text)
         assert "[juart] driver: test" in output.text and "[juart] cable: bench" in output.text
+
+
+@pytest.mark.parametrize(
+    "notice", [None, "Recovered an interrupted memory operation; its hardware result is unknown."]
+)
+async def test_startup_recovery_notice_precedes_the_first_connection(notice):
+    async with running(auto_connect=True, recover=lambda: notice) as (ui, pipe, transport, output):
+        await eventually(lambda: "[juart] Connected: " in output.text)
+        text = output.text
+        hint = text.index("[juart] Type : to enter a command")
+        connected = text.index("[juart] Connected: ")
+        if notice is None:
+            assert "Recovered" not in text
+        else:
+            assert hint < text.index(f"[juart] {notice}") < connected

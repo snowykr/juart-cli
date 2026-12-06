@@ -56,6 +56,7 @@ class Session:
         on_change: Callable[[], None] | None = None,
         write_timeout: float = 2.0,
         concurrent_io: bool = False,
+        recover: Callable[[], str | None] | None = None,
     ):
         if not isfinite(write_timeout) or write_timeout <= 0:
             raise ValueError("write_timeout must be finite and positive")
@@ -68,6 +69,8 @@ class Session:
         self.on_change = on_change
         self.write_timeout = write_timeout
         self.concurrent_io = concurrent_io
+        # Run once, before the first requested connect; its notice is shown.
+        self._recover = recover
         self.state = "DISCONNECTED"
         self.mode = "direct"
         self.context = "TRANSMIT"
@@ -242,6 +245,11 @@ class Session:
             if self.memory_active:
                 self._error("Memory access is active; UART connect is locked.")
                 return
+            recover, self._recover = self._recover, None
+            if recover is not None and not self.closed:
+                notice = recover()
+                if notice:
+                    self._notice(notice)
             generation = self._generation
             await self._connect_unlocked()
             if self._generation != generation:
