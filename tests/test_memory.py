@@ -555,9 +555,63 @@ async def test_published_dump_keeps_private_mode_when_mode_change_is_refused(
 
     monkeypatch.setattr(os, "fchmod", fchmod)
     spawn_child(monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump"))
-    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), lambda text: None)
+    notices = []
+    await runner.run(runner.prepare("memget", "ram", str(destination)), Target(), notices.append)
     assert destination.read_bytes() == b"dump"
     assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert notices == [
+        f"Memory dump {destination} is readable by its owner only; "
+        "its permissions could not be changed: [Errno 1] Operation not permitted"
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+async def test_dump_stays_private_until_it_is_published(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    previous = os.umask(0o022)
+    try:
+        request = runner.prepare("memget", "ram", str(destination))
+        real_link, linked = os.link, []
+
+        def link(source, target, **kwargs):
+            linked.append(stat.S_IMODE(os.stat(source).st_mode))
+            real_link(source, target, **kwargs)
+
+        monkeypatch.setattr(os, "link", link)
+        spawn_child(monkeypatch, Child(), lambda args, kwargs: Path(args[5]).write_bytes(b"dump"))
+        await runner.run(request, Target(), lambda text: None)
+    finally:
+        os.umask(previous)
+    assert linked == [0o600]
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o644
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+async def test_failed_publication_never_widens_the_staging_file(configured, monkeypatch, tmp_path):
+    runner, _ = configured
+    destination = tmp_path / "output.hex"
+    previous = os.umask(0o022)
+    try:
+        request = runner.prepare("memget", "ram", str(destination))
+        changed = []
+        real_fchmod = os.fchmod
+        monkeypatch.setattr(
+            os, "fchmod", lambda fd, mode: (changed.append(mode), real_fchmod(fd, mode))[1]
+        )
+
+        def collide(args, kwargs):
+            Path(args[5]).write_bytes(b"dump")
+            destination.write_bytes(b"other")  # Appears after the preflight check.
+
+        spawn_child(monkeypatch, Child(), collide)
+        with pytest.raises(TransportError, match="Cannot publish memory dump"):
+            await runner.run(request, Target(), lambda text: None)
+    finally:
+        os.umask(previous)
+    assert changed == []
+    assert destination.read_bytes() == b"other"
+    assert not list(tmp_path.glob(".juart-memory-*"))
 
 
 @pytest.mark.parametrize("which", ["script", "tool"])

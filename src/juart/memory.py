@@ -468,7 +468,8 @@ class QuartusMemory:
             code="memory",
         )
 
-    def _publish_output(self, destination: Path, mode: int | None = None) -> None:
+    def _publish_output(self, destination: Path, mode: int | None = None) -> str | None:
+        """Publish the dump; return a notice when it keeps the private mode."""
         assert self._temporary is not None
         if not self._matches_file(self._temporary, self._temporary_identity):
             raise TransportError("Memory output temporary file was replaced.", code="memory")
@@ -521,13 +522,6 @@ class QuartusMemory:
                         raise TransportError(
                             "Memory output publication temporary file was replaced.", code="memory"
                         )
-                    if mode is not None:
-                        # mkstemp created the file private; a filesystem that refuses the
-                        # change still publishes the dump, with the private mode.
-                        try:
-                            os.fchmod(output.fileno(), mode)
-                        except OSError:
-                            pass
                     # Same-destination-filesystem, atomic no-overwrite publication. Do not
                     # follow a symlink substituted between validation and link creation.
                     os.link(self._publication, destination, follow_symlinks=False)
@@ -536,8 +530,20 @@ class QuartusMemory:
                         raise TransportError(
                             "Memory output publication was replaced.", code="memory"
                         )
+                    if mode is not None:
+                        # The staging file stays private until it is published under its
+                        # final name: a failed publication never exposes the dump. The
+                        # mode is applied through the descriptor that wrote the content.
+                        try:
+                            os.fchmod(output.fileno(), mode)
+                        except OSError as exc:
+                            return (
+                                f"Memory dump {destination} is readable by its owner only; "
+                                f"its permissions could not be changed: {exc}"
+                            )
             finally:
                 self._clean_publication()
+        return None
 
     async def run(
         self, request: MemoryRequest, target: Target, notify: Callable[[str], None]
@@ -600,11 +606,13 @@ class QuartusMemory:
                 self._reader = None
             if request.operation == "memget":
                 try:
-                    self._publish_output(request.filename, request.mode)
+                    notice = self._publish_output(request.filename, request.mode)
                 except OSError as exc:
                     raise TransportError(
                         f"Cannot publish memory dump to {request.filename}: {exc}", code="memory"
                     ) from exc
+                if notice is not None:
+                    notify(notice)
         except BaseException as exc:
             cleanup = asyncio.create_task(self._release())
             cancelled = await _finish(cleanup)
