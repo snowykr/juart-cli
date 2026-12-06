@@ -319,20 +319,24 @@ async def test_session_logger_diagnostics_reach_the_session_or_stderr(capsys):
     assert capsys.readouterr().err == ""
 
 
-def _help_text(monkeypatch, capsys):
-    # Python 3.14 argparse can colour option names; compare the plain text.
+@pytest.fixture
+def plain_argparse(monkeypatch):
+    # Python 3.14 argparse can colour its help and error text; compare the plain text.
     monkeypatch.setenv("NO_COLOR", "1")
     for variable in ("FORCE_COLOR", "PYTHON_COLORS"):
         monkeypatch.delenv(variable, raising=False)
+
+
+def _help_text(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
     return " ".join(capsys.readouterr().out.split())
 
 
-def test_help_states_what_each_timeout_bounds_its_range_and_default(monkeypatch, capsys):
+def test_help_states_what_each_timeout_bounds_its_range_and_default(plain_argparse, capsys):
     from juart.backends import macos
 
-    described = _help_text(monkeypatch, capsys)
+    described = _help_text(capsys)
     for fragment in (
         "--connect-timeout SECONDS time limit for a connect (cable discovery, driver start "
         "and open together) and for --list-cables, 0.1-60 (default: 3; at most 3 with the "
@@ -388,7 +392,9 @@ def test_timeouts_within_the_documented_ranges_are_accepted(arguments, expected)
 @pytest.mark.parametrize(
     "value", ["0", "-1", "0.09", "nan", "inf", "-inf", "1e400", "abc", "", "3s", "3601"]
 )
-def test_timeout_that_is_not_a_number_in_range_is_a_usage_error(capsys, option, value):
+def test_timeout_that_is_not_a_number_in_range_is_a_usage_error(
+    plain_argparse, capsys, option, value
+):
     with pytest.raises(SystemExit) as result:
         main([f"{option}={value}"])
     assert result.value.code == 2
@@ -402,7 +408,7 @@ def test_timeout_that_is_not_a_number_in_range_is_a_usage_error(capsys, option, 
 
 
 @pytest.mark.parametrize("option", ["--connect-timeout", "--write-timeout"])
-def test_io_timeout_above_sixty_seconds_is_a_usage_error(capsys, option):
+def test_io_timeout_above_sixty_seconds_is_a_usage_error(plain_argparse, capsys, option):
     with pytest.raises(SystemExit) as result:
         main([option, "60.5"])
     assert result.value.code == 2
@@ -529,7 +535,7 @@ async def test_cable_listing_uses_the_connect_timeout(
     ],
 )
 def test_macos_driver_refuses_a_timeout_above_its_worker_bound(
-    monkeypatch, capsys, arguments, option
+    plain_argparse, monkeypatch, capsys, arguments, option
 ):
     from juart.backends import macos
 

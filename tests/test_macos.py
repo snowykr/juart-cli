@@ -1393,11 +1393,11 @@ async def test_worker_enforces_the_configured_discovery_timeout(options, low, hi
 
 async def test_connect_timeout_does_not_bound_a_write_or_a_read():
     peer = FinitePeer(capacity=0)
-    async with WorkerHarness(peer, connect_timeout=0.1) as harness:
+    async with WorkerHarness(peer, connect_timeout=0.25) as harness:
         loop = asyncio.get_running_loop()
         started = loop.time()
-        assert await harness.transport.read(1, 0.3) == b""
-        assert loop.time() - started >= 0.25
+        assert await harness.transport.read(1, 0.4) == b""
+        assert loop.time() - started >= 0.35
         started = loop.time()
         with pytest.raises(TransportError) as error:
             await harness.transport.write(b"stalled", 0.6)

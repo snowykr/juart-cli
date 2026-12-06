@@ -764,7 +764,7 @@ for line in sys.stdin:
     request = json.loads(line)
     op = request['op']
     if op == 'connect':
-        if mode == 'slow_connect': time.sleep(0.4)
+        if mode == 'slow_connect': time.sleep(0.8)
         result = request['target']
         if mode == 'mismatch': result['instance'] += 1
     elif op == 'write':
@@ -1580,10 +1580,10 @@ async def test_every_connect_gives_discovery_the_configured_timeout(
 
 async def test_open_is_bounded_by_the_connect_timeout_alone(installation, monkeypatch):
     await _stub_discovery(monkeypatch, [])
-    # The worker answers the open request after 0.4 s.
+    # The worker answers the open request after 0.8 s.
     monkeypatch.setattr(FakeHardwareLease, "mode", "slow_connect")
     patient = quartus.QuartusTransport(
-        str(installation.root), operation_timeout=0.05, connect_timeout=10
+        str(installation.root), operation_timeout=0.5, connect_timeout=10
     )
     try:
         await patient.connect(Target())

@@ -2026,11 +2026,13 @@ def test_startup_recovery_leaves_a_live_owner_alone(journal, monkeypatch, platfo
 
 
 @pytest.mark.parametrize(
-    "refusal", ["invalid", "foreign", "public", "unreadable", "configuration", "unexpected"]
+    "refusal",
+    ["invalid", "foreign", "public", "unreadable", "unwritable", "configuration", "unexpected"],
 )
 def test_startup_recovery_leaves_every_refusal_to_hardware_access(journal, monkeypatch, refusal):
     path, _, locked = journal
-    if refusal in {"public", "unreadable"} and (os.name == "nt" or os.geteuid() == 0):
+    restricted = {"public", "unreadable", "unwritable"}
+    if refusal in restricted and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("POSIX permission bits that bind the current user")
     owner = ownership.MemoryOwner()
     owner.acquire()
@@ -2054,6 +2056,9 @@ def test_startup_recovery_leaves_every_refusal_to_hardware_access(journal, monke
     elif refusal == "unreadable":
         path.parent.chmod(0o000)
         expected = "Hardware is in use or its lease cannot be acquired"
+    elif refusal == "unwritable":
+        # The record is readable and its owner is dead, but it cannot be removed.
+        path.parent.chmod(0o500)
     elif refusal == "configuration":
         unavailable = ownership._configuration_error("LOCALAPPDATA is unavailable.")
         monkeypatch.setattr(ownership, "state_directory", Mock(side_effect=unavailable))
@@ -2066,6 +2071,6 @@ def test_startup_recovery_leaves_every_refusal_to_hardware_access(journal, monke
         with pytest.raises(TransportError, match=expected):
             ownership.HardwareLease().acquire()
     finally:
-        if refusal == "unreadable":
+        if refusal in {"unreadable", "unwritable"}:
             path.parent.chmod(0o700)
     assert path.exists() and not locked
