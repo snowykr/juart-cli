@@ -97,7 +97,16 @@ def test_hex_dump_round_trips_through_memset(tmp_path):
 @pytest.mark.parametrize(
     ("instance", "cable", "device", "cables", "message"),
     [
-        ("NOPE", CABLE, "1", (CABLE,), "exactly one exact named"),
+        (
+            "NOPE",
+            CABLE,
+            "1",
+            (CABLE,),
+            "juart memory guard: No editable memory instance is named 'NOPE' (names are "
+            "case-sensitive). Instances found, as index: name (depth x width):\n"
+            "  0: DMEM (256 x 32)\n",
+        ),
+        ("dmem", CABLE, "1", (CABLE,), "No editable memory instance is named 'dmem'"),
         ("DMEM", "usbblaster:6001:1:4:-", "1", (CABLE,), "does not match"),
         ("DMEM", "", "1", (CABLE, "usbblaster:6001:1:4:-"), "exactly one hardware cable"),
         ("DMEM", CABLE, "2", (CABLE,), "sole device"),
@@ -123,8 +132,25 @@ def test_duplicate_names_are_rejected_by_the_guard(tmp_path, capfd):
     hardware = Hardware(first, second)
     output = tmp_path / "dump.mif"
     assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", str(output), CABLE, "1") == 3
+    assert (
+        "juart memory guard: 2 editable memory instances are named 'DMEM'; the name must be "
+        "unique. Instances found, as index: name (depth x width):\n"
+        "  0: DMEM (8 x 32)\n  1: DMEM (8 x 32)\n"
+    ) in capfd.readouterr().err
     assert not output.exists()
     assert not data_scans(first) and not data_scans(second)
+
+
+def test_guard_names_the_instances_it_found(tmp_path, capfd):
+    unnamed = SimMemory("", 8, 16, flags=0b0010)
+    hardware = Hardware(unnamed, SimMemory("AB", 16, 4, instance=1))
+    assert hardware.run(SCRIPTS / "memget.tcl", "DMEM", "x.mif", CABLE, "1") == 3
+    assert "  0: (unnamed) (16 x 8)\n  1: AB (4 x 16)\n" in capfd.readouterr().err
+    empty = Hardware(extra=(node_word(0, 0x80, 1),))
+    assert empty.run(SCRIPTS / "memget.tcl", "DMEM", "x.mif", CABLE, "1") == 3
+    assert capfd.readouterr().err == (
+        "juart memory guard: The design has no editable memory instances; cannot select 'DMEM'\n"
+    )
 
 
 def test_memset_rejects_geometry_mismatch_before_writing(tmp_path, capfd):
@@ -153,6 +179,50 @@ def custom(tmp_path, body):
         "set device [lindex [get_device_names -hardware_name $cable] 0]\n" + body
     )
     return script
+
+
+def test_guard_accepts_selection_options_in_either_order(tmp_path, capfd):
+    words = pattern(8, 16, 6)
+    node = SimMemory("AB", 8, 16, words=words)
+    body = (
+        "set entry [lindex [get_editable_mem_instances -device_name $device "
+        "-hardware_name $cable] 0]\n"
+        "begin_memory_edit -device_name $device -hardware_name $cable\n"
+        "puts [read_content_from_memory -instance_index [lindex $entry 0] -start_address 0 "
+        "-word_count 1 -content_in_hex]\n"
+        "end_memory_edit\n"
+    )
+    assert Hardware(node).run(custom(tmp_path, body), "AB", "x.mif", CABLE, "1") == 0
+    assert capfd.readouterr().out.splitlines()[-1] == f"{words[0]:02X}"
+
+
+def test_script_error_reports_its_tcl_stack(tmp_path, capfd):
+    node = SimMemory("AB", 8, 16)
+    script = custom(tmp_path, "proc transfer {} {\n  error {transfer failed}\n}\ntransfer\n")
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 3
+    err = capfd.readouterr().err
+    assert err.startswith("juart memory script error: transfer failed\n")
+    assert '(procedure "transfer" line 2)' in err
+    # custom() writes three lines before the body; the failing call is the body's line 4.
+    assert f'(file "{script}" line 7)' in err
+    assert "juart_memory_guard" not in err and "juart memory guard:" not in err
+
+
+def test_guard_refusal_inside_a_script_stays_a_short_guard_error(tmp_path, capfd):
+    node = SimMemory("AB", 8, 16)
+    script = custom(tmp_path, "get_editable_mem_instances -hardware_name $cable\n")
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 3
+    assert capfd.readouterr().err == (
+        "juart memory guard: Unexpected memory hardware/device selection\n"
+    )
+
+
+def test_long_script_error_stack_is_truncated(tmp_path, capfd):
+    script = custom(tmp_path, "error [string repeat x 100000]\n")
+    assert Hardware(SimMemory("AB", 8, 16)).run(script, "AB", "x.mif", CABLE, "1") == 3
+    err = capfd.readouterr().err
+    assert err.startswith("juart memory script error: xxx")
+    assert err.endswith("\n    ... (stack truncated)\n") and len(err) < 4100
 
 
 def test_custom_script_content_strings_follow_quartus_order(tmp_path, capfd):

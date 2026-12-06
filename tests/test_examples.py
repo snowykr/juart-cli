@@ -147,6 +147,56 @@ if {[catch {source $script} message]} {puts stderr $message; exit 7}
     assert result.stderr.strip()
 
 
+@pytest.mark.parametrize("script", ["memset.tcl", "memget.tcl"])
+@pytest.mark.parametrize(
+    "records,message",
+    [
+        (
+            "{0 256 32 RW ROM/RAM IMEM} {1 64 8 RW ROM/RAM dmem}",
+            "0 instances are named 'DMEM'; exactly one is required. Instances found, as "
+            "index: name (depth x width): 0: IMEM (256 x 32), 1: dmem (64 x 8)",
+        ),
+        (
+            "{0 256 32 RW ROM/RAM DMEM} {1 64 8 RW ROM/RAM DMEM}",
+            "2 instances are named 'DMEM'; exactly one is required. Instances found, as "
+            "index: name (depth x width): 0: DMEM (256 x 32), 1: DMEM (64 x 8)",
+        ),
+        (
+            "",
+            "0 instances are named 'DMEM'; exactly one is required. Instances found, as "
+            "index: name (depth x width): none",
+        ),
+    ],
+)
+def test_bundled_script_names_the_instances_it_found(tclsh, tmp_path, script, records, message):
+    # Without the guard, as when a user runs the script directly with quartus_stp.
+    data = tmp_path / "input.mif"
+    data.write_bytes(b"example data")
+    harness = tmp_path / "direct.tcl"
+    harness.write_text(
+        """
+set script [lindex $argv 0]
+set records [lindex $argv 2]
+proc get_hardware_names {} { return {{Cable A}} }
+proc get_device_names {args} { return {{Device A}} }
+proc get_editable_mem_instances {args} { return $::records }
+proc begin_memory_edit {args} { error "UNEXPECTED_MEMORY_EDIT" }
+set argv0 $script
+set argv [list DMEM [lindex $argv 1]]
+if {[catch {source $script} message]} {puts stderr $message; exit 7}
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [tclsh, str(harness), str(EXAMPLES / "scripts" / script), str(data), records],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 7
+    assert result.stderr == message + "\n"
+
+
 @pytest.mark.parametrize("design", ["echo", "echo_memory"])
 @pytest.mark.parametrize("failed", [False, True])
 def test_example_build_configuration_is_self_contained(tclsh, tmp_path, design, failed):

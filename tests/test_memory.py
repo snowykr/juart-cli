@@ -1372,6 +1372,12 @@ async def test_close_cancellation_still_finishes_reaping(configured, monkeypatch
         ("second_wrong_cable", False),
         ("second_wrong_device", False),
         ("second_extra_arg", False),
+        ("second_duplicate_option", False),
+        ("second_missing_value", False),
+        ("second_unknown_option", False),
+        ("second_reordered", True),
+        ("no_instances", False),
+        ("unnamed", False),
         ("second_unrelated", True),
         ("second_equivalent_record", True),
     ],
@@ -1390,6 +1396,18 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         'if {$case eq "second_wrong_device"} {set dev "Device B"}\n'
         "set selection [list -hardware_name $hw -device_name $dev]\n"
         'if {$case eq "second_extra_arg"} {lappend selection -unexpected}\n'
+        'if {$case eq "second_duplicate_option"} {\n'
+        "  set selection [list -hardware_name $hw -hardware_name $hw]\n"
+        "}\n"
+        'if {$case eq "second_missing_value"} {\n'
+        "  set selection [list -hardware_name $hw -device_name]\n"
+        "}\n"
+        'if {$case eq "second_unknown_option"} {\n'
+        "  set selection [list -hardware_name $hw -device $dev]\n"
+        "}\n"
+        'if {$case eq "second_reordered"} {\n'
+        "  set selection [list -device_name $dev -hardware_name $hw]\n"
+        "}\n"
         "set selected {}\n"
         "foreach candidate [get_editable_mem_instances {*}$selection] {\n"
         "  if {[string match [lindex $argv 0] [lindex $candidate 5]]} {\n"
@@ -1431,6 +1449,12 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         "proc get_editable_mem_instances {args} {\n"
         "  global case instance_calls\n"
         "  incr instance_calls\n"
+        # The guard forwards one canonical argument list, whatever order the script used.
+        '  if {$args ne [list -hardware_name "Cable A" -device_name "Device A"]} {\n'
+        '    error "noncanonical selection"\n'
+        "  }\n"
+        '  if {$case eq "no_instances"} {return {}}\n'
+        '  if {$case eq "unnamed"} {return [list [list 0 16 8 RW RAM] [list 1 32 8 RW RAM ""]]}\n'
         '  if {$case eq "missing"} {return [list [list 0 x x x x other]]}\n'
         '  if {$case eq "wrong_index"} {return [list [list 0 x x x "ram exact" other]]}\n'
         '  if {$case eq "prefix"} {return [list [list 0 x x x x "ram exact extra"]]}\n'
@@ -1480,10 +1504,84 @@ def test_tcl_guard_rejects_ambiguity_and_pins_validated_target(tmp_path, case, s
         assert result.returncode == 7
         assert "QEXIT -error" in result.stderr
         assert "SCRIPT_OK" not in result.stdout
+        if case == "script_error":
+            # The script's own failure keeps its file and line, without guard frames.
+            line = script.read_text().splitlines().index('error "script failed"') + 1
+            assert "juart memory script error: script failed\n" in result.stderr
+            assert f'external script.tcl" line {line})' in result.stderr
+            assert "juart_memory_guard" not in result.stderr
+            assert "juart memory guard:" not in result.stderr
+            return
+        # Guard refusals stay one short message without a Tcl stack.
+        assert "juart memory guard: " in result.stderr
+        assert "while executing" not in result.stderr
+        assert "juart memory script error" not in result.stderr
         if case.startswith("second_"):
             expected = (
-                "Unexpected memory hardware/device selection"
-                if case in {"second_wrong_cable", "second_wrong_device", "second_extra_arg"}
-                else "Editable memory instance changed after validation"
+                "Editable memory instance changed after validation"
+                if case
+                in {
+                    "second_duplicate",
+                    "second_changed_index",
+                    "second_changed_depth",
+                    "second_changed_width",
+                    "second_changed_metadata",
+                    "second_missing",
+                }
+                else "Unexpected memory hardware/device selection"
             )
             assert expected in result.stderr
+        listing = "Instances found, as index: name (depth x width):\n"
+        expected = {
+            "missing": "No editable memory instance is named 'ram exact' (names are "
+            f"case-sensitive). {listing}  0: other (x x x)\n",
+            "prefix": f"(names are case-sensitive). {listing}  0: ram exact extra (x x x)\n",
+            "wrong_index": f"(names are case-sensitive). {listing}  0: other (x x x)\n",
+            "unnamed": f"{listing}  0: (unnamed) (16 x 8)\n  1: (unnamed) (32 x 8)\n",
+            "duplicate": "2 editable memory instances are named 'ram exact'; the name must "
+            f"be unique. {listing}  4: ram exact (1024 x 8)\n  4: ram exact (1024 x 8)\n",
+            "no_instances": "The design has no editable memory instances; cannot select "
+            "'ram exact'\n",
+        }.get(case)
+        if expected is not None:
+            assert expected in result.stderr
+
+
+def test_tcl_guard_instance_listing_is_bounded_printable_ascii(tmp_path):
+    tclsh = shutil.which("tclsh")
+    if tclsh is None:
+        pytest.skip("tclsh unavailable")
+    harness = tmp_path / "harness.tcl"
+    harness.write_text(
+        "proc get_hardware_names {} {return [list cable]}\n"
+        "proc get_device_names {args} {return [list device]}\n"
+        "proc get_editable_mem_instances {args} {\n"
+        '  set records [list [list 0 8 8 RW RAM "a\\x1b\\[31m\\u00e9\\nb"]]\n'
+        "  lappend records [list 1 8 8 RW RAM [string repeat N 100]]\n"
+        "  for {set index 2} {$index < 40} {incr index} {\n"
+        '    lappend records [list $index 8 8 RW RAM "M$index"]\n'
+        "  }\n"
+        "  return $records\n"
+        "}\n"
+        "proc qexit {arg} {exit 7}\n"
+        "set guard [lindex $argv 0]\n"
+        "set argc 5\n"
+        'set argv [list unused.tcl "caf\\u00e9" out.hex "" ""]\n'
+        "source $guard\n"
+    )
+    result = subprocess.run(
+        [tclsh, str(harness), str(memory._GUARD)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 7
+    lines = result.stderr.splitlines()
+    assert lines[0].startswith("juart memory guard: No editable memory instance is named 'caf?'")
+    # The first 32 records, one per line, then the count of the rest.
+    assert lines[1] == "  0: a?[31m??b (8 x 8)"
+    assert lines[2] == "  1: " + "N" * 64 + "... (8 x 8)"
+    assert lines[3:33] == [f"  {index}: M{index} (8 x 8)" for index in range(2, 32)]
+    assert lines[33:] == ["  ... and 8 more"]
+    assert result.stderr.isascii()
