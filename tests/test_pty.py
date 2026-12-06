@@ -18,10 +18,13 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX PTY signa
 # The real CLI with a connectable, hardware-free transport. The process becomes a
 # session leader that owns the PTY, so control characters raise real signals.
 _PEER_SCRIPT = """
-import asyncio, fcntl, termios
+import asyncio, fcntl, sys, termios
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 from juart.backends import macos, quartus
 from juart.cli import main
+report = sys.argv.pop(1)
+cooked = termios.ECHO | termios.ICANON | termios.ISIG
+assert termios.tcgetattr(0)[3] & cooked == cooked
 class Peer:
     def __init__(self, *args, **kwargs): self.connected = False
     async def connect(self, target): self.connected = True
@@ -32,23 +35,35 @@ class Peer:
     async def write(self, data, timeout): return len(data)
     def info(self): return {'driver': 'pty-peer', 'connected': self.connected}
 macos.MacOSTransport = quartus.QuartusTransport = Peer
-raise SystemExit(main())
+try:
+    status = main()
+finally:
+    # The session leader's exit revokes the terminal, so only this process can
+    # still observe the modes it leaves behind.
+    try:
+        restored = termios.tcgetattr(0)[3] & cooked == cooked
+    except termios.error:
+        restored = None
+    with open(report, 'w') as stream:
+        stream.write(repr(restored))
+raise SystemExit(status)
 """
 
 
 class _Juart:
     """Drive the CLI through a PTY; every wait polls against a deadline."""
 
-    def __init__(self, *arguments):
+    def __init__(self, tmp_path, *arguments):
         import fcntl
         import pty
         import struct
         import termios
 
+        self.modes = tmp_path / "terminal-modes"
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
         self.process = subprocess.Popen(
-            [sys.executable, "-c", _PEER_SCRIPT, *arguments],
+            [sys.executable, "-c", _PEER_SCRIPT, str(self.modes), *arguments],
             stdin=self.slave,
             stdout=self.slave,
             stderr=self.slave,
@@ -93,6 +108,21 @@ class _Juart:
         # The status bar is redrawn by difference; only a notice is contiguous text.
         self.wait("TX>")
         self.command(":status", "[connected] [direct] [transmit]")
+
+    def raw_mode(self):
+        import termios
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if not termios.tcgetattr(self.slave)[3] & (termios.ICANON | termios.ECHO):
+                return
+            self.collect()
+        pytest.fail("The terminal did not return to raw mode.")
+
+    def hang_up(self):
+        for descriptor in (self.slave, self.master):
+            os.close(descriptor)
+        self.master = self.slave = None
 
     def exit_status(self, timeout=8):
         deadline = time.monotonic() + timeout
@@ -214,7 +244,7 @@ def test_log_keeps_recording_across_shell_ctrl_c(tmp_path):
     shell = shutil.which("sh")
     assert shell
     log = tmp_path / "session.jsonl"
-    juart = _Juart("--shell", shell)
+    juart = _Juart(tmp_path, "--shell", shell)
     try:
         juart.connected()
         juart.command(f':log start "{log}"\r:status', "log=on")
@@ -241,5 +271,39 @@ def test_log_keeps_recording_across_shell_ctrl_c(tmp_path):
             "disconnect_started",
             "released",
         ]
+    finally:
+        juart.close()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_termination_signal_restores_terminal_and_finishes_log(tmp_path, signum):
+    log = tmp_path / "session.jsonl"
+    juart = _Juart(tmp_path)
+    try:
+        juart.connected()
+        juart.command(f':log start "{log}"\r:status', "log=on")
+        juart.raw_mode()
+        juart.process.send_signal(signum)
+        status = juart.exit_status()
+        assert juart.modes.exists(), "ended without restoring the terminal"
+        assert juart.modes.read_text() == "True", "terminal left in raw mode"
+        assert status == 128 + signum
+        assert "Discarded 0 pending byte(s)." in juart.visible()
+        assert _state_codes(log) == ["log_started", "disconnect_started", "released"]
+    finally:
+        juart.close()
+
+
+def test_closed_terminal_releases_uart_and_finishes_log(tmp_path):
+    log = tmp_path / "session.jsonl"
+    juart = _Juart(tmp_path)
+    try:
+        juart.connected()
+        juart.command(f':log start "{log}"\r:status', "log=on")
+        juart.raw_mode()
+        # The kernel hangs up the session: SIGHUP, and every terminal write fails.
+        juart.hang_up()
+        assert juart.exit_status() == 128 + signal.SIGHUP
+        assert _state_codes(log) == ["log_started", "disconnect_started", "released"]
     finally:
         juart.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import signal
 from typing import TYPE_CHECKING
 
 from prompt_toolkit import Application
@@ -24,6 +25,11 @@ if TYPE_CHECKING:
     from juart.commands import CommandResult
     from juart.session import Session
 
+
+# Requests to end the process: kill, a closed terminal window, console Ctrl+Break.
+EXIT_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+)
 
 # An unterminated tail (a prompt, for example) is shown after this much silence.
 RX_IDLE_FLUSH_SECONDS = 0.1
@@ -125,6 +131,7 @@ class _Terminal:
         self.shell_task: asyncio.Task | None = None
         self.shell_executable: str | None = None
         self.return_code = 0
+        self.exit_signal: int | None = None
         self.rx_lines = RxLines()
         self.rx_timer: asyncio.TimerHandle | None = None
         self.status_control = FormattedTextControl(self.status)
@@ -308,13 +315,58 @@ class _Terminal:
                         self.print_message(*self.pending_output)
                         self.pending_output = None
 
+    def exit_app(self) -> None:
+        # A signal and a quit command can both ask; the first request ends the app.
+        if self.app.future is not None and not self.app.future.done():
+            self.app.exit(result=self.return_code)
+
+    def terminate(self, signum: int) -> None:
+        """End through the same release path as quitting; run() reports the signal."""
+        if self.exit_signal is None:
+            self.exit_signal = signum
+        self.exit_app()
+
+    def watch_exit_signals(self) -> list[tuple[int, object]]:
+        """Route termination signals to an orderly shutdown; return what to restore."""
+        loop = asyncio.get_running_loop()
+        watched: list[tuple[int, object]] = []
+        for signum in EXIT_SIGNALS:
+            try:
+                previous = signal.getsignal(signum)
+                if previous is signal.SIG_IGN:
+                    # Deliberately ignored by the caller (nohup, for example).
+                    continue
+                try:
+                    loop.add_signal_handler(signum, self.terminate, signum)
+                except NotImplementedError:
+                    # Windows event loops: the handler runs in the main thread.
+                    signal.signal(
+                        signum,
+                        lambda number, frame: loop.call_soon_threadsafe(self.terminate, number),
+                    )
+            except (ValueError, RuntimeError, OSError):
+                # Signal handlers exist only in the main thread of the main interpreter.
+                continue
+            watched.append((signum, previous))
+        return watched
+
+    def restore_exit_signals(self, watched: list[tuple[int, object]]) -> None:
+        loop = asyncio.get_running_loop()
+        for signum, previous in watched:
+            try:
+                loop.remove_signal_handler(signum)
+            except NotImplementedError:
+                pass
+            if previous is not None:
+                signal.signal(signum, previous)
+
     async def handle_result(self, result: CommandResult | None) -> bool:
         if result is None:
             return False
         if result.exit_requested:
             if not result.ok:
                 self.return_code = 1
-            self.app.exit(result=self.return_code)
+            self.exit_app()
             return True
         if result.shell_requested:
             await self.invoke_shell(result.shell_command)
@@ -390,6 +442,8 @@ class _Terminal:
             self.shell_task.cancel()
 
     def start(self) -> None:
+        if self.exit_signal is not None:
+            self.exit_app()
         try:
             self.shell_executable = resolve_shell(self.shell)
             self.session.shell = self.shell_executable
@@ -417,6 +471,8 @@ class _Terminal:
             self.changed,
         )
         failures: list[BaseException] = []
+        # Watched until release has finished: a repeated signal must not cut it short.
+        watched = self.watch_exit_signals()
         try:
             try:
                 result = await self.app.run_async(pre_run=self.start)
@@ -466,12 +522,18 @@ class _Terminal:
         finally:
             self.cancel_rx_timer()
             session.notify, session.on_rx, session.on_change = previous
+            self.restore_exit_signals(watched)
+        if self.exit_signal is not None:
+            # A closed terminal makes every remaining write fail; that is not a new error.
+            failures = [failure for failure in failures if not isinstance(failure, OSError)]
         if failures:
             failure = failures[0]
             for extra in failures[1:]:
                 if extra is not failure:
                     failure.add_note(f"Additional terminal cleanup failure: {extra!r}")
             raise failure
+        if self.exit_signal is not None:
+            return 128 + self.exit_signal
         return self.return_code
 
 

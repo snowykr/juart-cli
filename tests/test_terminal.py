@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import signal
 from contextlib import asynccontextmanager
 
 import pytest
@@ -754,6 +755,139 @@ async def test_final_diagnostic_flush_failure_releases_resources_and_restores_ho
             await asyncio.gather(task, return_exceptions=True)
             await session.shutdown()
             await logger.stop()
+
+
+EXIT_SIGNALS = [
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("signum", EXIT_SIGNALS)
+async def test_termination_signal_takes_the_quit_path_and_reports_the_signal(
+    monkeypatch, tmp_path, signum, fallback
+):
+    if fallback:
+        # Windows event loops have no add_signal_handler/remove_signal_handler.
+        loop = asyncio.get_running_loop()
+        for name in ("add_signal_handler", "remove_signal_handler"):
+
+            def unavailable(number, *args, supported=getattr(loop, name)):
+                if number in EXIT_SIGNALS:
+                    raise NotImplementedError
+                return supported(number, *args)
+
+            monkeypatch.setattr(loop, name, unavailable)
+    original = signal.getsignal(signum)
+    transport = MemoryTransport()
+    logger = JsonLogger()
+    await logger.start(tmp_path / "terminated.jsonl")
+    session = Session(transport, logger=logger)
+    output = RecordingOutput()
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(run_terminal(session, input=pipe, output=output))
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            pipe.send_text(":buffer\rabc")
+            await eventually(lambda: session.buffer == "abc")
+            # Never raise a signal that would end the test run itself.
+            assert signal.getsignal(signum) not in (signal.SIG_DFL, original)
+            signal.raise_signal(signum)
+            assert await asyncio.wait_for(task, 3) == 128 + signum
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+            await logger.stop()
+    assert signal.getsignal(signum) is original
+    assert session.closed and session.state == "DISCONNECTED"
+    assert transport.close_calls == 1 and not transport.connected
+    assert not logger.active and logger._process is None
+    assert "Discarded 3 pending byte(s)." in output.text
+
+
+async def test_ignored_termination_signal_stays_ignored():
+    signum = EXIT_SIGNALS[0]
+    original = signal.signal(signum, signal.SIG_IGN)
+    try:
+        async with running() as (ui, pipe, transport, output):
+            assert signal.getsignal(signum) is signal.SIG_IGN
+            signal.raise_signal(signum)
+            await asyncio.sleep(0.02)
+            assert ui.exit_signal is None and not ui.app.is_done
+        assert signal.getsignal(signum) is signal.SIG_IGN
+    finally:
+        signal.signal(signum, original)
+
+
+async def test_repeated_termination_signal_does_not_interrupt_release():
+    signum = EXIT_SIGNALS[0]
+    transport = MemoryTransport()
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+    original_close = transport.close
+
+    async def slow_close():
+        closing.set()
+        await finish.wait()
+        await original_close()
+
+    transport.close = slow_close
+    session = Session(transport)
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_terminal(session, input=pipe, output=RecordingOutput(), auto_connect=True)
+        )
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            assert signal.getsignal(signum) is not signal.SIG_DFL
+            signal.raise_signal(signum)
+            await asyncio.wait_for(closing.wait(), 3)
+            signal.raise_signal(signum)
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            finish.set()
+            assert await asyncio.wait_for(task, 3) == 128 + signum
+        finally:
+            finish.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+    assert transport.close_calls == 1 and not transport.connected
+
+
+async def test_signal_exit_tolerates_a_closed_terminal(monkeypatch):
+    class ClosedOutput(RecordingOutput):
+        closed = False
+
+        def flush(self):
+            if self.closed:
+                raise OSError(5, "Input/output error")
+            super().flush()
+
+    signum = EXIT_SIGNALS[0]
+    transport = MemoryTransport()
+    session = Session(transport)
+    output = ClosedOutput()
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_terminal(session, input=pipe, output=output, auto_connect=True)
+        )
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            assert signal.getsignal(signum) is not signal.SIG_DFL
+            output.closed = True
+            signal.raise_signal(signum)
+            assert await asyncio.wait_for(task, 3) == 128 + signum
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+    assert session.closed and session.state == "DISCONNECTED"
+    assert transport.close_calls == 1 and not transport.connected
 
 
 async def test_interrupt_still_queued_when_the_shell_exits_does_not_quit(monkeypatch):

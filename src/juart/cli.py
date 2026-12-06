@@ -2,8 +2,10 @@
 
 import argparse
 import asyncio
+import os
 import platform
 import shutil
+import signal
 import sys
 from pathlib import Path
 
@@ -145,10 +147,27 @@ async def run(args: argparse.Namespace) -> int:
     return await run_terminal(session, shell=args.shell)
 
 
+def _discard_output_after_hangup() -> None:
+    # Text still buffered for the closed terminal can never be written. Without
+    # this, the interpreter's exit-time flush fails and replaces the exit status.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            descriptor = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(descriptor, stream.fileno())
+            finally:
+                os.close(descriptor)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        return asyncio.run(run(args))
+        status = asyncio.run(run(args))
+        if hasattr(signal, "SIGHUP") and status == 128 + signal.SIGHUP:
+            _discard_output_after_hangup()
+        return status
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError) as exc:
