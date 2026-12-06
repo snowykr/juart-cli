@@ -225,6 +225,86 @@ def test_long_script_error_stack_is_truncated(tmp_path, capfd):
     assert err.endswith("\n    ... (stack truncated)\n") and len(err) < 4100
 
 
+def test_quartus_stp_script_preamble_runs(tmp_path, capfd):
+    words = pattern(8, 16, 7)
+    script = tmp_path / "custom.tcl"
+    script.write_text(
+        "package require ::quartus::insystem_memory_edit\n"
+        'puts "package [package require ::quartus::insystem_memory_edit 1.0]"\n'
+        "lassign $argv name filename\n"
+        "set cable [lindex [get_hardware_names] 0]\n"
+        "set device [lindex [get_device_names -hardware_name $cable] 0]\n"
+        'post_message "reading $name"\n'
+        "post_message -type info {plain info}\n"
+        "post_message -type extra_info {extra info}\n"
+        "post_message -type warning {a warning}\n"
+        "post_message {a critical warning} -type critical_warning\n"
+        "post_message -type error {an error}\n"
+        "begin_memory_edit -hardware_name $cable -device_name $device\n"
+        "puts [read_content_from_memory -instance_index 0 -start_address 0 -word_count 1 "
+        "-content_in_hex]\n"
+        "end_memory_edit\n"
+        # A script that branches on the Quartus version sees that this is not Quartus.
+        'puts "quartus [info exists quartus(version)] [info exists ::quartus]"\n'
+    )
+    node = SimMemory("AB", 8, 16, words=words)
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 0
+    captured = capfd.readouterr()
+    assert captured.out.splitlines() == [
+        "package 1.0",
+        "reading AB",
+        "plain info",
+        "extra info",
+        "a warning",
+        "a critical warning",
+        f"{words[0]:02X}",
+        "quartus 0 0",
+    ]
+    assert captured.err == "an error\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        (
+            "package require ::quartus::jtag",
+            "package ::quartus::jtag is not available in juart's macOS memory tool",
+        ),
+        (
+            "package require ::quartus::insystem_memory_edit 2.0",
+            'version conflict for package "::quartus::insystem_memory_edit": have 1.0, need 2.0',
+        ),
+        ("package require juart_no_such_package", "can't find package juart_no_such_package"),
+        ("post_message", "post_message: expected ?-type"),
+        ("post_message one two", "post_message: expected ?-type"),
+        ("post_message -type fatal text", "post_message: expected ?-type"),
+    ],
+)
+def test_unsupported_quartus_tcl_is_a_clear_script_error(tmp_path, capfd, command, message):
+    node = SimMemory("AB", 8, 16)
+    script = custom(tmp_path, command + "\nputs unreachable\n")
+    assert Hardware(node).run(script, "AB", "x.mif", CABLE, "1") == 3
+    captured = capfd.readouterr()
+    assert captured.err.startswith(f"juart memory script error: {message}")
+    assert f'(file "{script}" line 4)' in captured.err
+    assert "unreachable" not in captured.out and not data_scans(node)
+
+
+def test_ordinary_tcl_packages_still_load(tmp_path, capfd):
+    package = tmp_path / "packages" / "juart_sample"
+    package.mkdir(parents=True)
+    (package / "pkgIndex.tcl").write_text(
+        "package ifneeded juart_sample 1.2 {package provide juart_sample 1.2}\n"
+    )
+    script = custom(
+        tmp_path,
+        f"lappend auto_path {{{package.parent.as_posix()}}}\n"
+        'puts "sample [package require juart_sample]"\n',
+    )
+    assert Hardware(SimMemory("AB", 8, 16)).run(script, "AB", "x.mif", CABLE, "1") == 0
+    assert capfd.readouterr().out.splitlines()[-1] == "sample 1.2"
+
+
 def test_custom_script_content_strings_follow_quartus_order(tmp_path, capfd):
     node = SimMemory("mem0", 8, 1024)
     body = (
