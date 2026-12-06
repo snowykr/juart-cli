@@ -36,8 +36,6 @@ class MemoryRequest:
     script: Path
     executable: Path
     installation: Installation | None
-    # POSIX permission bits for a published memget dump; None leaves the file as created.
-    mode: int | None = None
 
 
 async def _reap(process: asyncio.subprocess.Process) -> None:
@@ -202,13 +200,12 @@ class QuartusMemory:
             with _GUARD.open("rb"):
                 pass
             input_filename = path
-            mode = None
             if operation == "memeset":
                 input_filename = self._snapshot_input(path)
             else:
-                mode = self._probe_destination(path.parent)
+                self._probe_destination(path.parent)
             request = MemoryRequest(
-                operation, instance, path, input_filename, script, executable, installation, mode
+                operation, instance, path, input_filename, script, executable, installation
             )
         except BaseException as exc:
             self._clean_snapshot()
@@ -220,13 +217,11 @@ class QuartusMemory:
         self._prepared = request
         return request
 
-    def _probe_destination(self, directory: Path) -> int | None:
+    def _probe_destination(self, directory: Path) -> None:
         """Prove before the hardware read that a dump can be published in ``directory``.
 
         Publication hard-links a temporary file to the destination name inside this
-        directory, so the probe links two private names there and removes both. The
-        probe file is created as a tool would create its output, so its mode is the
-        umask default that the published dump is given; the umask itself is never changed.
+        directory, so the probe links two private names there and removes both.
         """
         source = directory / f".juart-memory-{os.urandom(8).hex()}.probe"
         link = source.with_suffix(".probe-link")
@@ -238,7 +233,7 @@ class QuartusMemory:
                 | os.O_EXCL
                 | getattr(os, "O_BINARY", 0)
                 | getattr(os, "O_NOFOLLOW", 0),
-                0o666,
+                0o600,
             )
         except OSError as exc:
             raise ValueError(
@@ -271,7 +266,6 @@ class QuartusMemory:
                         path.unlink()
                     except FileNotFoundError:
                         pass
-        return None if os.name == "nt" else current.st_mode & 0o777
 
     def _snapshot_input(self, path: Path) -> Path:
         # Open once, then validate the opened object rather than a prior pathname lookup.
@@ -468,8 +462,7 @@ class QuartusMemory:
             code="memory",
         )
 
-    def _publish_output(self, destination: Path, mode: int | None = None) -> str | None:
-        """Publish the dump; return a notice when it keeps the private mode."""
+    def _publish_output(self, destination: Path) -> None:
         assert self._temporary is not None
         if not self._matches_file(self._temporary, self._temporary_identity):
             raise TransportError("Memory output temporary file was replaced.", code="memory")
@@ -530,20 +523,8 @@ class QuartusMemory:
                         raise TransportError(
                             "Memory output publication was replaced.", code="memory"
                         )
-                    if mode is not None:
-                        # The staging file stays private until it is published under its
-                        # final name: a failed publication never exposes the dump. The
-                        # mode is applied through the descriptor that wrote the content.
-                        try:
-                            os.fchmod(output.fileno(), mode)
-                        except OSError as exc:
-                            return (
-                                f"Memory dump {destination} is readable by its owner only; "
-                                f"its permissions could not be changed: {exc}"
-                            )
             finally:
                 self._clean_publication()
-        return None
 
     async def run(
         self, request: MemoryRequest, target: Target, notify: Callable[[str], None]
@@ -606,13 +587,11 @@ class QuartusMemory:
                 self._reader = None
             if request.operation == "memget":
                 try:
-                    notice = self._publish_output(request.filename, request.mode)
+                    self._publish_output(request.filename)
                 except OSError as exc:
                     raise TransportError(
                         f"Cannot publish memory dump to {request.filename}: {exc}", code="memory"
                     ) from exc
-                if notice is not None:
-                    notify(notice)
         except BaseException as exc:
             cleanup = asyncio.create_task(self._release())
             cancelled = await _finish(cleanup)
