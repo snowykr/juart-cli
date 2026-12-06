@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from juart import _memfile
-from juart._memory_owner import LeasedToolOwner, MemoryOwner, reconcile, signal_isolation
+from juart._memory_owner import LeasedToolOwner, MemoryOwner, reconcile
 from juart._private_temp import private_temporary_directory
 from juart.backends.base import Target, TransportError
 from juart.backends.quartus import Installation, _environment, _installation
@@ -655,9 +655,13 @@ def _embedded_tcl_available() -> bool:
                 stderr=subprocess.DEVNULL,
                 timeout=10,
                 check=False,
-                # A probe ended by a terminal signal would be cached as "no Tcl".
-                **signal_isolation(),
             )
+            if result.returncode < 0:
+                # Ended by a signal, such as one sent to the terminal's process
+                # group. That says nothing about Tcl: the next command probes again.
+                # The probe stays in that group so a signal that ends juart does
+                # not wait for it.
+                return False
             _TCL_PROBE = result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             _TCL_PROBE = False

@@ -4,7 +4,6 @@ import os
 import shutil
 import stat
 import subprocess
-import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
@@ -1773,7 +1772,7 @@ def test_tcl_guard_instance_listing_is_bounded_printable_ascii(tmp_path):
     assert result.stderr.isascii()
 
 
-def test_tcl_probe_runs_outside_the_terminal_signal_group(monkeypatch):
+def test_tcl_probe_stays_in_the_terminal_signal_group(monkeypatch):
     calls = []
 
     def run(argv, **kwargs):
@@ -1785,30 +1784,20 @@ def test_tcl_probe_runs_outside_the_terminal_signal_group(monkeypatch):
     assert memory._embedded_tcl_available()
     ((argv, kwargs),) = calls
     assert argv[1:4] == ["-I", "-S", "-c"]
-    # An interrupted probe would be remembered as "no Tcl" for the whole session.
-    if sys.platform == "win32":
-        assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        assert kwargs["start_new_session"] is True
+    # The probe runs while the event loop waits for it: a signal that ends juart
+    # must end the probe as well, not wait for its timeout.
+    assert "start_new_session" not in kwargs and "creationflags" not in kwargs
     assert "preexec_fn" not in kwargs
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
-def test_tcl_probe_process_is_in_its_own_session(monkeypatch):
-    sessions = []
-    real_run = subprocess.run
-
-    def run(argv, **kwargs):
-        # The same spawn arguments, with a command that reports where it runs.
-        report = "import os; print(os.getsid(0), os.getpgrp())"
-        result = real_run(
-            [*argv[:-1], report], **{**kwargs, "stdout": subprocess.PIPE, "text": True}
-        )
-        sessions.extend(int(value) for value in result.stdout.split())
-        return result
-
+def test_tcl_probe_ended_by_a_signal_is_not_remembered(monkeypatch):
+    results = iter([-2, 0])
     monkeypatch.setattr(memory, "_TCL_PROBE", None)
-    monkeypatch.setattr(memory.subprocess, "run", run)
-    assert memory._embedded_tcl_available()
-    session, group = sessions
-    assert session != os.getsid(0) and group != os.getpgrp()
+    monkeypatch.setattr(
+        memory.subprocess, "run", lambda argv, **kwargs: SimpleNamespace(returncode=next(results))
+    )
+    # A terminal signal says nothing about Tcl; the next command probes again.
+    assert memory._embedded_tcl_available() is False
+    assert memory._TCL_PROBE is None
+    assert memory._embedded_tcl_available() is True
+    assert memory._TCL_PROBE is True
