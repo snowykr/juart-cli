@@ -340,6 +340,9 @@ class _Terminal:
                     self.shell_task = asyncio.current_task()
                     try:
                         status = await run_shell(command, self.shell_executable)
+                        # The Ctrl+C that ended the child signalled juart too. Handle
+                        # that queued signal while the context still says SHELL.
+                        await asyncio.sleep(0)
                     finally:
                         self.shell_task = None
             self.notify(f"Shell exited with status {status}.")

@@ -754,3 +754,21 @@ async def test_final_diagnostic_flush_failure_releases_resources_and_restores_ho
             await asyncio.gather(task, return_exceptions=True)
             await session.shutdown()
             await logger.stop()
+
+
+async def test_interrupt_still_queued_when_the_shell_exits_does_not_quit(monkeypatch):
+    monkeypatch.setattr(terminal, "resolve_shell", lambda explicit=None: "/test/sh")
+
+    async def shell_runner(command, executable):
+        # The terminal signals the child and juart together. Under load the
+        # child's exit can be observed while juart's own signal is still queued.
+        asyncio.get_running_loop().call_soon(get_app().key_processor.send_sigint)
+        return 130
+
+    monkeypatch.setattr(terminal, "run_shell", shell_runner)
+    async with running() as (ui, pipe, transport, output):
+        pipe.send_text(":! interrupted\r")
+        await eventually(lambda: "Shell exited with status 130." in output.text)
+        await asyncio.sleep(0.02)
+        assert not ui.session.closed and not ui.app.is_done
+        assert ui.session.context == "TRANSMIT"
