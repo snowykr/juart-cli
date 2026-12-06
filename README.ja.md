@@ -31,6 +31,8 @@ uv tool install git+https://github.com/snowykr/juart-cli
 
 macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入ります。それまではリポジトリからインストールしてください。同じ `git+https` コマンドは Windows と Linux でも使えます。
 
+Homebrew 以外の場所にある `libftdi` と `libusb` を使う場合は、`JUART_LIBFTDI` と `JUART_LIBUSB` に 2 つのライブラリファイルの絶対パスを設定します。
+
 ## はじめてのセッション
 
 先に、JTAG UART を含むデザインをボードに書き込んでおきます。受信したバイトをそのまま返すデザインを、後述の「同梱サンプル」で用意しています。
@@ -38,7 +40,7 @@ macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入�
 Windows（PowerShell）:
 
 ```powershell
-# Quartus のインストール先を juart に伝える
+# Quartus のツールに PATH が通っていない場合だけ必要
 $env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
 juart --list-cables
 juart
@@ -47,7 +49,7 @@ juart
 Linux:
 
 ```bash
-# Quartus のインストール先を juart に伝える
+# Quartus のツールに PATH が通っていない場合だけ必要
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 juart --list-cables
 juart
@@ -60,7 +62,9 @@ juart --list-cables
 juart
 ```
 
-`--list-cables` はケーブルの識別子を 1 行に 1 つずつ表示します。ケーブル、FPGA、JTAG UART がそれぞれ 1 つだけなら、`juart` は起動と同時に接続し、ステータス行が `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]` になります。複数ある場合は `--cable`、`--device`、`--instance` でターゲットを指定します。
+Windows と Linux では、`juart` は `PATH` 上の `jtagconfig` または `quartus_stp` から Quartus を見つけます。`QUARTUS_ROOTDIR` や `--quartus-root` でインストール先を直接指定することもでき、その場合は指定が優先されます。
+
+`--list-cables` はケーブルの識別子を 1 行に 1 つずつ表示します。`juart` は起動すると、まず `[juart] Type : to enter a command - :h shows help, :q quits.` と表示します。ケーブル、FPGA、JTAG UART がそれぞれ 1 つだけならすぐに接続し、`[juart] Connected: cable <cable>, device 1, instance 0.` と表示して、ステータス行が `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]` になります。複数ある場合は、見つかったケーブルや JTAG UART の一覧が表示されるので、`--cable`、`--device`、`--instance` でターゲットを指定します。
 
 | 入力 | 結果 |
 | --- | --- |
@@ -79,16 +83,16 @@ juart
 | `:d` / `:disconnect` | JTAG UART を解放します。`juart` は開いたままで、未送信の入力も残ります。 |
 | `:r` / `:reconnect` | 切断してから接続し直します。 |
 | `:s` / `:status` | 接続状態、モード、未送信バイト数、表示形式、ログ、シェル、直近のエラーを表示します。 |
-| `:i` / `:info` | ドライバ、ケーブル、デバイス、インスタンス、ワーカーの情報を表示します。 |
+| `:i` / `:info` | ドライバ、ケーブル、デバイス、インスタンス、状態、ドライバの詳細を、1 行に `key: value` を 1 つずつ表示します。 |
 | `:h` / `:help` | コマンドとキー操作の一覧を表示します。 |
 | `:q` / `:quit` | 切断して終了します。`Ctrl+C` も同じ動作で、メモリコマンドの実行中はそのコマンドを中止します。 |
 | `:direct` | キーを押すたびにすぐ送信します（起動時のモード）。`Enter` は `0x0D`、`Tab` は `0x09`、`Backspace` は `0x08`、`Ctrl+D` は `0x04` を送ります。 |
 | `:buffer` | 最大 4096 バイトの 1 行を編集します。`Enter` は編集したバイトだけを送り、CR や LF は付けません。 |
 | `:hex <pairs>` | 2 桁の 16 進数で書いた 1〜4096 バイトを送信します。例: `:hex 61 62 0d` |
 | `:view text\|hex` | 受信バイトをテキストで表示するか、16 進数で表示するかを切り替えます。 |
-| `:mset <instance> <file>` / `:memeset` | `.mif` または `.hex` ファイルをメモリインスタンスに書き込みます。 |
+| `:mset <instance> <file>` / `:memset` | `.mif` または `.hex` ファイルをメモリインスタンスに書き込みます。`:memeset` も使えます。 |
 | `:mget <instance> <file>` / `:memget` | メモリインスタンスを新しい `.mif` または `.hex` ファイルに読み出します。 |
-| `:log start <path>`, `:log stop` | セッションを新しい JSONL ファイルに記録します。 |
+| `:log start <path>`, `:log stop` | セッションを新しい JSONL ファイルに記録します。`:log stop` で記録を止めます。 |
 | `:! [command]` | 切断中にシェルコマンドを実行するか、シェルを開きます。 |
 | `::` | `:` そのものを送信します（`buffer` モードでは挿入します）。 |
 
@@ -99,7 +103,7 @@ juart
 :mset DMEM update.mif
 ```
 
-`DMEM` は、同梱の `echo_memory` デザインが持つ 256 ワード・32 ビットのメモリインスタンスです。`:mget` はインスタンスを新しいファイルに読み出し、既存のファイルは指定できません。`:mset` はファイルをインスタンスに書き込みます。転送の間、`juart` は JTAG UART を解放し、終わると接続し直します。Windows と Linux では Quartus の `quartus_stp` が転送し、macOS ではドライバ自身が転送します。メモリコマンドは、ケーブルが 1 本で、そこに FPGA が 1 個つながっている構成で使えます。ファイルの規則と上限は[ユーザーガイド](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md)の 5.4 節にあります。
+`DMEM` は、同梱の `echo_memory` デザインが持つ 256 ワード・32 ビットのメモリインスタンスです。`:mget` はインスタンスを新しいファイルに読み出し、既存のファイルは指定できません。`:mset` はファイルをインスタンスに書き込みます。転送の間、`juart` は JTAG UART を解放し、終わると接続し直します。Windows と Linux では Quartus の `quartus_stp` が転送し、macOS ではドライバ自身が転送します。メモリコマンドはセッションのケーブルを使い、FPGA はそのケーブルのチェーンにある唯一のデバイスでなければなりません。ケーブルが決まっていないセッションでは、つながっているケーブルがちょうど 1 本である必要があります。1 回の転送にかけられる時間は 120 秒までで、`--memory-timeout` で変更できます。ファイルの規則と上限は[ユーザーガイド](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md)の 5.4 節にあります。
 
 ## シェル連携とログ
 
@@ -116,7 +120,7 @@ juart
 :log stop
 ```
 
-ログには、送信バイト、受信バイト、接続状態の変化が 1 行 1 件の JSON レコードとして残ります。`:log start` は新しいファイルを作成し、既存のファイルは指定できません。
+ログには、送信バイト、受信バイト、接続状態の変化が 1 行 1 件の JSON レコードとして残ります。`:log start` は新しいファイルを作成して `Logging to <absolute path>.` と表示します。既存のファイルは指定できません。
 
 ## 同梱サンプル
 
@@ -138,18 +142,22 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--list-cables` | ドライバが見つけたケーブルを 1 行に 1 つずつ表示して終了します。 |
 | `--list-drivers` | 各ドライバに必要なファイルがあるかどうかを表示して終了します。 |
 | `--cable CABLE` | ケーブルの識別子。`--list-cables` の表示どおりに指定します。 |
-| `--device DEVICE` | JTAG チェーン内での FPGA の位置。1 から数えます。 |
-| `--instance INSTANCE` | JTAG UART のインスタンス番号。0〜255。 |
+| `--device DEVICE` | JTAG チェーン内での FPGA の位置。1 から数えます。既定では、JTAG UART を持つ唯一のデバイスが選ばれます。 |
+| `--instance INSTANCE` | JTAG UART のインスタンス番号。0〜255。既定では、唯一のインスタンスが選ばれます。 |
 | `--driver {auto,quartus,macos}` | ドライバ。既定の `auto` は、macOS では `macos`、Windows と Linux では `quartus` を選びます。 |
-| `--quartus-root QUARTUS_ROOT` | Windows と Linux での Quartus のインストール先。`QUARTUS_ROOTDIR` より優先されます。 |
-| `--shell SHELL` | `:!` で使うシェル。既定は Windows では `COMSPEC`、それ以外では `SHELL` です。 |
+| `--quartus-root QUARTUS_ROOT` | Windows と Linux での Quartus のインストール先。`QUARTUS_ROOTDIR` より優先されます。どちらも指定がなければ、`PATH` 上の `jtagconfig` または `quartus_stp` からインストール先を見つけます。 |
+| `--shell SHELL` | `:!` で使うシェル。既定は Windows では `COMSPEC`、それ以外では `SHELL` です。Windows では `cmd`、PowerShell、POSIX シェルを、macOS と Linux では任意のシェルを指定できます。 |
 | `--hdl-dir HDL_DIR` | 自作の `memset.tcl` と `memget.tcl` を置いたディレクトリ。既定は同梱のスクリプトです。 |
+| `--connect-timeout SECONDS` | 接続と `--list-cables` の制限時間。0.1〜60。既定は 3 です。 |
+| `--write-timeout SECONDS` | 送信が進まない状態を待つ時間。これを過ぎると送信は失敗し、UART は切断されます。0.1〜60。既定は 2 です。 |
+| `--memory-timeout SECONDS` | `:mset` または `:mget` 1 回の制限時間。0.1〜3600。既定は 120 です。 |
 | `--copy-examples DIRECTORY` | 同梱のスクリプトと FPGA ソースを新しいディレクトリにコピーして終了します。 |
 | `--version`, `--help` | バージョンまたはオプション一覧を表示して終了します。 |
 
 ## ドキュメント
 
 - ユーザーガイド: [English](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) | [日本語](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md) | [한국어](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md)
+- リリースごとの変更点: [CHANGELOG.md](https://github.com/snowykr/juart-cli/blob/main/CHANGELOG.md)
 - メンテナー向けのリリース手順: [RELEASING.md](https://github.com/snowykr/juart-cli/blob/main/RELEASING.md)
 
 ## 開発

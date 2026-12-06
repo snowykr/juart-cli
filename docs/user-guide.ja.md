@@ -39,7 +39,7 @@ brew install libftdi libusb
 uv tool install git+https://github.com/snowykr/juart-cli
 ```
 
-macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入ります。それまではリポジトリからインストールしてください。同じ `git+https` コマンドは Windows と Linux でも使えます。
+macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入ります。それまではリポジトリからインストールしてください。同じ `git+https` コマンドは Windows と Linux でも使えます。Homebrew 以外の場所にある `libftdi` と `libusb` を使う方法は §2.1 にあります。
 
 ソースのチェックアウトから実行する方法は §8.1 にあります。
 
@@ -47,7 +47,7 @@ macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入�
 
 `:mset` と `:mget` は、`memset.tcl` と `memget.tcl` という 2 つの Tcl スクリプトを実行します。どちらもパッケージに同梱されており、`--hdl-dir` で別のディレクトリを指定しないかぎり、`juart` は同梱のものを使います。
 
-**Windows と Linux** では、`--quartus-root` または `QUARTUS_ROOTDIR` が指す Quartus の `quartus_stp` がスクリプトを実行します。
+**Windows と Linux** では、`juart` が使う Quartus（§2.1）の `quartus_stp` がスクリプトを実行します。
 
 **macOS** では `juart` の中でスクリプトを実行し、Python が tkinter 経由で提供する Tcl インタプリタを使います。uv が管理する Python には Tcl が入っています。Homebrew の Python では、対応する `python-tk` フォーミュラを入れると使えるようになります。次のコマンドは `PATH` 上の `python3` を調べます。`juart` は、メモリコマンドを始めるたびに自身の Python を調べます。
 
@@ -55,7 +55,7 @@ macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入�
 python3 -c "import tkinter; tkinter.Tcl()"
 ```
 
-Tcl のない Python では、UART を解放する前にメモリコマンドが止まり、`Memory preflight failed: this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python` と表示されます。`uv tool install --managed-python` でインストールすると、uv が管理する Python が選ばれます。
+Tcl のない Python では、UART を解放する前にメモリコマンドが止まり、`Memory preflight failed: Cannot prepare memory operation: this Python has no Tcl (tkinter) for memory scripts; run juart with a Python that includes tkinter, such as a uv-managed Python` と表示されます。`uv tool install --managed-python` でインストールすると、uv が管理する Python が選ばれます。
 
 自作のスクリプトを使うときは、そのディレクトリを渡します。ネイティブ Windows の Python には Windows 形式のパスを指定します。
 
@@ -75,9 +75,11 @@ macOS と Linux では POSIX 形式のパスを指定します。
 juart --hdl-dir ~/my-scripts
 ```
 
-macOS のスクリプトから呼び出せる Quartus のインシステムメモリコマンドは、`get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file` です。それぞれ `-timeout` オプションも使えます。`qexit -success` と `qexit -error` も使え、終了ステータスは `quartus_stp` と同じ 0 と 3 です。それ以外の Quartus Tcl パッケージやコマンドは macOS にはありません。
+macOS のスクリプトから呼び出せる Quartus のインシステムメモリコマンドは、`get_hardware_names`、`get_device_names`、`get_editable_mem_instances`、`begin_memory_edit`、`end_memory_edit`、`read_content_from_memory`、`write_content_to_memory`、`save_content_from_memory_to_file`、`update_content_to_memory_from_file` です。それぞれ `-timeout` オプションも使えます。`qexit -success` と `qexit -error` も使え、終了ステータスは `quartus_stp` と同じ 0 と 3 です。`package require ::quartus::insystem_memory_edit` は成功し、`post_message` はメッセージを表示します。それ以外の Quartus Tcl パッケージやコマンド、`quartus(version)` などの変数は macOS にはありません。スクリプトは Python に付属する Tcl（Tcl 8.6 または 9.0）で動き、ケーブル名は `--list-cables` が表示する形式になります。
 
 macOS の `begin_memory_edit` は、そのデバイスに対する直近の `get_editable_mem_instances` の結果と異なるインスタンス一覧を受け付けません。データを扱う各コマンドは、転送の直前に対象メモリノードの情報を読み直し、インスタンスが変わっていれば中止します。メモリコマンドの実行中は、FPGA のコンフィグレーションを変えないでください。
+
+どのプラットフォームでも、`juart` はガードを通してスクリプトを起動します。ガードは最初に、ケーブル、デバイス、メモリインスタンスを確認します（§5.4）。スクリプトの中では、`get_hardware_names`、`get_device_names`、`get_editable_mem_instances` は確認済みのケーブル、デバイス、インスタンスだけを返します。`-hardware_name` と `-device_name` はどちらを先に書いてもかまいません。ガードがコマンドを拒否すると、`juart memory guard:` で始まる 1 行が表示されます。スクリプトがエラーを起こすと、`juart memory script error:` に続けて、ファイル名と行番号の入った Tcl のスタックが表示されます。
 
 スクリプトは信頼して実行するコードです。`juart` を実行したユーザーの権限で動き、ほかのツールを起動することもできます。中身を確認したスクリプトを使ってください。
 
@@ -121,14 +123,14 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 `--list-drivers` は、ドライバごとに 1 行ずつ、名前、`available` または `unavailable`、詳細をタブ区切りで表示します。確認するのはファイルの有無だけです。`--list-cables` は、選択したドライバでつながっているケーブルを調べ、識別子を 1 行に 1 つずつ表示します。
 
 ```powershell
-# PowerShell (Windows)
+# PowerShell (Windows)。1 行目は、Quartus のツールに PATH が通っていない場合だけ必要
 $env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
 juart --list-drivers
 juart --list-cables
 ```
 
 ```bash
-# Bash (Linux)
+# Bash (Linux)。1 行目は、Quartus のツールに PATH が通っていない場合だけ必要
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 juart --list-drivers
 juart --list-cables
@@ -141,23 +143,31 @@ juart --list-drivers
 juart --list-cables
 ```
 
-Windows と Linux では、`bin64` または `linux64` を含むディレクトリを `QUARTUS_ROOTDIR` に設定するか、`--quartus-root` で渡します。macOS では `--quartus-root` はエラーになり、`QUARTUS_ROOTDIR` は無視されます。
+Windows と Linux では、`juart` は次の順に調べ、最初に当てはまったものを Quartus のインストール先として使います。
 
-macOS ドライバが読み込むのは、次の 2 つのファイルだけです。
+1. `--quartus-root`
+2. `QUARTUS_ROOTDIR`
+3. `PATH` 上で最初に見つかった `jtagconfig` または `quartus_stp` を含むインストール先
+
+インストール先とは、`bin64`（Windows）または `linux64`（Linux）を含むディレクトリです。その 1 つ上のディレクトリを指定してもかまいません。その場合、`juart` は中の `quartus` または `qprogrammer` サブディレクトリを使います。インストール先が見つからないときは、`Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory; no Quartus installation was found through jtagconfig or quartus_stp on PATH.` と表示されます。macOS では `--quartus-root` はエラーになり、`QUARTUS_ROOTDIR` は無視されます。
+
+macOS ドライバは 2 つのライブラリを読み込みます。既定のパスは次のとおりです。
 
 | Python のアーキテクチャ | libftdi1 | libusb |
 | --- | --- | --- |
 | arm64 | `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` | `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` |
 | x86_64 | `/usr/local/opt/libftdi/lib/libftdi1.dylib` | `/usr/local/opt/libusb/lib/libusb-1.0.dylib` |
 
+別の場所にあるライブラリを使う場合は、`JUART_LIBFTDI` と `JUART_LIBUSB` に 2 つのライブラリファイルの絶対パスを設定します。それぞれの変数が既定のパスを 1 つずつ置き換え、値が空の変数は未設定として扱われます。
+
 準備が整った macOS 環境では、次のように表示されます。
 
 ```text
 quartus	unavailable	Quartus requires native Windows x64 or Linux x64 Python and matching libraries.
-macos	available	Homebrew libftdi/libusb files found; architecture, permissions and USB ownership are checked in the worker.
+macos	available	libftdi/libusb files found; architecture, permissions and USB ownership are checked in the worker.
 ```
 
-`available` は、ファイルが存在することを表します。ドライバは、接続するときやケーブルを一覧表示するときに、ライブラリを読み込み、USB の権限を確認します。ケーブルが 1 本もつながっていない場合、`--list-cables` はステータス 1 で終了します。このとき表示されるのは `No JTAG cables detected.` か、Quartus の `jtagconfig` 自身が失敗を報告した場合の `jtagconfig discovery failed: ...` です。
+`available` は、ファイルが存在することを表します。ドライバは、接続するときやケーブルを一覧表示するときに、ライブラリを読み込み、USB の権限を確認します。`--list-cables` には `--connect-timeout` の制限時間が適用されます（§2.4）。ケーブルが 1 本もつながっていない場合、`--list-cables` はステータス 1 で終了し、`No JTAG cables detected.` と表示します。Quartus の `jtagconfig` 自身が失敗を報告した場合は `jtagconfig discovery failed: ...` と表示します。
 
 ### 2.2 起動とターゲットの指定
 
@@ -167,23 +177,25 @@ macos	available	Homebrew libftdi/libusb files found; architecture, permissions a
 juart
 ```
 
-候補が複数あるときは、ターゲットを指定します。
+候補が複数あるとき、`juart` は見つかったものを表示します。たとえば `Several JTAG cables found: <cables>. Select one with --cable.` や `Several JTAG UARTs found: device 1 instance 0, device 1 instance 1. Select one with --device and --instance.` です。この場合はターゲットを指定します。
 
 ```bash
 juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 ```
 
 - `--cable`: 識別子。`--list-cables` の表示どおりに指定します。
-- `--device`: JTAG チェーン内での FPGA の位置。1 から数えます。
-- `--instance`: JTAG UART のインスタンス番号。0〜255。
+- `--device`: JTAG チェーン内での FPGA の位置。1 から数えます。既定では、JTAG UART を持つ唯一のデバイスが選ばれます。
+- `--instance`: JTAG UART のインスタンス番号。0〜255。既定では、唯一のインスタンスが選ばれます。
 
-macOS のケーブル識別子は `usbblaster:<pid>:<bus>:<address>:<serial>` という形式です。順に、4 桁の 16 進数で表した USB プロダクト ID、10 進数の USB バス番号とアドレス、シリアル番号の UTF-8 バイト列を 16 進数にしたものです。ケーブルがシリアル番号を返さない場合、最後の項目は `-` になります。ケーブルを挿し直すとバス番号とアドレスが変わることがあるので、識別子は `--list-cables` を実行し直してコピーしてください。現在のどのケーブルにも一致しない識別子はエラーになります。
+`--device 0` や `--instance 256` のように範囲外の値を指定すると、使い方のエラーになります。`juart` は理由を表示し、ステータス 2 で終了します。Windows と Linux では、`jtagconfig` が別のケーブルについて失敗を報告しても、`--cable` で指定したケーブルへの接続には影響しません。
+
+macOS のケーブル識別子は `usbblaster:<pid>:<bus>:<address>:<serial>` という形式です。順に、4 桁の 16 進数で表した USB プロダクト ID、10 進数の USB バス番号とアドレス、シリアル番号の UTF-8 バイト列を 16 進数にしたものです。ケーブルがシリアル番号を返さない場合、最後の項目は `-` になります。ケーブルを挿し直すとバス番号とアドレスが変わることがあるので、識別子は `--list-cables` を実行し直してコピーしてください。現在のどのケーブルにも一致しない識別子を指定すると、`Cable <identifier> is not connected; run --list-cables and select a current ID.` と表示されます。
 
 ```bash
 juart --cable 'usbblaster:6001:1:2:-' --device 1 --instance 0
 ```
 
-macOS では、TDO に最も近いデバイスがデバイス 1 です。`--instance` には、JTAG UART が実行時に報告するインスタンス番号を指定します。ターゲットのオプションの有無にかかわらず、ドライバは接続前にチェーン全体をスキャンします。受け付けるチェーンの条件は §7.1 にあります。
+macOS では、TDO に最も近いデバイスがデバイス 1 です。`--instance` には、JTAG UART が実行時に報告するインスタンス番号を指定します。`--device` を指定しない場合、ドライバはチェーン内のすべてのデバイスをスキャンして JTAG UART を探します。`--device` を指定した場合は、そのデバイスだけをスキャンします。受け付けるチェーンの条件は §7.1 にあります。
 
 Windows と Linux では、次の Quartus ツールでチェーンとノードを詳しく確認できます。
 
@@ -193,17 +205,33 @@ jtagconfig --debug
 
 ### 2.3 起動時の動作とワーカープロセス
 
-- **起動時にボードがない場合**: `juart` は `Connection failed: ...` と表示し、`disconnected` 状態のまま開き続けます。原因を取り除いてから `:c` で接続します。
-- **ワーカープロセス**: 各ドライバは、ネイティブライブラリを別のワーカープロセスで読み込みます。ターミナル側のプロセスは読み込みません。接続の試行は 3 秒で打ち切られます。
-- **同時に 1 セッション**: OS アカウントごとに 1 つの `juart` プロセスが、ケーブルの検出からワーカーの終了までハードウェアを保持します。2 つ目のセッションには、ハードウェアが使用中であることが表示されます。
+- **最初の表示**: `juart` は `Type : to enter a command - :h shows help, :q quits.` と表示して接続します。接続に成功すると、選ばれたターゲットが `Connected: cable <cable>, device <device>, instance <instance>.` と表示されます。
+- **起動時にボードがない場合**: `juart` は `Connection failed: ...` に続けて原因を表示し、`disconnected` 状態のまま開き続けます。原因を取り除いてから `:c` で接続します。
+- **ワーカープロセス**: 各ドライバは、ネイティブライブラリを別のワーカープロセスで読み込みます。ターミナル側のプロセスは読み込みません。ワーカー、`jtagconfig`、メモリ用のツールは、それぞれ独立したセッション（Windows では独立したプロセスグループ）で動きます。そのため、`Ctrl+C` は `juart` だけに届きます。macOS と Linux では、ターミナルのウィンドウを閉じたときも同じです。`juart` はそれを受けて、ハードウェアを順に解放します。
+- **同時に 1 セッション**: OS アカウントごとに 1 つの `juart` プロセスが、ケーブルの検出からワーカーの終了までハードウェアを保持します。2 つ目のセッションには、ハードウェアが使用中であることが表示されます。その 2 つ目のセッションでも、`:d` と `:q` は通常どおり使えます。
+- **中断したメモリコマンド**: 強制終了されたメモリコマンドが残した記録（§5.4）は、`juart` が最初の接続の前に消します。`--list-cables` も、ケーブルを一覧表示する前に同じことをします。このとき `Recovered an interrupted memory operation; its hardware result is unknown.` と表示されます。
 - **自動再送なし**: タイムアウト、送信の失敗、再接続のあとで、`juart` が自分から送り直すことはありません。そのときの表示は §6.1 で説明します。
-- **終了**: `juart` プロセスが終了すると、macOS のワーカーは約 5 秒以内に終了してケーブルを解放します。
+- **終了シグナル**: `SIGTERM`、`SIGHUP`（ターミナルのウィンドウを閉じたとき）、`SIGBREAK`（Windows の `Ctrl+Break`）を受け取ると、`juart` は `:q` と同じ手順で終了します。JTAG UART を解放し、ログを止め、ターミナルを元の状態に戻します。終了ステータスは 128 にシグナル番号を足した値で、`SIGTERM` なら 143、`SIGHUP` なら 129 です。`nohup` のもとでの `SIGHUP` のように、`juart` の起動時に無視する設定になっているシグナルは、無視されたままです。
+- **強制終了されたとき**: `juart` プロセスが強制終了されると、macOS と Linux の UART ワーカーは約 5 秒以内に自分で終了し、ケーブルを解放します。Windows のワーカーは、入力が閉じた時点で終了します。
+- **macOS でのケーブル出力**: `:d`、`:q`、終了シグナル、メモリコマンドのあとで macOS ドライバがケーブルを閉じるとき、最後に送るコマンドでケーブルの JTAG 出力をオフにします。このコマンドはクロックのエッジを発生させないので、FPGA の JTAG の状態は変わりません。
+
+### 2.4 タイムアウト
+
+| オプション | 制限する対象 | 範囲（秒） | 既定値 | 制限時間に達したとき |
+| --- | --- | --- | --- | --- |
+| `--connect-timeout SECONDS` | 1 回の接続。ケーブルの検出、ドライバの起動、JTAG UART のオープンを合わせた時間です。`--list-cables` にも適用されます。 | 0.1〜60 | 3 | `juart` は `Connection failed: ...` に続けてタイムアウトを示すメッセージを表示し、`disconnected` 状態のまま開き続けます。 |
+| `--write-timeout SECONDS` | 送信が進まない状態を待つ時間。1 バイトでも受け付けられると、計り直します。 | 0.1〜60 | 2 | `juart` は `Send stopped: ...` の行（§6.1）と `Transport failed: ...` を表示し、UART は切断されます。 |
+| `--memory-timeout SECONDS` | `:mset` または `:mget` の 1 回の実行。 | 0.1〜3600 | 120 | 転送が止まり、Windows と Linux では `Memory command failed: Quartus memory operation timed out.`、macOS では `Memory command failed: Memory tool operation timed out.` と表示されます。 |
+
+範囲はどちらのドライバでも同じです。範囲外の値や、数値でない値を指定すると、使い方のエラーになり、ステータス 2 で終了します。
 
 ---
 
 ## 3. ターミナルとシェル
 
-`:!` は、`--shell` で指定したシェルを使います。指定がなければ、Windows では `COMSPEC`、それ以外では `SHELL` を使います。対応しているシェルは `cmd`、`powershell`、`pwsh`、`sh`、`bash`、`zsh`、`dash`、`ksh`、`fish` です。
+`:!` は、`--shell` で指定したシェルを使います。指定がなければ、Windows では `COMSPEC`、それ以外では `SHELL` を使います。`cmd`、`powershell`、`pwsh`、`sh`、`bash`、`zsh`、`dash`、`ksh`、`fish`、`csh`、`tcsh` には、それぞれのシェルのコマンド実行オプションを使ってコマンドを渡します。macOS と Linux では、それ以外のシェルも使えます。`:!` だけならそのシェルが開き、`:! <command>` は `/bin/sh -c` でコマンドを実行します。Windows で使えるのは、`cmd`、PowerShell、上に挙げた POSIX シェルです。
+
+`juart` がシェルを探すのは、`:!` を最初に使ったときです。シェルが見つからない、または使えない場合は `Shell unavailable: ...` と表示され、メッセージには別のシェルを選ぶ方法として `--shell` が示されます。
 
 ### 3.1 ネイティブ Windows（PowerShell、CMD、Git Bash）
 
@@ -235,7 +263,7 @@ juart --shell "$(cygpath -w /bin/bash)"
 juart --shell /bin/zsh
 ```
 
-Python と Homebrew のアーキテクチャをそろえます。arm64 の Python には `/opt/homebrew`、x86_64 の Python には `/usr/local` が対応します。ライブラリが見つからない、またはアーキテクチャが合わない場合は、対応する Homebrew で `libftdi` と `libusb` を入れ直してください。
+Python と Homebrew のアーキテクチャをそろえます。arm64 の Python には `/opt/homebrew`、x86_64 の Python には `/usr/local` が対応します。ライブラリが見つからない、またはアーキテクチャが合わない場合は、対応する Homebrew で `libftdi` と `libusb` を入れ直すか、`JUART_LIBFTDI` と `JUART_LIBUSB` でアーキテクチャの合ったライブラリを指定してください（§2.1）。
 
 ドライバは、Quartus も JTAG サーバーも介さず、USB 経由でケーブルと直接通信します。ケーブルを同時に使えるプログラムは 1 つだけなので、接続する前にほかの JTAG ツールを終了してください。
 
@@ -258,6 +286,8 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
 ### 4.1 ステータス行
 
 ステータス行は入力行のすぐ上にあり、セッションの現在の状態を表示します。受信データは `[RX]` の行として、`juart` からのメッセージは `[juart]` の行として、その上をスクロールしていきます。
+
+テキスト表示では、バイトがどのような区切りで届いても、`juart` は受信データを 1 行ずつ表示します。CR、LF、CRLF は、どれも 1 つの行末として扱います。プロンプトのように行末のないテキストは、新しいデータが 0.1 秒届かなかったとき、4096 バイトに達したとき、`[juart]` のメッセージを表示する直前、表示形式または接続状態が変わったときに表示されます。16 進表示では、1 回の読み出しごとに 1 行を表示します。
 
 ```text
 [connected] [buffer] [TRANSMIT] [pending 12 bytes] [log on] [view text]
@@ -283,17 +313,18 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
 | `:d` / `:disconnect` | JTAG UART を解放します。`juart` は開いたままで、未送信の入力も残ります。 |
 | `:r` / `:reconnect` | 切断してから接続し直します。 |
 | `:s` / `:status` | 接続状態、モード、未送信バイト数、表示形式、ログ、シェル、直近のエラーを表示します。 |
-| `:i` / `:info` | ドライバ、ケーブル、デバイス、インスタンス、状態、ワーカーの情報を表示します。 |
+| `:i` / `:info` | ドライバ、ケーブル、デバイス、インスタンス、状態と、`metadata.<name>` の形のドライバの詳細を、1 行に `key: value` を 1 つずつ表示します。 |
 | `:h` / `:help` | コマンドとキー操作の一覧を表示します。 |
 | `:q` / `:quit`、`Ctrl+C` | 切断し、ログを止めて終了します。`buffer` の未送信入力は破棄され、そのバイト数が表示されます。メモリコマンドの実行中は、`Ctrl+C` はそのコマンドを中止し、`juart` は動き続けます。 |
 | `:direct`、`:buffer` | 送信モードを切り替えます。`:direct` に切り替えるにはエディタが空でなければなりません。先に `Enter` で送信するか、`Esc` で消去します。 |
 | `:hex <pairs>` | 空白で区切った 2 桁の 16 進数で、1〜4096 バイトを送信します。何も付け加えません。`buffer` のエディタは空でなければなりません。 |
 | `:view text`、`:view hex` | 受信バイトの表示形式を選びます。`text` は、印字可能な ASCII、Tab、CR、LF をそのまま表示し、それ以外のバイトを `\xNN` と表示します。`hex` は大文字の 16 進数 2 桁ずつで表示します。 |
-| `:mset <instance> <file>` / `:memeset <instance> <file>` | 既存の `.mif` または `.hex` ファイルをメモリインスタンスに書き込みます（§5.4）。 |
+| `:mset <instance> <file>` / `:memset <instance> <file>` | 既存の `.mif` または `.hex` ファイルをメモリインスタンスに書き込みます（§5.4）。`:memeset` も使えます。 |
 | `:mget <instance> <file>` / `:memget <instance> <file>` | メモリインスタンスを新しい `.mif` または `.hex` ファイルに読み出します（§5.4）。 |
-| `:log start <path>` | 新しいファイルに JSONL ログを記録し始めます。空白を含むパスは引用符で囲みます。 |
-| `:log stop` | ログを閉じ、最後に書き込んだシーケンス番号を表示します。 |
+| `:log start <path>` | 新しいファイルに JSONL ログを記録し始め、`Logging to <absolute path>.` と表示します。空白を含むパスは引用符で囲みます。先頭の `~` はホームディレクトリを表します。 |
+| `:log stop` | ログを閉じ、最後に書き込んだシーケンス番号を表示します。記録中のログがなければ `Logging is not active.` と表示します。 |
 | `:! <command>`、`:!` | シェルコマンドを 1 つ実行するか、対話シェルを開きます。セッションが切断されている必要があります。 |
+| それ以外の名前 | `juart` は `Unknown command: <name>. Use :help for available commands.` と表示します。 |
 | `::` | `direct` モードでは `:` そのものを送信し、`buffer` モードでは挿入します。 |
 | `Esc` | コマンド行では入力を取り消します。`buffer` モードではエディタを消去します。 |
 | `Backspace`、`Delete`、`Left`、`Right`、`Home`、`End` | `buffer` の行またはコマンド行を編集します。`direct` モードの `Backspace` は `0x08` を送信します。 |
@@ -313,7 +344,7 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
 | 改行やその他の制御バイトを含むテキストを貼り付けたとき | 全体を受け付けません。 | 全体を受け付けません。 |
 
 - 切断中に `buffer` モードで入力したテキストは、エディタに残ります。`:c` のあと、`Enter` を押すと送信されます。
-- `buffer` または `:hex` の送信中は、編集、新しい送信、モードの切り替えを、その送信が終わるまで受け付けません。
+- `buffer` または `:hex` の送信中は、編集、新しい送信、モードの切り替えを受け付けず、`Busy sending; ...` というメッセージを表示します。送信が終わると、また使えるようになります。
 
 ### 4.4 同梱エコーデザインとバイト `0x04`
 
@@ -357,9 +388,9 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
    ```text
    :log start "logs/run-01.jsonl"
    ```
-   ステータス行に `[log on]` と表示されます。
+   `juart` は `Logging to <absolute path>.` と表示し、ステータス行に `[log on]` と表示されます。
 2. UART を使います。ファイルの 1 行が 1 件の JSON レコードで、`timestamp`（UTC、マイクロ秒）、`sequence`、`event`、`driver`、`target`（`cable`、`device`、`instance`）と、イベントごとの項目が入ります。
-   - `state`: `state` と `code`。接続状態が変わるたびに、またログの開始時に書き込まれます
+   - `state`: `state` と `code`。接続状態が変わるたびに、またログの開始時に書き込まれます。失敗のあとの `code` は原因を表します（§6.2）。
    - `tx`: `data`。ドライバが受け付けたバイト列を小文字の 16 進数で表したもの
    - `rx`: `data`。受信したバイト列を小文字の 16 進数で表したもの
    - `send_result`: `requested`、`accepted`、`uncertain`
@@ -368,6 +399,8 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
    :log stop
    ```
    `juart` は `Log stopped: last sequence N, unwritten 0.` と表示します。
+
+`:!` のシェルを実行している間も、ログの記録は続きます。そのシェルで `Ctrl+C` を押しても止まりません。`juart` が終了するときや、終了シグナル（§2.3）を受け取ったときは、最後のレコードまで書き込んでからファイルを閉じます。
 
 > **プライバシー**: `tx` と `rx` には、デバイスと送受信した内容がそのまま入ります。ログファイルは、それを踏まえて保管・共有してください。エディタの下書き、コマンド履歴、シェルコマンドの文字列はログに含まれません。
 
@@ -388,7 +421,7 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
    ```text
    :mget DMEM "dumps/before.mif"
    ```
-2. 既存のファイルの内容を書き込みます。
+2. 既存のファイルの内容を書き込みます（`:memset` も同じコマンドです）。
    ```text
    :mset DMEM "images/update.mif"
    ```
@@ -399,20 +432,21 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
 
 **規則**
 
-- ケーブルは 1 本で、そこに FPGA が 1 個だけつながっており、その FPGA が UART のターゲットです。ケーブルやデバイスがそれより多いと、`--cable` や `--device` の指定にかかわらず、コマンドは転送の前に止まります。
-- インスタンス名は、ちょうど 1 つのメモリインスタンスに一致させます。ワイルドカード文字は受け付けません。
-- ファイル名の末尾は、小文字の `.mif` または `.hex` です。空白を含むパスは引用符で囲みます。相対パスは `juart` を起動したディレクトリが基準で、Windows の Python には Windows 形式のパスを指定します。
+- コマンドはセッションのケーブルを使います。`--cable` で指定したケーブルか、セッションが接続したケーブルです。ほかのケーブルがつながっていてもかまいません。どちらもないセッションでは、つながっているケーブルがちょうど 1 本である必要があります。
+- FPGA は、そのケーブルのチェーンにある唯一のデバイスです。デバイスがそれより多いと、`--device` の指定にかかわらず、コマンドは転送の前に止まります。
+- インスタンス名は、ちょうど 1 つのメモリインスタンスに一致させます。大文字と小文字は区別されます。`*`、`?`、`[`、`]`、`\` の各文字は受け付けません。一致するインスタンスがない、または複数あるときは、見つかったインスタンスの一覧が `index: name (depth x width)` の形でメッセージに表示されます。
+- ファイル名の末尾は、小文字の `.mif` または `.hex` です。空白を含むパスは引用符で囲みます。先頭の `~` はホームディレクトリを表します。相対パスは `juart` を起動したディレクトリが基準で、Windows の Python には Windows 形式のパスを指定します。
 - `:mset` は既存のファイルを読み込みます。`juart` は転送を始める前にファイルをコピーするので、あとからファイルを編集しても実行中のコマンドには影響しません。
-- `:mget` は、既存のディレクトリに新しいファイルを書き出します。既存のファイルは指定できません。出力先のファイルシステムは、NTFS、ext4、APFS のようにハードリンクに対応している必要があります。
+- `:mget` は、既存のディレクトリに新しいファイルを書き出します。既存のファイルは指定できません。出力先のファイルシステムは、NTFS、ext4、APFS のようにハードリンクに対応している必要があります。`juart` は UART を解放する前に、そのディレクトリに `.juart-memory-<random>` という名前のファイルを 2 つ作って削除し、これを確認します。Linux と macOS では、新しいファイルを読み書きできるのは所有者だけです（モード 0600）。
 - コマンドは、送信中でないときに実行します。
 
 **UART の扱い**
 
-`juart` は JTAG UART を解放して転送し、UART が接続されていた場合は接続し直します。切断されていたセッションは切断されたままです。モードと `buffer` の下書きは保持され、何も送信されません。再接続の失敗は、メモリコマンドの結果とは別に表示されます。`:s` で状態を確認し、`:c` で接続してください。
+`juart` は JTAG UART を解放して転送し、UART が接続されていた場合は接続し直します。切断されていたセッションは切断されたままです。モードと `buffer` の下書きは保持され、何も送信されません。再接続の失敗は、メモリコマンドの結果とは別に表示されます。`:s` で状態を確認し、`:c` で接続してください。書き込みのメッセージは `Memory memeset:` で、読み出しのメッセージは `Memory memget:` で始まります。
 
 **転送中**
 
-- スクリプトの出力はターミナルに表示されます。出力が 1 MiB を超えるか、実行が 120 秒を超えると、コマンドは止まります。
+- スクリプトの出力はターミナルに表示されます。出力が 1 MiB を超えるか、実行が `--memory-timeout` の時間（既定は 120 秒、§2.4）を超えると、コマンドは止まります。
 - `Ctrl+C` でコマンドを中止できます。それ以外のキー入力と貼り付けは破棄されます。
 - 途中で止まった、または中止した `:mset` は、ファイルの一部だけを書き込んでいることがあります。`juart` は `Memory may be partially modified; read back before retrying. No automatic retry.` と表示します。次に書き込む前に、インスタンスを読み戻してください。
 
@@ -420,9 +454,11 @@ Python と Homebrew のアーキテクチャをそろえます。arm64 の Pytho
 
 OS アカウントごとに 1 つの `juart` プロセスがハードウェアを保持します。接続中のセッションは切断するまで保持し続けるので、2 つ目の `juart` でメモリコマンドを実行できるのは、1 つ目が切断したあとです。`juart` 0.1.x とほかの JTAG プログラムは、この仕組みの対象外です。メモリコマンドを実行する前にそれらを終了し、アップグレードの前には古い `juart` のセッションをすべて終了してください。
 
-所有状態の記録は、Linux と macOS では `XDG_STATE_HOME/juart`（`XDG_STATE_HOME` が未設定、空、または相対パスのときは `~/.local/state/juart`）、Windows では `%LOCALAPPDATA%\juart` に置かれます。これらのファイルはそのままにしておいてください。`juart` はシステムの一時ディレクトリに作業ファイルを置きます。このディレクトリは、実行ユーザー専用のものか、`/tmp` のようにスティッキービットの付いたものである必要があります。
+所有状態の記録は、Linux と macOS では `XDG_STATE_HOME/juart`（`XDG_STATE_HOME` が未設定、空、または相対パスのときは `~/.local/state/juart`）、Windows では `%LOCALAPPDATA%\juart` に置かれます。これらのファイルはそのままにしておいてください。`juart` は、このディレクトリと、その上位にあってまだ存在しないディレクトリを、実行ユーザー専用として作成します（Linux と macOS ではモード 0700）。そこまでの経路にあるディレクトリはどれも、ほかのアカウントが置き換えられないものでなければなりません。Linux と macOS では、所有者が自分または root で、所有者だけが書き込めるディレクトリか、`/tmp` のようにスティッキービットの付いたディレクトリです。そうでない場合、`juart` は `Memory state directory ancestry cannot be trusted: ...` に続けて問題のディレクトリを表示します。そのディレクトリの所有者と権限を直すか、`XDG_STATE_HOME`（Windows では `LOCALAPPDATA`）に、自分のアカウントだけが変更できるディレクトリを設定してください。
 
-メモリコマンドの実行中に `juart` が強制終了されると、転送も一緒に止まり、中断したコマンドの記録が残ります。次のセッションでは、古いプロセスがなくなっていれば `:d` で記録が消え、`:c` で接続できます。中断した `:mset` のあとのメモリ内容は不定なので、読み戻して確認してください。
+`juart` はシステムの一時ディレクトリに作業ファイルを置きます。このディレクトリは、実行ユーザー専用のものか、`/tmp` のようにスティッキービットの付いたものである必要があります。
+
+メモリコマンドの実行中に `juart` が強制終了されると、転送も一緒に止まり、中断したコマンドの記録が残ります。古いプロセスがなくなっていれば、次に起動した `juart` が最初の接続の前にこの記録を消します。`--list-cables` も同じことをします。このとき `Recovered an interrupted memory operation; its hardware result is unknown.` と表示されます。すでに動いているセッションでは、`:d` で記録が消え、`:c` で接続できます。ほかの `juart` プロセスがまだハードウェアを保持している間は、`:d` は `Another juart process holds the hardware; its memory operation record remains.` と表示します。中断した `:mset` のあとのメモリ内容は不定なので、読み戻して確認してください。
 
 **Linux**
 
@@ -435,7 +471,7 @@ macOS では、`juart` 自身が Quartus の仕様に合わせて入力ファイ
 - MIF の `ADDRESS_RADIX` と `DATA_RADIX` の既定値は `HEX` です。`DEC` のデータは符号付きです。
 - MIF の `WIDTH` と `DEPTH` は必須で、`WIDTH` はインスタンスの幅と一致していなければなりません。ファイルの `DEPTH` のほうが小さければ残りのワードは 0 になり、大きければ先頭のワードだけが使われます。
 - ファイルに書かれていないアドレスは 0 になります。同じアドレスへの代入は、あとのものが優先されます。`[a..b] : v0 v1;` は、値の並びを範囲全体に繰り返します。
-- Intel HEX では、各ワードの下位 `WIDTH` ビットが使われ、深さを超えるワードは無視されます。幅が 8 の倍数なら、1 レコードに複数のワードを入れられます。
+- Intel HEX では、各ワードの下位 `WIDTH` ビットが使われ、深さを超えるワードは無視されます。幅が 8 の倍数なら、1 レコードに複数のワードを入れられます。`.hex` ファイルの 1 行は、最も長い Intel HEX レコードと同じ 521 文字までです。
 - それ以外の幅では、HEX のデータレコードに入れられるのは 1 ワードです。複数入ったレコードは受け付けません。
 - 入力ファイルは最大 64 MiB、インスタンスは最大 16,777,216 ワード・4,095 ビットです。代入によって書き込まれるワードの合計が 67,108,864 を超えるファイルと、アドレスの数より値の数が多い MIF の範囲指定は受け付けません。
 - 全体のダンプが 64 MiB を超える可能性のあるインスタンスは、転送の前に拒否されます。たとえば、32 ビットで 1,398,098 ワードを超える場合や、1 ビットで 3,947,573 ワードを超える場合です。
@@ -451,8 +487,10 @@ macOS では、`juart` 自身が Quartus の仕様に合わせて入力ファイ
 | メッセージ | `juart` の動作 | 対処 |
 | --- | --- | --- |
 | `Send stopped: accepted 0/N, uncertain=False; buffer retained for explicit retry.` | 何も送信せず、エディタの行を残しました。 | `:r` などで接続を直してから `Enter` を押します。 |
+| `Send stopped: accepted 0/N, uncertain=False; queued direct input discarded.` | `direct` モードで何も送信せず、送信待ちだったキー入力を破棄しました。 | `:r` などで接続を直してから、入力し直します。 |
 | `Send stopped: accepted 0/N, uncertain=False. Retry explicitly: :hex ...` | 何も送信せず、再実行用のコマンドを表示しました。 | 接続を直してから、表示された `:hex` コマンドを実行します。 |
 | `Send stopped: accepted A/N, uncertain=... Snapshot: ... Re-enter deliberately; no automatic replay.` | ドライバが `A` バイトを受け付けたか、受け付けたバイト数を確定できませんでした。エディタを消去し、送信内容を表示しました。 | デバイスの状態を確認してから、残りのバイトを自分で入力し直します。 |
+| `Transport failed: Write made no progress.` | `--write-timeout` の時間内に 1 バイトも受け付けられなかったため、接続を閉じました。 | デザインが JTAG UART を読み出しているか確認してから `:c` を実行します。`--write-timeout` で待ち時間を延ばせます（§2.4）。 |
 | `Transport failed: ...` | ドライバのエラーを受けて接続を閉じ、状態を `error` 経由で `disconnected` にしました。 | ケーブルとボードを確認し、`:s` で状態を見てから `:c` を実行します。 |
 
 ### 6.2 接続とドライバのエラー
@@ -460,26 +498,67 @@ macOS では、`juart` 自身が Quartus の仕様に合わせて入力ファイ
 | メッセージまたは症状 | 原因 | 対処 |
 | --- | --- | --- |
 | `Quartus requires native Windows x64 or Linux x64 Python and matching libraries.` | `juart` を動かしている Python が、x64 の Windows 版でも x64 の Linux 版でもありません。 | x64 の Python をインストールします。macOS では `macos` ドライバを使います。 |
-| `Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory.` | Quartus のディレクトリが設定されていません。 | どちらかに、`bin64` または `linux64` を含むディレクトリを設定します。 |
+| `Set --quartus-root or QUARTUS_ROOTDIR to the Quartus installation directory; ...` | Quartus のディレクトリが設定されておらず、`PATH` にも Quartus の `jtagconfig` や `quartus_stp` がありません。 | どちらかを設定するか、Quartus のツールに `PATH` を通します（§2.1）。 |
 | `Missing Quartus x64 libraries/tools: ...` | 指定したディレクトリに、§1.1 のファイルがありません。 | 正しいディレクトリを指定し、`--list-drivers` で確認します。 |
 | `Unable to connect to the local JTAG server; ...` | Quartus の JTAG サーバーが動いていません。 | 同じ Quartus の `jtagconfig --debug` を実行します。Linux では `jtagd` を起動します。 |
 | `Cable unavailable; ...`、`Cable unplugged; ...`、`JTAG board unavailable; ...` | ケーブルまたはボードが外れているか、電源が入っていないか、ドライバや権限が不足しています。 | 電源と配線を確認し、`--list-cables` にケーブルが出ることを確かめてから `:c` を実行します。 |
-| `No unique cable; ...`、`Multiple UARTs available; ...`、`No unique UART ...` | 一致するケーブル、デバイス、または JTAG UART が複数あります。 | `--cable`、`--device`、`--instance` を指定します（§2.2）。 |
+| `No JTAG cable found. ...` | ケーブルがつながっていないか、OS のドライバや JTAG サーバーがケーブルを認識していません。macOS では、USB-Blaster II がつながっている場合にその旨がメッセージに入ります（§7.1）。 | ケーブルとそのドライバを確認し、`--list-cables` にケーブルが出ることを確かめてから `:c` を実行します。 |
+| `Several JTAG cables found: ... Select one with --cable.` | ケーブルが複数つながっています。メッセージにその一覧が入ります。 | 一覧にある識別子の 1 つを `--cable` で指定します。 |
+| `Requested cable ... is unavailable; ...`（Windows、Linux）、`Cable ... is not connected; ...`（macOS） | `--cable` で指定した識別子に一致するケーブルがつながっていません。 | `--list-cables` を実行し、現在の識別子を指定します。 |
+| `No JTAG UART found on ...; is the FPGA programmed with a design that contains a JTAG UART?` | FPGA がコンフィグレーションされていないか、デザインに JTAG UART がありません。 | JTAG UART を含むデザインを書き込んでから（§1.4）、`:c` を実行します。 |
+| `Several JTAG UARTs found: ... Select one with --device and --instance.` | チェーンに JTAG UART が複数あります。メッセージに、デバイスとインスタンスの組の一覧が入ります。 | 一覧にある組の 1 つを `--device` と `--instance` で指定します。 |
+| `No JTAG UART with instance N on ...`（Windows、Linux）、`No JTAG UART with --instance N on ...`（macOS） | `--instance` で指定した番号の JTAG UART がありません。メッセージに、見つかったものの一覧が入ります。 | 一覧にある番号を指定します。 |
+| `No UART matches --device and --instance; ...`、`Multiple cables available; ...`、`Multiple UARTs available; ...` | Quartus のライブラリが、指定した `--cable`、`--device`、`--instance` に対応する JTAG UART を 1 つに決められませんでした。 | 指定した値を `jtagconfig --debug` の表示と見比べます（§2.2）。 |
+| `--device N is outside the JTAG chain of M device(s).`（macOS） | `--device` の値が、チェーン内のデバイス数を超えています。 | 1 から M までの位置を指定します。 |
+| `Incomplete UART scan at device N: ...`（macOS） | ドライバがそのデバイスの SLD ハブを読み取れませんでした。 | JTAG UART を持つ FPGA の位置を `--device` で指定し、そのデバイスだけをスキャンさせます。 |
+| `No JTAG device answered (TDO stuck low); ...` または `(TDO stuck high)`（macOS） | ボードに電源が入っていないか、ケーブルがボードにつながっていません。 | 電源と JTAG の接続を確認してから `:c` を実行します。 |
 | `UART is already owned by another program` | ほかのプログラムが JTAG UART を開いています。 | そのプログラムを閉じてから `:c` を実行します。 |
 | `UART incompatible with this Quartus library version.` | デザインの JTAG UART と Quartus のライブラリが合っていません。 | デザインをビルドしたのと同じバージョンの Quartus を使います。 |
-| `Missing native library ...` または `Cannot load ...`（macOS） | `libftdi` または `libusb` がないか、別のアーキテクチャ向けにビルドされています。 | Python に合った Homebrew で `brew install libftdi libusb` を実行します（§2.1）。 |
-| `No unique current cable; use --list-cables and select its exact ID.`（macOS） | USB-Blaster がつながっていないか、複数つながっているか、識別子が古くなっています。 | `--list-cables` を実行し、現在の識別子を指定します。 |
+| `Missing native library ...` または `Cannot load ...`（macOS） | `libftdi` または `libusb` がないか、別のアーキテクチャ向けにビルドされています。 | Python に合った Homebrew で `brew install libftdi libusb` を実行するか、`JUART_LIBFTDI` と `JUART_LIBUSB` を設定します（§2.1）。 |
 | `USB-Blaster cable is already in use: ...`（macOS） | ほかのプログラムがケーブルを使っています。 | そのプログラムを終了してから `:c` を実行します。 |
-| `Unclassified SLD node; nested or incomplete topology is unsupported.`（macOS） | ドライバが受け付けない種類のデバッグノードがデザインに含まれています（§7.1）。 | §7.1 の範囲に収まるデザインを使うか、Windows または Linux で `quartus` ドライバを使います。 |
-| `Memory preflight failed: this Python has no Tcl (tkinter) for memory scripts; ...`（macOS） | `juart` を動かしている Python に Tcl がありません。UART は接続されたままです。 | Tcl を含む Python で `juart` をインストールします（§1.3）。 |
-| `... has unsupported node version 0; supported versions are 1 and 2 ...`（macOS） | デザインにバージョン 0 のメモリノードが含まれています。 | 現行の Quartus でデザインをビルドし直します。 |
-| `... Hardware ownership is busy or uncertain; ...` | ほかの `juart` セッションがハードウェアを保持しているか、中断したメモリコマンドの記録が残っています。 | ほかのセッションを切断します。コマンドが中断したあとなら、`:d` を実行してから `:c` を実行します（§5.4）。 |
-| `Cannot confirm release ...` | ワーカープロセスが時間内に終了しませんでした。 | ステータス行が `[disconnected]` になるまで、`:d` を繰り返します。 |
+| `macOS worker ended unexpectedly ...`（macOS） | ドライバのワーカープロセスが終了しました。終了ステータスが分かる場合は、メッセージに入ります。 | `:c` を実行すると、新しいワーカーが起動します。 |
+| `Connection failed: ... timed out ...` | 接続に `--connect-timeout` より長い時間がかかったか、ドライバが応答しませんでした。 | ケーブルとボードの電源を確認してから `:c` を実行します。`--connect-timeout` で制限時間を延ばせます（§2.4）。 |
+| `... Hardware ownership is busy or uncertain; ...` | ほかの `juart` セッションがハードウェアを保持しているか、まだ動いているプロセスのメモリコマンドの記録があります。 | ほかのセッションを切断してから `:c` を実行します。強制終了されたプロセスの記録は、次の起動時か `:d` で消えます（§5.4）。 |
+| `Memory state directory ancestry cannot be trusted: ...` | 状態ディレクトリまでの経路に、ほかのアカウントが置き換えられるディレクトリがあります。メッセージにそのディレクトリが入ります。 | そのディレクトリを直すか、§5.4 のとおり `XDG_STATE_HOME`（Windows では `LOCALAPPDATA`）を設定します。 |
+| `Cannot confirm release ...`、`Release failed; transport ownership is unconfirmed: ...` | ワーカープロセスが時間内に終了しませんでした。 | ステータス行が `[disconnected]` になるまで、`:d` を繰り返します。 |
+
+ログ（§5.2）では、失敗のあとに書き込まれる `state` レコードの `code` が原因を表します。名前はどちらのドライバでも共通です。
+
+| `code` | 原因 |
+| --- | --- |
+| `target` | ターゲットの選択。ケーブルや JTAG UART がない、複数ある、識別子に一致するものがない、ドライバが扱えないチェーンや SLD ハブである、といった場合です。 |
+| `driver` | ケーブル。使えない、抜けている、OS のドライバや権限で止められている、といった場合です。 |
+| `connection` | ボードとの接続。電源が入っていない、JTAG がつながっていない、使用中に接続が切れた、といった場合です。 |
+| `contention` | ほかのプログラムがケーブルまたは JTAG UART を使っています。 |
+| `library` | ネイティブライブラリやツールがないか、読み込めません。 |
+| `server` | Quartus の JTAG サーバーが応答しません（`quartus` ドライバのみ）。 |
+| `timeout` | §2.4 の制限時間に達したか、ドライバが時間内に応答しませんでした。 |
+
+このほかの `code` は、失敗した処理を表します。`discovery`（`jtagconfig` によるスキャン）、`installation`（使える Quartus のディレクトリがない）、`worker`（ワーカープロセスが終了した）、`release`（解放を確認できていない）などです。
 
 ### 6.3 ログのエラー
 
-- **ファイルがすでにある、またはパスが正しくない**: `:log start` は失敗し、UART のセッションはそのまま続きます。新しいファイル名を指定してください。
+- **ファイルがすでにある、またはパスが正しくない**: `:log start` は、理由の入った `Log command failed: ...` を 1 行表示します。UART のセッションはそのまま続きます。新しいファイル名を指定してください。
+- **ログをすでに記録している**: `:log start` は `Log command failed: logging is already active` と表示します。先に `:log stop` を実行してください。
 - **書き込み待ちのレコードが 256 件を超えた、またはディスクエラーが起きた**: `last_written` を含むメッセージが表示されてログが止まり、UART のセッションはそのまま続きます。ディスクの空き容量と権限を確認してから、新しいログファイルで記録し直してください。
+
+### 6.4 メモリコマンドのエラー
+
+| メッセージ | 原因 | 対処 |
+| --- | --- | --- |
+| `Memory preflight failed: ...` | `juart` が UART を解放する前にコマンドを拒否しました。引数の誤り、入力ファイルがない、出力ファイルがすでにある、ディレクトリがハードリンクに対応していない、セッションが処理中である、といった場合です。UART の状態は変わりません。 | メッセージが示す点を直して、コマンドを実行し直します。 |
+| `Memory preflight failed: Cannot prepare memory operation: this Python has no Tcl (tkinter) for memory scripts; ...`（macOS） | `juart` を動かしている Python に Tcl がありません。 | Tcl を含む Python で `juart` をインストールします（§1.3）。 |
+| `juart memory guard: Memory cable '...' (the session's selected cable) was not found. ...` | セッションのケーブルが、もうつながっていません。メッセージに、見つかったケーブルの一覧が入ります。 | ケーブルをつなぎ直すか、現在の識別子を `--cable` で指定して `juart` を起動します。 |
+| `juart memory guard: Memory operations without a selected cable require exactly one hardware cable; ...` | セッションのケーブルが決まっておらず、つながっているケーブルが 0 本または複数です。 | `:c` で接続するか、`--cable` を指定して `juart` を起動します。 |
+| `juart memory guard: Memory operations require exactly one device` | ケーブルのチェーンに、デバイスが複数あります。 | デバイスが 1 個だけのチェーンで使います（§7.1）。 |
+| `Memory command failed: Memory operations require the sole device (device 1).` | セッションが 1 以外のデバイスを選んでいます。 | デバイスが 1 個だけのチェーンで使います（§7.1）。 |
+| `juart memory guard: No editable memory instance is named '...' (names are case-sensitive). ...` | その名前のメモリインスタンスがありません。メッセージに、見つかったインスタンスの一覧が入ります。 | 一覧にある名前を、大文字と小文字もそのとおりに指定します。 |
+| `juart memory guard: The design has no editable memory instances; ...` | 書き込まれているデザインに、インシステムで編集できるメモリインスタンスがありません。 | 同梱の `echo_memory` のように、メモリインスタンスを持つデザインを書き込みます。 |
+| `juart memory script error: ...` | メモリ用のスクリプトがエラーを起こしました。続けて、ファイル名と行番号の入った Tcl のスタックが表示されます。 | スクリプトを直すか、同梱のスクリプトを使います。 |
+| `Memory command failed: ... operation timed out.` | 実行に `--memory-timeout` より長い時間がかかりました。 | 書き込みのあとならインスタンスを読み戻し、制限時間を延ばします（§2.4）。 |
+| `Cannot publish memory dump to ...` | メモリは読み出しましたが、指定した名前で出力ファイルを作成できませんでした。 | 新しいファイル名を指定して、`:mget` を実行し直します。 |
+| `... has unsupported node version 0; supported versions are 1 and 2 ...`（macOS） | デザインにバージョン 0 のメモリノードが含まれています。 | 現行の Quartus でデザインをビルドし直します。 |
+| `HEX line N: line has ... characters; the longest Intel HEX record has 521`（macOS） | `.hex` 入力ファイルに、Intel HEX レコードより長い行があります。 | ファイルを直します。 |
 
 ---
 
@@ -492,13 +571,15 @@ macOS では、`juart` 自身が Quartus の仕様に合わせて入力ファイ
 | ケーブル | Quartus の `jtagconfig` に表示されるローカルのケーブル | USB-Blaster（USB ID `09fb:6001`〜`09fb:6003`） |
 | JTAG チェーン | Quartus がスキャンできるチェーン。FPGA は `--device` で選びます | Intel/Altera のデバイスが 16 個まで。FPGA は `--device` で選びます |
 | JTAG UART | 1 セッションにつき 1 つ。インスタンス 0〜255 | 1 セッションにつき 1 つ。インスタンス 0〜255 |
-| メモリコマンド | ケーブル 1 本にデバイス 1 個。`quartus_stp` が実行します | ケーブル 1 本にデバイス 1 個。ドライバが実行します |
+| メモリコマンド | セッションのケーブルを使い、そのチェーンにデバイスが 1 個。`quartus_stp` が実行します | セッションのケーブルを使い、そのチェーンにデバイスが 1 個。ドライバが実行します |
 
 - macOS ドライバは USB-Blaster II（USB ID `09fb:6010` と `09fb:6810`）を認識しますが、開きません。このケーブルは `--list-cables` に表示されません。
+- macOS では、チェーン内のデバイスはすべて、命令レジスタが 10 ビットの Intel/Altera デバイスです。
 - macOS ドライバが読み取る SLD ハブは、デバイスごとに 1 つです。入れ子になったハブの先のノードはスキャンしません。
-- macOS では、チェーン内のすべてのデバイスに SLD ハブがあり、デザインに含められるノードは JTAG UART、Signal Tap、インシステムメモリ、シリアルフラッシュローダー、Virtual JTAG、JTAG-to-Avalon です。それ以外の種類のノードを含むデザインは受け付けません。
-- どのプラットフォームでも、JTAG UART はデバイスの SLD ハブの直下にあり、それぞれ固有のインスタンス番号を持ちます。別のノードの下に入れ子になった JTAG UART や、インスタンス番号が重複する JTAG UART は受け付けません。
-- メモリコマンドには、ケーブル 1 本とデバイス 1 個の構成が必要です（§5.4）。
+- macOS ドライバは JTAG UART のノードを探し、デザインにあるそれ以外の SLD ノードは読み飛ばします。Nios II や Nios V のデバッグモジュール、In-System Sources and Probes、インシステムメモリ、Signal Tap などです。コンフィグレーションされていない FPGA のように SLD ハブのないデバイスには JTAG UART がないので、同じく読み飛ばします。
+- macOS では、チェーン内のすべてのデバイスをスキャンします。`--device` を指定した場合は、そのデバイスだけをスキャンします。SLD ハブを読み取れないデバイスがあると、接続は `Incomplete UART scan at device N: ...` で止まります。
+- どのプラットフォームでも、JTAG UART はデバイスの SLD ハブの直下にあり、そのデバイスの中で固有のインスタンス番号を持ちます。1 つのデバイスに同じインスタンス番号の JTAG UART が 2 つあると、受け付けません。
+- メモリコマンドはセッションのケーブルを使い、そのチェーンにあるデバイスは 1 個でなければなりません（§5.4）。
 - ハードウェアを同時に使える `juart` セッションは、OS アカウントごとに 1 つです。
 
 ### 7.2 テスト済み構成
@@ -540,10 +621,13 @@ python3 -m venv .venv
 
 | 変数 | 効果 |
 | --- | --- |
-| `JUART_RUN_HARDWARE=1` | `tests/test_hardware.py` を有効にします。`quartus` ドライバを使い、実機でエコーを確認するテストです（§8.3）。 |
-| `JUART_HARDWARE_ROOT` | そのテストで使う Quartus のインストール先。必須です。 |
-| `JUART_HARDWARE_CABLE` | そのテストで使うケーブル名。`--list-cables` の表示どおりに指定します。必須です。 |
-| `JUART_HARDWARE_DEVICE`、`JUART_HARDWARE_INSTANCE` | そのテストで使うデバイスと JTAG UART インスタンス。既定値は `1` と `0` です。 |
+| `JUART_RUN_HARDWARE=1` | `tests/test_hardware.py` のエコーテストを有効にします。実機を使うテストで、どちらのドライバでも動きます（§8.3）。 |
+| `JUART_HARDWARE_CABLE` | 実機テストで使うケーブルの識別子。`--list-cables` の表示どおりに指定します。必須です。 |
+| `JUART_HARDWARE_ROOT` | 実機テストで使う Quartus のインストール先。`quartus` ドライバでは必須です。 |
+| `JUART_HARDWARE_DRIVER` | 実機テストで使うドライバ。`--driver` と同じく、`auto`（既定）、`quartus`、`macos` のいずれかです。 |
+| `JUART_HARDWARE_DEVICE`、`JUART_HARDWARE_INSTANCE` | 実機テストで使うデバイスと JTAG UART インスタンス。`quartus` ドライバの既定値は `1` と `0` です。`macos` ドライバは、ケーブル上の唯一の JTAG UART を選びます。 |
+| `JUART_RUN_QUARTUS_MEMORY=1` | Windows と Linux で `tests/test_quartus_memory_hardware.py` を有効にします。実機でメモリを往復させるテストです（§8.4）。上の `JUART_HARDWARE_*` 変数を使います。 |
+| `JUART_QUARTUS_MEMORY_INSTANCE` | そのテストで使うメモリインスタンス名。必須です。 |
 | `JUART_RUN_MACOS_MEMORY=1` | macOS で `tests/test_macos_memory_hardware.py` を有効にします。実機でメモリを往復させるテストです（§8.4）。 |
 | `JUART_MACOS_MEMORY_INSTANCE` | そのテストで使うメモリインスタンス名。必須です。 |
 | `JUART_MEMORY_GOLDENS` | Quartus が書き出したメモリダンプのディレクトリ。`tests/test_memfile.py` が、自身の出力をこれらのファイルと比較します。 |
@@ -553,7 +637,7 @@ python3 -m venv .venv
 
 ### 8.3 実機エコーテスト
 
-ボードには、同梱の `echo` のように、受信したバイトをすべて返すデザインをあらかじめ書き込んでおきます。このテストはボードに書き込まず、リセットもせず、`0x04` を送信することもありません。
+ボードには、同梱の `echo` のように、受信したバイトをすべて返すデザインをあらかじめ書き込んでおきます。このテストはボードに書き込まず、リセットもせず、`0x04` を送信することもありません。必要な変数が足りない場合、実機テストはスキップされ、足りない変数の名前が表示されます。
 
 ```powershell
 # PowerShell: Quartus のディレクトリと、--list-cables で確認したケーブル名を設定する
@@ -565,15 +649,31 @@ uv run pytest -q tests/test_hardware.py
 Remove-Item Env:JUART_RUN_HARDWARE
 ```
 
-### 8.4 macOS メモリ往復テスト
-
-ボードには、同梱の `echo_memory` のように、JTAG UART と書き込み可能なメモリインスタンスを持つデザインをあらかじめ書き込んでおきます。Python には Tcl が必要です（§1.3）。
+```bash
+# Linux: Quartus のディレクトリと、--list-cables で確認したケーブル名
+JUART_RUN_HARDWARE=1 JUART_HARDWARE_ROOT=/opt/intelFPGA/quartus JUART_HARDWARE_CABLE='USB-Blaster [USB-0]' uv run pytest -q tests/test_hardware.py
+```
 
 ```bash
+# macOS: --list-cables で確認したケーブルの識別子
+JUART_RUN_HARDWARE=1 JUART_HARDWARE_CABLE='usbblaster:6001:1:2:-' uv run pytest -q tests/test_hardware.py
+```
+
+### 8.4 メモリ往復テスト
+
+ボードには、同梱の `echo_memory` のように、JTAG UART と書き込み可能なメモリインスタンスを持つデザインをあらかじめ書き込んでおきます。macOS では、Python に Tcl が必要です（§1.3）。
+
+```bash
+# macOS
 JUART_RUN_MACOS_MEMORY=1 JUART_MACOS_MEMORY_INSTANCE=DMEM uv run pytest -q tests/test_macos_memory_hardware.py
 ```
 
-このテストは、インスタンスを `.mif` と `.hex` のファイルに読み出し、内容を反転したものを書き込み、読み戻して比較します。そのあと元の内容を書き戻して確認します。FPGA には書き込みません。
+```bash
+# Linux。Windows では、同じ変数を $env:NAME = "value" の形で設定する
+JUART_RUN_QUARTUS_MEMORY=1 JUART_QUARTUS_MEMORY_INSTANCE=DMEM JUART_HARDWARE_ROOT=/opt/intelFPGA/quartus JUART_HARDWARE_CABLE='USB-Blaster [USB-0]' uv run pytest -q tests/test_quartus_memory_hardware.py
+```
+
+どちらのテストも、インスタンスを `.mif` と `.hex` のファイルに読み出し、内容を反転したものを書き込み、読み戻して比較します。そのあと元の内容を書き戻して確認します。FPGA には書き込みません。
 
 ---
 

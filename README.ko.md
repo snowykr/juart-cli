@@ -31,6 +31,8 @@ uv tool install git+https://github.com/snowykr/juart-cli
 
 macOS 드라이버와 번들 예제는 0.2.0 다음 릴리스에 포함됩니다. 그때까지는 저장소에서 설치하세요. 같은 `git+https` 명령은 Windows와 Linux에서도 쓸 수 있습니다.
 
+Homebrew가 아닌 곳에 있는 `libftdi`와 `libusb`를 쓰려면 `JUART_LIBFTDI`와 `JUART_LIBUSB`에 두 라이브러리 파일의 절대 경로를 지정합니다.
+
 ## 첫 세션
 
 먼저 JTAG UART가 들어 있는 디자인을 보드에 올려 둡니다. 받은 바이트를 그대로 돌려주는 디자인은 아래 '번들 예제' 절에 있습니다.
@@ -38,7 +40,7 @@ macOS 드라이버와 번들 예제는 0.2.0 다음 릴리스에 포함됩니다
 Windows(PowerShell):
 
 ```powershell
-# Quartus 설치 위치를 juart에 알려 줍니다
+# Quartus 도구가 PATH에 없을 때만 필요합니다
 $env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
 juart --list-cables
 juart
@@ -47,7 +49,7 @@ juart
 Linux:
 
 ```bash
-# Quartus 설치 위치를 juart에 알려 줍니다
+# Quartus 도구가 PATH에 없을 때만 필요합니다
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 juart --list-cables
 juart
@@ -60,7 +62,9 @@ juart --list-cables
 juart
 ```
 
-`--list-cables`는 케이블 식별자를 한 줄에 하나씩 출력합니다. 케이블, FPGA, JTAG UART가 각각 하나뿐이면 `juart`는 시작하면서 바로 연결하고, 상태 줄에 `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`가 표시됩니다. 여러 개라면 `--cable`, `--device`, `--instance`로 대상을 지정합니다.
+Windows와 Linux에서 `juart`는 `PATH`에 있는 `jtagconfig`나 `quartus_stp`를 통해 Quartus를 찾습니다. `QUARTUS_ROOTDIR`나 `--quartus-root`로 설치 디렉터리를 직접 지정할 수도 있으며, 지정한 값이 우선합니다.
+
+`--list-cables`는 케이블 식별자를 한 줄에 하나씩 출력합니다. `juart`는 시작하면 먼저 `[juart] Type : to enter a command - :h shows help, :q quits.`를 출력합니다. 케이블, FPGA, JTAG UART가 각각 하나뿐이면 바로 연결해서 `[juart] Connected: cable <cable>, device 1, instance 0.`을 출력하고, 상태 줄에 `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`가 표시됩니다. 여러 개라면 찾은 케이블이나 JTAG UART 목록을 보여 주므로, `--cable`, `--device`, `--instance`로 대상을 지정합니다.
 
 | 입력 | 결과 |
 | --- | --- |
@@ -79,16 +83,16 @@ juart
 | `:d` / `:disconnect` | JTAG UART를 해제합니다. `juart`는 열린 채로 있고, 보내지 않은 입력도 그대로 남습니다. |
 | `:r` / `:reconnect` | 연결을 끊었다가 다시 연결합니다. |
 | `:s` / `:status` | 연결 상태, 모드, 대기 중인 바이트 수, 표시 형식, 로그, 셸, 마지막 오류를 출력합니다. |
-| `:i` / `:info` | 드라이버, 케이블, 디바이스, 인스턴스, 워커 정보를 출력합니다. |
+| `:i` / `:info` | 드라이버, 케이블, 디바이스, 인스턴스, 상태, 드라이버 세부 정보를 한 줄에 `key: value` 하나씩 출력합니다. |
 | `:h` / `:help` | 명령과 키 조작 요약을 출력합니다. |
 | `:q` / `:quit` | 연결을 끊고 종료합니다. `Ctrl+C`도 같은 동작이며, 메모리 명령이 실행 중일 때는 그 명령을 취소합니다. |
 | `:direct` | 키를 누를 때마다 바로 보냅니다(시작할 때의 모드). `Enter`는 `0x0D`, `Tab`은 `0x09`, `Backspace`는 `0x08`, `Ctrl+D`는 `0x04`를 보냅니다. |
 | `:buffer` | 최대 4096바이트의 한 줄을 편집합니다. `Enter`는 편집한 바이트만 보내며 CR이나 LF를 붙이지 않습니다. |
 | `:hex <pairs>` | 두 자리 16진수로 적은 1~4096바이트를 보냅니다. 예: `:hex 61 62 0d` |
 | `:view text\|hex` | 받은 바이트를 텍스트로 볼지 16진수로 볼지 고릅니다. |
-| `:mset <instance> <file>` / `:memeset` | `.mif` 또는 `.hex` 파일을 메모리 인스턴스에 씁니다. |
+| `:mset <instance> <file>` / `:memset` | `.mif` 또는 `.hex` 파일을 메모리 인스턴스에 씁니다. `:memeset`도 쓸 수 있습니다. |
 | `:mget <instance> <file>` / `:memget` | 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽어 냅니다. |
-| `:log start <path>`, `:log stop` | 세션을 새 JSONL 파일에 기록합니다. |
+| `:log start <path>`, `:log stop` | 세션을 새 JSONL 파일에 기록합니다. `:log stop`으로 기록을 멈춥니다. |
 | `:! [command]` | 연결을 끊은 상태에서 셸 명령을 실행하거나 셸을 엽니다. |
 | `::` | `:` 문자 자체를 보냅니다(`buffer` 모드에서는 입력란에 넣습니다). |
 
@@ -99,7 +103,7 @@ juart
 :mset DMEM update.mif
 ```
 
-`DMEM`은 번들 `echo_memory` 디자인에 들어 있는 256워드, 32비트 메모리 인스턴스입니다. `:mget`은 인스턴스를 새 파일로 읽어 내며, 이미 있는 파일은 거부합니다. `:mset`은 파일을 인스턴스에 씁니다. 전송하는 동안 `juart`는 JTAG UART를 해제했다가 끝나면 다시 연결합니다. Windows와 Linux에서는 Quartus의 `quartus_stp`가 전송을 수행하고, macOS에서는 드라이버가 직접 수행합니다. 메모리 명령은 케이블이 하나이고 거기에 FPGA가 하나 연결된 구성에서 동작합니다. 파일 규칙과 한도는 [사용자 가이드](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md) 5.4절에 있습니다.
+`DMEM`은 번들 `echo_memory` 디자인에 들어 있는 256워드, 32비트 메모리 인스턴스입니다. `:mget`은 인스턴스를 새 파일로 읽어 내며, 이미 있는 파일은 거부합니다. `:mset`은 파일을 인스턴스에 씁니다. 전송하는 동안 `juart`는 JTAG UART를 해제했다가 끝나면 다시 연결합니다. Windows와 Linux에서는 Quartus의 `quartus_stp`가 전송을 수행하고, macOS에서는 드라이버가 직접 수행합니다. 메모리 명령은 세션의 케이블을 쓰며, FPGA는 그 케이블 체인에 있는 유일한 디바이스여야 합니다. 케이블이 정해지지 않은 세션에서는 연결된 케이블이 정확히 하나여야 합니다. 전송 한 번에 쓸 수 있는 시간은 120초이고, `--memory-timeout`으로 바꿀 수 있습니다. 파일 규칙과 한도는 [사용자 가이드](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md) 5.4절에 있습니다.
 
 ## 셸 전환과 로그
 
@@ -116,7 +120,7 @@ juart
 :log stop
 ```
 
-로그에는 보낸 바이트, 받은 바이트, 연결 상태 변화가 한 줄에 JSON 레코드 하나씩 남습니다. `:log start`는 새 파일을 만들며, 이미 있는 파일은 거부합니다.
+로그에는 보낸 바이트, 받은 바이트, 연결 상태 변화가 한 줄에 JSON 레코드 하나씩 남습니다. `:log start`는 새 파일을 만들고 `Logging to <absolute path>.`를 출력하며, 이미 있는 파일은 거부합니다.
 
 ## 번들 예제
 
@@ -138,18 +142,22 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--list-cables` | 드라이버가 찾은 케이블을 한 줄에 하나씩 출력하고 종료합니다. |
 | `--list-drivers` | 드라이버마다 필요한 파일이 있는지 출력하고 종료합니다. |
 | `--cable CABLE` | 케이블 식별자. `--list-cables`가 출력한 그대로 적습니다. |
-| `--device DEVICE` | JTAG 체인에서 FPGA의 위치. 1부터 셉니다. |
-| `--instance INSTANCE` | JTAG UART 인스턴스 번호. 0~255. |
+| `--device DEVICE` | JTAG 체인에서 FPGA의 위치. 1부터 셉니다. 기본값은 JTAG UART가 있는 유일한 디바이스입니다. |
+| `--instance INSTANCE` | JTAG UART 인스턴스 번호. 0~255. 기본값은 유일한 인스턴스입니다. |
 | `--driver {auto,quartus,macos}` | 드라이버. 기본값 `auto`는 macOS에서 `macos`, Windows와 Linux에서 `quartus`를 고릅니다. |
-| `--quartus-root QUARTUS_ROOT` | Windows와 Linux의 Quartus 설치 디렉터리. `QUARTUS_ROOTDIR`보다 우선합니다. |
-| `--shell SHELL` | `:!`에 쓸 셸. 기본값은 Windows에서 `COMSPEC`, 그 밖에서는 `SHELL`입니다. |
+| `--quartus-root QUARTUS_ROOT` | Windows와 Linux의 Quartus 설치 디렉터리. `QUARTUS_ROOTDIR`보다 우선합니다. 둘 다 없으면 `PATH`에 있는 `jtagconfig`나 `quartus_stp`를 통해 설치 디렉터리를 찾습니다. |
+| `--shell SHELL` | `:!`에 쓸 셸. 기본값은 Windows에서 `COMSPEC`, 그 밖에서는 `SHELL`입니다. Windows에서는 `cmd`, PowerShell, POSIX 셸을, macOS와 Linux에서는 어떤 셸이든 지정할 수 있습니다. |
 | `--hdl-dir HDL_DIR` | 직접 만든 `memset.tcl`과 `memget.tcl`이 있는 디렉터리. 기본값은 번들 스크립트입니다. |
+| `--connect-timeout SECONDS` | 연결과 `--list-cables`의 제한 시간. 0.1~60. 기본값은 3입니다. |
+| `--write-timeout SECONDS` | 전송이 진행되지 않는 상태를 기다리는 시간. 이 시간이 지나면 전송은 실패하고 UART 연결이 끊깁니다. 0.1~60. 기본값은 2입니다. |
+| `--memory-timeout SECONDS` | `:mset` 또는 `:mget` 한 번의 제한 시간. 0.1~3600. 기본값은 120입니다. |
 | `--copy-examples DIRECTORY` | 번들 스크립트와 FPGA 소스를 새 디렉터리에 복사하고 종료합니다. |
 | `--version`, `--help` | 버전 또는 옵션 요약을 출력하고 종료합니다. |
 
 ## 문서
 
 - 사용자 가이드: [English](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) | [日本語](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md) | [한국어](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md)
+- 릴리스별 변경 사항: [CHANGELOG.md](https://github.com/snowykr/juart-cli/blob/main/CHANGELOG.md)
 - 메인테이너용 릴리스 절차: [RELEASING.md](https://github.com/snowykr/juart-cli/blob/main/RELEASING.md)
 
 ## 개발

@@ -31,6 +31,8 @@ uv tool install git+https://github.com/snowykr/juart-cli
 
 The macOS driver and the bundled examples ship in the next release after 0.2.0; until then install from the repository. The same `git+https` command works on Windows and Linux.
 
+For `libftdi` and `libusb` outside Homebrew, set `JUART_LIBFTDI` and `JUART_LIBUSB` to the absolute paths of the two library files.
+
 ## First Session
 
 Load a JTAG UART design onto the board first; the Bundled Examples section below provides one that echoes every byte.
@@ -38,7 +40,7 @@ Load a JTAG UART design onto the board first; the Bundled Examples section below
 Windows (PowerShell):
 
 ```powershell
-# Point juart at your Quartus installation
+# Needed only when the Quartus tools are not on PATH
 $env:QUARTUS_ROOTDIR = 'C:\altera_lite\25.1std\quartus'
 juart --list-cables
 juart
@@ -47,7 +49,7 @@ juart
 Linux:
 
 ```bash
-# Point juart at your Quartus installation
+# Needed only when the Quartus tools are not on PATH
 export QUARTUS_ROOTDIR=/opt/intelFPGA/quartus
 juart --list-cables
 juart
@@ -60,7 +62,9 @@ juart --list-cables
 juart
 ```
 
-`--list-cables` prints one identifier per cable. With one cable, one FPGA and one JTAG UART, `juart` connects on start and the status line reads `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`. With more than one, select the target with `--cable`, `--device` and `--instance`.
+On Windows and Linux, `juart` finds Quartus through `jtagconfig` or `quartus_stp` on `PATH`. `QUARTUS_ROOTDIR` or `--quartus-root` names the installation directly and takes priority.
+
+`--list-cables` prints one identifier per cable. `juart` starts with the line `[juart] Type : to enter a command - :h shows help, :q quits.` With one cable, one FPGA and one JTAG UART it connects at once, prints `[juart] Connected: cable <cable>, device 1, instance 0.`, and the status line reads `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`. With more than one, `juart` lists the cables or JTAG UARTs it found; select the target with `--cable`, `--device` and `--instance`.
 
 | Type | Result |
 | --- | --- |
@@ -79,16 +83,16 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 | `:d` / `:disconnect` | Release the JTAG UART. `juart` stays open and keeps unsent input. |
 | `:r` / `:reconnect` | Disconnect, then connect. |
 | `:s` / `:status` | Show the connection state, mode, pending bytes, view, log, shell and last error. |
-| `:i` / `:info` | Show the driver, cable, device, instance and worker details. |
+| `:i` / `:info` | Show the driver, cable, device, instance, state and driver details, one `key: value` per line. |
 | `:h` / `:help` | Show the command and key summary. |
 | `:q` / `:quit` | Disconnect and exit. `Ctrl+C` does the same; during a memory command it cancels that command. |
 | `:direct` | Send each key at once (the start-up mode). `Enter` sends `0x0D`, `Tab` `0x09`, `Backspace` `0x08` and `Ctrl+D` `0x04`. |
 | `:buffer` | Edit a line of up to 4096 bytes. `Enter` sends exactly those bytes, with no CR or LF added. |
 | `:hex <pairs>` | Send 1–4096 bytes given as two-digit hex pairs, for example `:hex 61 62 0d`. |
 | `:view text\|hex` | Show received bytes as text or as hex pairs. |
-| `:mset <instance> <file>` / `:memeset` | Write a `.mif` or `.hex` file into a memory instance. |
+| `:mset <instance> <file>` / `:memset` | Write a `.mif` or `.hex` file into a memory instance. `:memeset` is also accepted. |
 | `:mget <instance> <file>` / `:memget` | Read a memory instance into a new `.mif` or `.hex` file. |
-| `:log start <path>`, `:log stop` | Record the session in a new JSONL file. |
+| `:log start <path>`, `:log stop` | Record the session in a new JSONL file; stop the recording. |
 | `:! [command]` | Run a shell command, or open a shell, while disconnected. |
 | `::` | Send a literal `:` (in `buffer` mode, insert it). |
 
@@ -99,7 +103,7 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 :mset DMEM update.mif
 ```
 
-`DMEM` is the 256-word, 32-bit memory instance of the bundled `echo_memory` design. `:mget` reads the instance into a new file and refuses an existing one; `:mset` writes a file into the instance. `juart` releases the JTAG UART for the transfer and reconnects afterwards. Windows and Linux run the transfer with Quartus `quartus_stp`; the macOS driver runs it itself. Memory commands work with one cable and one FPGA on it. Section 5.4 of the [user guide](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) covers file rules and limits.
+`DMEM` is the 256-word, 32-bit memory instance of the bundled `echo_memory` design. `:mget` reads the instance into a new file and refuses an existing one; `:mset` writes a file into the instance. `juart` releases the JTAG UART for the transfer and reconnects afterwards. Windows and Linux run the transfer with Quartus `quartus_stp`; the macOS driver runs it itself. Memory commands use the session's cable, and the FPGA must be the only device in that cable's chain; a session without a selected cable needs exactly one cable attached. One transfer may take up to 120 seconds, or the time set with `--memory-timeout`. Section 5.4 of the [user guide](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) covers file rules and limits.
 
 ## Shell Handoff and Logging
 
@@ -116,7 +120,7 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 :log stop
 ```
 
-The log holds one JSON record per line for sent bytes, received bytes and connection state changes. `:log start` creates a new file and refuses an existing one.
+The log holds one JSON record per line for sent bytes, received bytes and connection state changes. `:log start` creates a new file, refuses an existing one, and prints `Logging to <absolute path>.`
 
 ## Bundled Examples
 
@@ -138,18 +142,22 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--list-cables` | Print the cables the driver finds, one per line, and exit. |
 | `--list-drivers` | Print whether each driver's files are present, and exit. |
 | `--cable CABLE` | Cable identifier, exactly as `--list-cables` prints it. |
-| `--device DEVICE` | Position of the FPGA in the JTAG chain, starting at 1. |
-| `--instance INSTANCE` | JTAG UART instance, 0–255. |
+| `--device DEVICE` | Position of the FPGA in the JTAG chain, starting at 1. The default is the only device with a JTAG UART. |
+| `--instance INSTANCE` | JTAG UART instance, 0–255. The default is the only instance. |
 | `--driver {auto,quartus,macos}` | Driver. `auto` (the default) selects `macos` on macOS and `quartus` on Windows and Linux. |
-| `--quartus-root QUARTUS_ROOT` | Quartus installation directory on Windows and Linux; overrides `QUARTUS_ROOTDIR`. |
-| `--shell SHELL` | Shell for `:!`. The default is `COMSPEC` on Windows and `SHELL` elsewhere. |
+| `--quartus-root QUARTUS_ROOT` | Quartus installation directory on Windows and Linux; overrides `QUARTUS_ROOTDIR`. Without either, `juart` finds the installation through `jtagconfig` or `quartus_stp` on `PATH`. |
+| `--shell SHELL` | Shell for `:!`. The default is `COMSPEC` on Windows and `SHELL` elsewhere. Windows takes `cmd`, PowerShell or a POSIX shell; macOS and Linux take any shell. |
 | `--hdl-dir HDL_DIR` | Directory with your own `memset.tcl` and `memget.tcl`. The default is the bundled scripts. |
+| `--connect-timeout SECONDS` | Time limit for a connect and for `--list-cables`, 0.1–60. The default is 3. |
+| `--write-timeout SECONDS` | Time a send may make no progress before it fails and the UART disconnects, 0.1–60. The default is 2. |
+| `--memory-timeout SECONDS` | Time limit for one `:mset` or `:mget` run, 0.1–3600. The default is 120. |
 | `--copy-examples DIRECTORY` | Copy the bundled scripts and FPGA sources into a new directory, and exit. |
 | `--version`, `--help` | Print the version or the option summary, and exit. |
 
 ## Documentation
 
 - User guide: [English](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) | [日本語](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md) | [한국어](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md)
+- Changes in each release: [CHANGELOG.md](https://github.com/snowykr/juart-cli/blob/main/CHANGELOG.md)
 - Release procedure for maintainers: [RELEASING.md](https://github.com/snowykr/juart-cli/blob/main/RELEASING.md)
 
 ## Development
