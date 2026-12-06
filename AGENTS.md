@@ -22,7 +22,7 @@
 ## Branches, CI and releases
 
 - Work on a branch named `feat/…`, `fix/…`, `refactor/…`, `docs/…`, `ci/…`, `chore/…` or `release/X.Y.Z`, and open the pull request against `main`. `main` changes only through pull requests, and they are squash-merged.
-- `.github/workflows/ci.yml` runs `lint` (actionlint and Ruff), `Pytest (<os>, Python <version>)`, `build` (version validation, wheel and sdist, Twine) and `install (<os>)` (pip and uv installs of the built packages). Actions are pinned by commit SHA and uv by version.
+- `.github/workflows/ci.yml` runs `Pytest (<os>, Python <version>)`, `build` (actionlint, Ruff, version validation, wheel and sdist, Twine) and `install (<os>)` (pip and uv installs of the built packages). Actions are pinned by commit SHA and uv by version.
 - `.github/rulesets/main.json` lists CI job names as required status checks. Rename a job or change a matrix entry only together with the ruleset.
 - `ci.yml` is also called by `release.yml` ("Prepare release") and `publish.yml` ("Publish release"). A change to CI changes what gates a release.
 - The version changes only in a release pull request, as [RELEASING.md](RELEASING.md) describes. Other pull requests leave `pyproject.toml` `version`, `src/juart/__init__.py` `__version__` and the `juart-cli` entry in `uv.lock` unchanged.
