@@ -18,6 +18,23 @@ from .commands import (
     parse_memory,
 )
 
+# Each backend bounds connect and close at 3.0 s, and a read at the timeout it is
+# given, then reports the failure in its own words after releasing its worker.
+# The session deadlines only catch a driver that does not answer at all, so each
+# one is longer by a margin that lets the backend's own message arrive first.
+_LIFECYCLE_DEADLINE = 3.0
+_LIFECYCLE_MARGIN = 1.0
+_READ_TIMEOUT = 0.5
+_READ_MARGIN = 0.25
+
+
+def _timed_out(operation: str, seconds: float, advice: str) -> TransportError:
+    # TimeoutError has no text of its own; say what was waited for and what to do.
+    return TransportError(
+        f"timed out after {seconds:g} s waiting for the driver to {operation}. {advice}",
+        code="timeout",
+    )
+
 
 @dataclass(frozen=True)
 class _Submission:
@@ -142,6 +159,9 @@ class Session:
         self._log("state", state=state, code=code)
         self._changed()
 
+    def _lifecycle_timeout(self) -> float:
+        return max(_LIFECYCLE_DEADLINE, self.write_timeout) + _LIFECYCLE_MARGIN
+
     async def connect(self) -> None:
         if self.memory_active:
             self._error("Memory access is active; UART connect is locked.")
@@ -167,11 +187,10 @@ class Session:
             return
         self._state("CONNECTING", "connect_started")
         self._owns_transport = True
+        timeout = self._lifecycle_timeout()
         try:
             async with self._io_lock:
-                await asyncio.wait_for(
-                    self.transport.connect(self.target), max(3.0, self.write_timeout)
-                )
+                await asyncio.wait_for(self.transport.connect(self.target), timeout)
             if self.closed:
                 await self._release()
                 return
@@ -189,6 +208,12 @@ class Session:
             await self._release()
             raise
         except Exception as error:
+            if isinstance(error, TimeoutError):
+                error = _timed_out(
+                    "connect",
+                    timeout,
+                    "Check the cable and board power, then use :connect.",
+                )
             self._error(f"Connection failed: {error}")
             code = error.code if isinstance(error, TransportError) else "connect_failed"
             self._state("ERROR", code)
@@ -201,13 +226,17 @@ class Session:
         self._rx_task = asyncio.create_task(self._receive(self._generation))
 
     async def _release(self) -> bool:
+        timeout = self._lifecycle_timeout()
         try:
             async with self._io_lock:
-                await asyncio.wait_for(self.transport.close(), max(3.0, self.write_timeout))
+                await asyncio.wait_for(self.transport.close(), timeout)
         except Exception as error:
+            timed_out = isinstance(error, TimeoutError)
+            if timed_out:
+                error = _timed_out("close", timeout, "Use :disconnect to retry.")
             self._owns_transport = True
             self._error(f"Release failed; transport ownership is unconfirmed: {error}")
-            self._state("ERROR", "release_failed")
+            self._state("ERROR", "timeout" if timed_out else "release_failed")
             return False
         self._owns_transport = False
         self._state("DISCONNECTED", "released")
@@ -461,15 +490,18 @@ class Session:
             await self._release()
 
     async def _receive(self, generation: int) -> None:
+        timeout = _READ_TIMEOUT + _READ_MARGIN
         try:
             while not self._stop_io and generation == self._generation:
                 if self.concurrent_io:
-                    data = await asyncio.wait_for(self.transport.read(4096, 0.5), 0.75)
+                    data = await asyncio.wait_for(self.transport.read(4096, _READ_TIMEOUT), timeout)
                 else:
                     async with self._io_lock:
                         if self._stop_io or generation != self._generation:
                             return
-                        data = await asyncio.wait_for(self.transport.read(4096, 0.5), 0.75)
+                        data = await asyncio.wait_for(
+                            self.transport.read(4096, _READ_TIMEOUT), timeout
+                        )
                 if self._stop_io or generation != self._generation:
                     return
                 if data:
@@ -482,6 +514,12 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            if isinstance(error, TimeoutError):
+                error = _timed_out(
+                    "read",
+                    timeout,
+                    "Check the cable and board power, then use :connect.",
+                )
             self._transport_failure(error, generation)
 
     def _submit(self, data: bytes, kind: str) -> CommandResult:

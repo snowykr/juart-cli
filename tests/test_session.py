@@ -6,6 +6,7 @@ from collections import deque
 import pytest
 
 from juart import memory as memory_module
+from juart import session as session_module
 from juart.backends import quartus
 from juart.backends.base import Target, TransportError
 from juart.session import Session
@@ -1556,3 +1557,122 @@ async def test_memory_notice_names_the_runner_tool(memory_env, tool, expected):
     await session.connect()
     assert (await session.execute(':memget ram "dump.mif"')).ok
     assert f"Memory memget: running {expected}." in messages
+
+
+@pytest.fixture
+def short_deadlines(monkeypatch):
+    monkeypatch.setattr(session_module, "_LIFECYCLE_DEADLINE", 0.1)
+    monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.1)
+    monkeypatch.setattr(session_module, "_READ_TIMEOUT", 0.02)
+    monkeypatch.setattr(session_module, "_READ_MARGIN", 0.03)
+
+
+def state_codes(logger):
+    return [(row["state"], row["code"]) for row in logger.records if row["event"] == "state"]
+
+
+async def test_hanging_connect_reports_a_timeout_and_releases(env, short_deadlines):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+
+    async def hang(target):
+        await asyncio.Event().wait()
+
+    transport.connect = hang
+    await asyncio.wait_for(session.connect(), 2)
+    assert messages == [
+        "Connection failed: timed out after 0.2 s waiting for the driver to connect. "
+        "Check the cable and board power, then use :connect."
+    ]
+    assert state_codes(logger) == [
+        ("CONNECTING", "connect_started"),
+        ("ERROR", "timeout"),
+        ("DISCONNECTED", "released"),
+    ]
+    assert transport.close_calls == 1
+
+
+async def test_hanging_close_reports_a_timeout_and_keeps_ownership(env, short_deadlines):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    release = asyncio.Event()
+    original_close = transport.close
+
+    async def hang():
+        await release.wait()
+        await original_close()
+
+    transport.close = hang
+    await session.connect()
+    await asyncio.wait_for(session.disconnect(), 2)
+    assert messages == [
+        "Release failed; transport ownership is unconfirmed: timed out after 0.2 s "
+        "waiting for the driver to close. Use :disconnect to retry."
+    ]
+    assert state_codes(logger)[-2:] == [
+        ("DISCONNECTING", "disconnect_started"),
+        ("ERROR", "timeout"),
+    ]
+    assert session.state == "ERROR"
+    await session.connect()
+    assert "Release is not confirmed" in messages[-1]
+    release.set()
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
+    assert state_codes(logger)[-1] == ("DISCONNECTED", "released")
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_hanging_read_reports_a_timeout_and_releases(env, short_deadlines, concurrent):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    session.concurrent_io = concurrent
+
+    async def hang(max_bytes, timeout):
+        await asyncio.Event().wait()
+
+    transport.read = hang
+    await session.connect()
+    await asyncio.wait_for(session._rx_task, 2)
+    await asyncio.wait_for(session.wait_idle(), 2)
+    assert messages == [
+        "Transport failed: timed out after 0.05 s waiting for the driver to read. "
+        "Check the cable and board power, then use :connect."
+    ]
+    assert state_codes(logger)[-2:] == [("ERROR", "timeout"), ("DISCONNECTED", "released")]
+    assert transport.close_calls == 1
+
+
+@pytest.mark.parametrize("operation", ["connect", "close"])
+async def test_backend_timeout_message_arrives_before_the_session_deadline(
+    env, short_deadlines, monkeypatch, operation
+):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    failed = False
+    # Never reached here: wide enough that a stalled test host cannot expire it.
+    monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 5.0)
+
+    async def backend(*args):
+        nonlocal failed
+        if failed:
+            return
+        failed = True
+        # A backend reports only after its own deadline and after reaping its worker.
+        await asyncio.sleep(session_module._LIFECYCLE_DEADLINE + 0.02)
+        raise TransportError("backend timed out; worker reaped.", code="timeout")
+
+    setattr(transport, operation, backend)
+    await session.connect()
+    if operation == "close":
+        await session.disconnect()
+    prefix = (
+        "Connection failed"
+        if operation == "connect"
+        else "Release failed; transport ownership is unconfirmed"
+    )
+    assert messages == [f"{prefix}: backend timed out; worker reaped."]
+    expected = "timeout" if operation == "connect" else "release_failed"
+    assert ("ERROR", expected) in state_codes(logger)
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
