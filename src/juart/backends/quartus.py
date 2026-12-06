@@ -160,6 +160,9 @@ def _environment(installation: Installation) -> dict[str, str]:
     return env
 
 
+# Names this process to its UART worker, which ends itself once this process is gone.
+WORKER_PARENT_ENV = "JUART_WORKER_PARENT"
+
 _DISCOVERY_OUTPUT_LIMIT = 1024 * 1024
 _SPAWN_RELEASE_TIMEOUT = 1.0
 
@@ -731,7 +734,9 @@ class QuartusTransport:
                                 code="target",
                             ) from exc
                     selected = _resolve_target(target, cables, nodes)
-                    argv, kwargs = self._lease.launch_worker(_environment(installation))
+                    environment = _environment(installation)
+                    environment[WORKER_PARENT_ENV] = str(os.getpid())
+                    argv, kwargs = self._lease.launch_worker(environment)
                     self._worker_spawn = asyncio.create_task(
                         asyncio.create_subprocess_exec(
                             *argv,

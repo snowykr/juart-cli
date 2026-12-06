@@ -1313,6 +1313,8 @@ async def test_connect_uses_lease_launch_and_borrows_it_for_discovery(installati
         argv, kwargs = calls[2]
         assert argv == (sys.executable, "-u", "-c", WORKER, "normal")
         assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
+        # The worker's parent watch needs to know which process started it.
+        assert kwargs["env"][quartus.WORKER_PARENT_ENV] == str(os.getpid())
         assert kwargs["start_new_session"] is True
         assert kwargs["stdin"] == asyncio.subprocess.PIPE
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
@@ -1703,3 +1705,67 @@ async def test_real_worker_runs_in_its_own_session_and_ends_with_its_input(tmp_p
             process.kill()
             await process.wait()
         lease.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parent identity")
+def test_real_worker_ends_after_its_parent_is_gone_even_with_its_input_open(monkeypatch):
+    """A worker blocked in a native call never reads end-of-input; the watch ends it."""
+    import subprocess
+    import time
+
+    from juart.backends import _quartus_worker as worker
+    from juart.backends.quartus import WORKER_PARENT_ENV
+
+    # The test holds the write end, so the orphaned worker never sees end-of-input.
+    read_end, write_end = os.pipe()
+    launcher = (
+        "import os, subprocess, sys\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import sys; from juart.backends import _quartus_worker as w;'\n"
+        "     ' w.ORPHAN_GRACE = 0.2; w._watch_parent.__defaults__ = (0.2, 0.05); w.main()'],\n"
+        "    stdin=int(sys.argv[1]), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        f"    env={{**os.environ, {WORKER_PARENT_ENV!r}: str(os.getpid())}}, start_new_session=True,\n"
+        ")\n"
+        "print(child.pid, flush=True)\n"
+    )
+    try:
+        parent = subprocess.run(
+            [sys.executable, "-c", launcher, str(read_end)],
+            pass_fds=(read_end,),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        pid = int(parent.stdout)
+        deadline = time.monotonic() + 10
+        try:
+            while time.monotonic() < deadline:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+            os.kill(pid, 9)
+            pytest.fail("the worker outlived its parent with its input still open")
+        except ProcessLookupError:
+            pass
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert worker.ORPHANED_STATUS == 126
+
+
+def test_worker_parent_watch_waits_for_the_parent_then_exits(monkeypatch):
+    from juart.backends import _quartus_worker as worker
+
+    parents = iter([41, 41, 1])
+    events = []
+    monkeypatch.setattr(worker.os, "getppid", lambda: next(parents))
+    monkeypatch.setattr(worker.time, "sleep", events.append)
+
+    def leave(status):
+        events.append(("exit", status))
+        raise SystemExit
+
+    monkeypatch.setattr(worker.os, "_exit", leave)
+    with pytest.raises(SystemExit):
+        worker._watch_parent(41, grace=3.0, interval=0.5)
+    assert events == [0.5, 0.5, 3.0, ("exit", 126)]
