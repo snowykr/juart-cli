@@ -40,7 +40,7 @@ for prereleases). Release dates are the UTC date of publication.
 - The memory guard accepts `-hardware_name` and `-device_name` in either order, prints a script error as `juart memory script error:` with its Tcl stack, and lists the instances found when the instance name matches none or several. (#41)
 - `:mget` checks that the destination directory takes new files and hard links before it releases the UART. A failure to create the dump file reads `Cannot publish memory dump to <file>: ...`. (#41)
 - On macOS, a `.hex` line longer than 521 characters, the longest Intel HEX record, is refused. (#41)
-- Workers, `jtagconfig` and the memory tools run in their own session on macOS and Linux and in their own process group on Windows, so `Ctrl+C` in the terminal reaches `juart` alone and `juart` releases the hardware in order. (#45)
+- Workers and the memory tools run in their own session on macOS and Linux and in their own process group on Windows, so `Ctrl+C` in the terminal reaches `juart` alone and `juart` releases the hardware in order. (#45)
 - On macOS, the driver switches the cable's JTAG outputs off when it closes the cable after `:d`, `:q`, a termination signal or a memory command. (#45)
 
 ### Fixed
