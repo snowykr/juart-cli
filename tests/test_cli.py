@@ -20,7 +20,11 @@ def test_help_and_version_do_not_import_vendor_libraries(capsys):
     assert capsys.readouterr().out == f"juart {__version__}\n"
 
 
-def test_help_describes_every_option_with_examples_in_ascii(capsys):
+def test_help_describes_every_option_with_examples_in_ascii(monkeypatch, capsys):
+    # Python 3.14 argparse can colour option names; compare the plain text.
+    monkeypatch.setenv("NO_COLOR", "1")
+    for variable in ("FORCE_COLOR", "PYTHON_COLORS"):
+        monkeypatch.delenv(variable, raising=False)
     with pytest.raises(SystemExit):
         main(["--help"])
     text = capsys.readouterr().out

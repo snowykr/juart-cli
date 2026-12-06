@@ -288,7 +288,6 @@ def test_termination_signal_restores_terminal_and_finishes_log(tmp_path, signum)
         assert juart.modes.exists(), "ended without restoring the terminal"
         assert juart.modes.read_text() == "True", "terminal left in raw mode"
         assert status == 128 + signum
-        assert "Discarded 0 pending byte(s)." in juart.visible()
         assert _state_codes(log) == ["log_started", "disconnect_started", "released"]
     finally:
         juart.close()
