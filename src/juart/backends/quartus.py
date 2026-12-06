@@ -99,7 +99,12 @@ def _environment(installation: Installation) -> dict[str, str]:
     if installation.system == "Linux":
         env["LD_LIBRARY_PATH"] = str(installation.directory)
     else:
-        windows = Path(env.get("SystemRoot", r"C:\Windows"))
+        # The copy above is a plain dict whose keys Windows upper-cased; only os.environ
+        # itself looks names up without regard to case. A relative value would put a
+        # directory below the current one on the child's PATH.
+        windows = Path(os.environ.get("SystemRoot", ""))
+        if not windows.is_absolute():
+            windows = Path(r"C:\Windows")
         env["PATH"] = os.pathsep.join(
             map(str, (installation.directory, windows / "System32", windows))
         )

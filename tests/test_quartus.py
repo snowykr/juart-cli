@@ -1,6 +1,8 @@
 import asyncio
+import dataclasses
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -217,6 +219,37 @@ async def test_timeouts_must_be_finite_positive(timeout):
 def test_dependency_environment_excludes_cwd(installation, monkeypatch):
     monkeypatch.setenv("LD_LIBRARY_PATH", ".:/unsafe")
     assert quartus._environment(installation)["LD_LIBRARY_PATH"] == str(installation.directory)
+
+
+class _WindowsEnviron(dict):
+    """os.environ on Windows: lookups ignore case, and copy() is a plain upper-cased dict."""
+
+    def __init__(self, values):
+        super().__init__({key.upper(): value for key, value in values.items()})
+
+    def get(self, key, default=None):
+        return super().get(key.upper(), default)
+
+    def copy(self):
+        return dict(self)
+
+
+@pytest.mark.parametrize("system_root", ["absolute", "relative", "", None])
+def test_windows_dependency_path_uses_the_real_system_root(
+    installation, monkeypatch, tmp_path, system_root
+):
+    values = {"Path": os.pathsep.join([".", str(tmp_path / "unsafe")])}
+    if system_root is not None:
+        values["SystemRoot"] = str(tmp_path / "WinNT") if system_root == "absolute" else system_root
+    monkeypatch.setattr(quartus.os, "environ", _WindowsEnviron(values))
+    windows = dataclasses.replace(installation, system="Windows")
+    root = tmp_path / "WinNT" if system_root == "absolute" else Path(r"C:\Windows")
+    environment = quartus._environment(windows)
+    assert environment["PATH"] == os.pathsep.join(
+        map(str, (installation.directory, root / "System32", root))
+    )
+    assert environment["QUARTUS_ROOTDIR"] == str(installation.root)
+    assert "LD_LIBRARY_PATH" not in environment
 
 
 async def test_list_cables_invokes_hardware_discovery(installation, monkeypatch):
