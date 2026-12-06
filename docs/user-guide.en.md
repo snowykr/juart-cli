@@ -220,7 +220,7 @@ jtagconfig --debug
 | Option | What it limits | Range in seconds | Default | When the limit is reached |
 | --- | --- | --- | --- | --- |
 | `--connect-timeout SECONDS` | One connect: cable discovery, driver start and opening the JTAG UART together. Also `--list-cables`. | 0.1–60 | 3 | `juart` prints `Connection failed: ...` with a message that names the timeout, and stays open in the `disconnected` state. |
-| `--write-timeout SECONDS` | The time a send may wait for the JTAG UART to accept data. `juart` sends in blocks of up to 256 bytes. With the `quartus` driver the time starts again whenever part of a block is accepted; with the `macos` driver it starts again when a whole block is accepted. | 0.1–60 | 2 | `juart` prints a `Send stopped: ...` line (§6.1) and `Transport failed: ...`, and the UART disconnects. |
+| `--write-timeout SECONDS` | The time one write by the driver may take. `juart` sends in blocks of up to 256 bytes, with one write for a block or for the rest of it, and the time starts again when a write returns with accepted bytes. A `quartus` write returns once the JTAG UART has taken part or all of the block and the flush that follows has finished; a `macos` write returns once the whole block is accepted. | 0.1–60 | 2 | `juart` prints a `Send stopped: ...` line (§6.1) and `Transport failed: ...`, and the UART disconnects. |
 | `--memory-timeout SECONDS` | One `:mset` or `:mget` run. | 0.1–3600 | 120 | The transfer stops and `juart` prints `Memory command failed: Quartus memory operation timed out.` on Windows and Linux, or `Memory command failed: Memory tool operation timed out.` on macOS. |
 
 The ranges are the same for both drivers. A value outside its range, or one that is not a number, is a usage error with exit status 2.

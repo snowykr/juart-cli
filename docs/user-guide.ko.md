@@ -220,7 +220,7 @@ jtagconfig --debug
 | 옵션 | 제한하는 대상 | 범위(초) | 기본값 | 제한 시간에 도달하면 |
 | --- | --- | --- | --- | --- |
 | `--connect-timeout SECONDS` | 연결 한 번. 케이블 탐색, 드라이버 시작, JTAG UART 열기를 합친 시간입니다. `--list-cables`에도 적용됩니다. | 0.1~60 | 3 | `juart`는 `Connection failed: ...` 뒤에 타임아웃을 알리는 메시지를 출력하고 `disconnected` 상태로 열려 있습니다. |
-| `--write-timeout SECONDS` | 전송이 JTAG UART가 데이터를 받아들이기를 기다리는 시간. `juart`는 최대 256바이트 블록 단위로 보냅니다. `quartus` 드라이버에서는 블록의 일부라도 받아들여지면 시간을 다시 재고, `macos` 드라이버에서는 블록 하나가 모두 받아들여지면 다시 잽니다. | 0.1~60 | 2 | `juart`는 `Send stopped: ...` 줄(§6.1)과 `Transport failed: ...`를 출력하고, UART 연결이 끊깁니다. |
+| `--write-timeout SECONDS` | 드라이버의 쓰기 한 번에 허용되는 시간. `juart`는 최대 256바이트 블록 단위로 보내며, 블록 하나 또는 그 나머지마다 쓰기를 한 번 합니다. 쓰기가 받아들여진 바이트와 함께 돌아오면 시간을 다시 잽니다. `quartus` 드라이버의 쓰기는 JTAG UART가 블록의 일부나 전부를 받아들이고 이어지는 플러시가 끝나면 돌아오고, `macos` 드라이버의 쓰기는 블록 전체가 받아들여지면 돌아옵니다. | 0.1~60 | 2 | `juart`는 `Send stopped: ...` 줄(§6.1)과 `Transport failed: ...`를 출력하고, UART 연결이 끊깁니다. |
 | `--memory-timeout SECONDS` | `:mset` 또는 `:mget` 한 번의 실행. | 0.1~3600 | 120 | 전송이 멈추고, Windows와 Linux에서는 `Memory command failed: Quartus memory operation timed out.`, macOS에서는 `Memory command failed: Memory tool operation timed out.`이 출력됩니다. |
 
 범위는 두 드라이버에서 같습니다. 범위를 벗어난 값이나 숫자가 아닌 값을 지정하면 사용법 오류가 되고, 상태 2로 종료합니다.
