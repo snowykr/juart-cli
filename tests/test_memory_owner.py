@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -92,6 +93,7 @@ def test_default_state_path_rejects_relative_home_across_cwd(monkeypatch, tmp_pa
             ) as error:
                 factory()
             assert error.value.code == "release"
+            assert ownership._RECOVERY not in str(error.value)
         assert ownership._state_path(Path("explicit.json")) == cwd / "explicit.json"
         assert list(cwd.iterdir()) == []
 
@@ -162,7 +164,31 @@ def test_windows_state_path_rejects_unavailable_or_relative_localappdata(
         with pytest.raises(TransportError, match=f"LOCALAPPDATA.*{detail}") as error:
             ownership._state_path()
         assert error.value.code == "release"
+        assert ownership._RECOVERY not in str(error.value)
         assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o077])
+def test_state_directory_components_are_private_whatever_the_umask(monkeypatch, tmp_path, umask):
+    if os.name == "nt":
+        pytest.skip("POSIX umask and mode-based ancestry policy")
+    home = tmp_path / "home"
+    home.mkdir()
+    home.chmod(0o700)
+    state = home / ".local" / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    previous = os.umask(umask)
+    try:
+        # The second acquisition is a later run validating what the first one created.
+        for _ in range(2):
+            lease = ownership.HardwareLease()
+            lease.acquire()
+            lease.close()
+    finally:
+        os.umask(previous)
+    for directory in (home / ".local", state, state / "juart"):
+        assert stat.S_IMODE(directory.lstat().st_mode) == 0o700, directory
+    assert stat.S_IMODE(home.lstat().st_mode) == 0o700
 
 
 @pytest.mark.parametrize("mode", [0o770, 0o777])
@@ -186,11 +212,47 @@ def test_state_directory_rejects_replaceable_ancestors_before_creation(
         with pytest.raises(TransportError, match="directory ancestry") as error:
             ownership.HardwareLease(path).acquire()
         assert error.value.code == "release"
+        message = str(error.value)
+        assert f"can be replaced by another account: {unsafe.resolve()}" in message
+        assert "XDG_STATE_HOME" in message and "LOCALAPPDATA" not in message
+        assert ownership._RECOVERY not in message
         assert not path.with_suffix(".json.lock").exists()
         assert not path.exists()
         assert directory.exists() is existing_leaf
     finally:
         unsafe.chmod(0o700)
+
+
+def test_state_directory_does_not_change_existing_directories(journal, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX mode-based ancestry policy")
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    parent.chmod(0o755)
+    lease = ownership.HardwareLease(parent / "created" / "state" / "memory.json")
+    lease.acquire()
+    lease.close()
+    assert stat.S_IMODE(parent.lstat().st_mode) == 0o755
+    assert stat.S_IMODE((parent / "created").lstat().st_mode) == 0o700
+
+
+def test_windows_state_directory_error_names_localappdata(journal, monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX mode-based ancestry policy stands in for a Windows ACL fault")
+    monkeypatch.setattr(ownership.sys, "platform", "win32")
+    unsafe = tmp_path / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    try:
+        with pytest.raises(TransportError, match="directory ancestry") as error:
+            ownership._directory(unsafe / "juart" / "memory.json")
+    finally:
+        unsafe.chmod(0o700)
+    message = str(error.value)
+    assert str(unsafe.resolve()) in message
+    assert "LOCALAPPDATA" in message and "XDG_STATE_HOME" not in message
+    assert ownership._RECOVERY not in message
+    assert not (unsafe / "juart").exists()
 
 
 @pytest.mark.parametrize("mode", [0o700, 0o1777])

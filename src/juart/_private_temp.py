@@ -23,14 +23,14 @@ def _check_windows_acl(
 ) -> None:
     trusted = {current_sid, "S-1-5-18", "S-1-5-32-544", _TRUSTED_INSTALLER}
     if owner not in trusted:
-        raise OSError("Temporary directory has an untrusted Windows owner")
+        raise OSError("Directory has an untrusted Windows owner")
     if aces is None:
-        raise OSError("Temporary directory has a null Windows DACL")
+        raise OSError("Directory has a null Windows DACL")
     for kind, flags, mask, sid in aces:
         if kind in _DENY_ACES:  # Standard/object/callback deny ACEs grant no authority.
             continue
         if kind != 0:
-            raise OSError("Temporary directory has an unsupported Windows ACE")
+            raise OSError("Directory has an unsupported Windows ACE")
         # OWNER RIGHTS grants authority to the owner already verified above.
         if sid in trusted or sid == "S-1-3-4":
             continue
@@ -39,9 +39,17 @@ def _check_windows_acl(
             # CREATOR OWNER can grant rights only to this user's newly created objects.
             if sid == "S-1-3-0" and inherit_only:
                 continue
-            raise OSError("Temporary directory is not private to trusted Windows principals")
+            raise OSError("Directory is not private to trusted Windows principals")
         if not inherit_only and mask & _REPLACE_RIGHTS:
-            raise OSError("Temporary directory can be replaced by another Windows principal")
+            raise OSError("Directory can be replaced by another Windows principal")
+
+
+def _check_windows(path: Path, sid: str, read: _SecurityReader, *, private: bool) -> None:
+    owner, aces = read(path)
+    try:
+        _check_windows_acl(owner, aces, sid, private=private)
+    except OSError as exc:
+        raise OSError(f"{exc}: {path}") from None
 
 
 def _windows_security_reader() -> tuple[str, _SecurityReader]:
@@ -183,13 +191,13 @@ def _windows_security_reader() -> tuple[str, _SecurityReader]:
 def _check_posix(path: Path, uid: int, *, private: bool) -> None:
     current = path.lstat()
     if not stat.S_ISDIR(current.st_mode) or current.st_uid not in {0, uid}:
-        raise OSError(f"Untrusted temporary directory owner or type: {path}")
+        raise OSError(f"Untrusted directory owner or type: {path}")
     mode = stat.S_IMODE(current.st_mode)
     if private:
         if current.st_uid != uid or mode != 0o700:
-            raise OSError(f"Temporary directory is not private: {path}")
+            raise OSError(f"Directory is not private: {path}")
     elif mode & 0o022 and not mode & stat.S_ISVTX:
-        raise OSError(f"Temporary directory can be replaced by another account: {path}")
+        raise OSError(f"Directory can be replaced by another account: {path}")
 
 
 def _posix_route(path: Path, uid: int) -> Path:
@@ -203,7 +211,7 @@ def _posix_route(path: Path, uid: int) -> Path:
     while pending:
         state = (current, tuple(pending))
         if state in seen:
-            raise OSError("Temporary directory routing contains a symlink cycle")
+            raise OSError("Directory routing contains a symlink cycle")
         seen.add(state)
         component = pending.pop(0)
         if component == "..":
@@ -213,10 +221,10 @@ def _posix_route(path: Path, uid: int) -> Path:
         entry = candidate.lstat()
         if stat.S_ISLNK(entry.st_mode):
             if entry.st_uid not in {0, uid}:
-                raise OSError(f"Untrusted temporary directory symlink owner: {candidate}")
+                raise OSError(f"Untrusted directory symlink owner: {candidate}")
             links += 1
             if links > 40:
-                raise OSError("Temporary directory routing exceeds the symlink limit")
+                raise OSError("Directory routing exceeds the symlink limit")
             target = Path(os.readlink(candidate))
             if target.is_absolute():
                 current = Path(target.anchor)
@@ -239,13 +247,10 @@ def _windows_route(path: Path, sid: str, read: _SecurityReader) -> Path:
         current = current.parent if component == ".." else current / component
         entry = current.lstat()
         if stat.S_ISLNK(entry.st_mode) or getattr(entry, "st_file_attributes", 0) & 0x400:
-            raise OSError(
-                f"Temporary directory routing contains a Windows reparse point: {current}"
-            )
+            raise OSError(f"Directory routing contains a Windows reparse point: {current}")
         if not stat.S_ISDIR(entry.st_mode):
-            raise OSError(f"Temporary path is not a directory: {current}")
-        owner, aces = read(current)
-        _check_windows_acl(owner, aces, sid, private=False)
+            raise OSError(f"Path is not a directory: {current}")
+        _check_windows(current, sid, read, private=False)
     return current
 
 
@@ -261,12 +266,10 @@ def validate_directory(path: str | Path, *, private_windows: bool = False) -> Pa
         root = _windows_route(Path(path), sid, read).resolve(strict=True)
         for ancestor in reversed((root, *root.parents)):
             if not stat.S_ISDIR(ancestor.lstat().st_mode):
-                raise OSError(f"Temporary path is not a directory: {ancestor}")
-            owner, aces = read(ancestor)
-            _check_windows_acl(owner, aces, sid, private=False)
+                raise OSError(f"Path is not a directory: {ancestor}")
+            _check_windows(ancestor, sid, read, private=False)
         if private_windows:
-            owner, aces = read(root)
-            _check_windows_acl(owner, aces, sid, private=True)
+            _check_windows(root, sid, read, private=True)
     else:
         uid = os.getuid()
         root = _posix_route(Path(path), uid).resolve(strict=True)
@@ -285,7 +288,7 @@ def private_temporary_directory(*, prefix: str) -> tempfile.TemporaryDirectory:
     created = leaf.lstat()
     try:
         if not stat.S_ISDIR(created.st_mode):
-            raise OSError(f"Temporary path is not a directory: {leaf}")
+            raise OSError(f"Path is not a directory: {leaf}")
         validate_directory(leaf, private_windows=True)
         if not _WINDOWS:
             _check_posix(leaf, os.getuid(), private=True)

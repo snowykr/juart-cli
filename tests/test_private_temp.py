@@ -390,6 +390,34 @@ def test_windows_validator_private_requirement_is_optional(monkeypatch, tmp_path
         private_temp.validate_directory(root, private_windows=True)
 
 
+def test_windows_acl_failure_names_the_directory(monkeypatch, tmp_path):
+    root = tmp_path.resolve()
+
+    def read(path):
+        if path == root.parent:
+            return USER, [(0, 0, FULL, OTHER)]
+        return USER, [(0, 0, FULL, USER)]
+
+    monkeypatch.setattr(private_temp, "_WINDOWS", True)
+    monkeypatch.setattr(private_temp, "_windows_security_reader", lambda: (USER, read))
+    with pytest.raises(OSError, match="replaced by another Windows principal") as error:
+        private_temp.validate_directory(root)
+    assert str(error.value).endswith(f": {root.parent}")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode-based ancestry policy")
+def test_validator_messages_name_the_path_without_assuming_its_purpose(tmp_path):
+    unsafe = tmp_path.resolve() / "unsafe"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    try:
+        with pytest.raises(OSError) as error:
+            private_temp.validate_directory(unsafe)
+    finally:
+        unsafe.chmod(0o700)
+    assert str(error.value) == f"Directory can be replaced by another account: {unsafe}"
+
+
 def test_validator_requires_existing_directory(tmp_path):
     with pytest.raises(FileNotFoundError):
         private_temp.validate_directory(tmp_path / "absent")

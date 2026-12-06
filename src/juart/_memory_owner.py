@@ -42,13 +42,18 @@ def _error(detail: str) -> TransportError:
     return TransportError(f"{detail} {_RECOVERY}", code="release")
 
 
+def _configuration_error(detail: str) -> TransportError:
+    # Where the state lives is the user's setup; no session holds anything to release.
+    return TransportError(detail, code="release")
+
+
 def state_directory() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA")
         if not base:
-            raise _error("LOCALAPPDATA is unavailable.")
+            raise _configuration_error("LOCALAPPDATA is unavailable.")
         if not Path(base).is_absolute():
-            raise _error("LOCALAPPDATA must be an absolute path.")
+            raise _configuration_error("LOCALAPPDATA must be an absolute path.")
         return Path(base) / "juart"
     base = os.environ.get("XDG_STATE_HOME")
     if base and Path(base).is_absolute():
@@ -61,7 +66,7 @@ def _state_path(path: Path | None = None) -> Path:
         return Path(path).absolute()
     directory = state_directory()
     if not directory.is_absolute():
-        raise _error("Default memory state directory must be an absolute path.")
+        raise _configuration_error("Default memory state directory must be an absolute path.")
     return directory / "memory.json"
 
 
@@ -88,13 +93,21 @@ def _directory(path: Path) -> Path:
         # Resolving must not silently accept an existing symlink state leaf.
         _safe_stat(ancestor.lstat(), directory=True)
     try:
-        canonical = validate_directory(ancestor)
-        directory = canonical.joinpath(*reversed(missing))
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory = validate_directory(ancestor)
+        for name in reversed(missing):
+            directory = directory / name
+            # mkdir(parents=True) gives intermediate directories the umask default, which
+            # the validation below then refuses on this run and on every later one.
+            directory.mkdir(mode=0o700, exist_ok=True)
         _safe_stat(directory.lstat(), directory=True)
         directory = validate_directory(directory, private_windows=True)
     except OSError as exc:
-        raise _error("Memory state directory ancestry cannot be trusted.") from exc
+        variable = "LOCALAPPDATA" if sys.platform == "win32" else "XDG_STATE_HOME"
+        raise _configuration_error(
+            f"Memory state directory ancestry cannot be trusted: {exc}. Correct the ownership "
+            f"and permissions of that directory, or set {variable} to a directory that only "
+            "your account can modify."
+        ) from exc
     return directory / path.name
 
 
