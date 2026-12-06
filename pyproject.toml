@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Interactive JTAG UART terminal with direct and buffered transmission"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "src/juart/examples/NOTICE"]
 authors = [{ name = "Jun Koo" }]
 requires-python = ">=3.12"
 keywords = ["fpga", "jtag", "jtag-uart", "uart", "serial", "terminal", "quartus", "altera", "usb-blaster"]

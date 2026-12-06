@@ -8,6 +8,7 @@ documents name are the ones the program has.
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -198,3 +199,14 @@ def test_documented_environment_variables_are_read_by_the_code():
     for name in (*READMES, *GUIDES):
         for variable in _VARIABLE.findall(_path(name).read_text(encoding="utf-8")):
             assert variable in code, f"{name}: {variable} is not read by the code"
+
+
+def test_notice_files_ship_as_license_files():
+    # The guides point to these files for the licence and the third-party notices.
+    project = tomllib.loads(_path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["license-files"] == ["LICENSE", "src/juart/examples/NOTICE"]
+    for name in project["license-files"]:
+        assert _path(name).is_file(), name
+        assert any(f"/{name})" in _path(guide).read_text(encoding="utf-8") for guide in GUIDES), (
+            name
+        )
