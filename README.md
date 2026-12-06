@@ -114,7 +114,7 @@ uv run juart --list-cables  # physical USB enumeration
 uv run juart --driver macos
 ```
 
-macOS loads only `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` and `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` on arm64, or the corresponding `/usr/local/opt/...` paths on x86_64, in the isolated worker. Missing files, architecture/dependency errors, USB permissions, and another owner's lock are errors, not alternate-library fallbacks. Explicit `--quartus-root` is rejected for macOS; ambient `QUARTUS_ROOTDIR` is ignored.
+macOS loads `/opt/homebrew/opt/libftdi/lib/libftdi1.dylib` and `/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib` on arm64, or the corresponding `/usr/local/opt/...` paths on x86_64, in the isolated worker. For libraries installed elsewhere, set `JUART_LIBFTDI` and `JUART_LIBUSB` to the absolute paths of the two dylibs. Missing files, architecture/dependency errors, USB permissions, and another owner's lock are errors, not alternate-library fallbacks. Explicit `--quartus-root` is rejected for macOS; ambient `QUARTUS_ROOTDIR` is ignored.
 
 Mac cable identifiers are `usbblaster:<pid-4hex>:<bus-decimal>:<address-decimal>:<serial-utf8-hex-or-dash>`. Copy the exact current `--list-cables` value: replugging may change it, and stale IDs never silently retarget by serial or list order. Device `1` is nearest TDO; UART instance is its actual runtime ID (`0`–`255`), not a requested HDL ID, hub address, or list index. Selection must be unique and the scan of each scanned device complete; an explicit `--device` limits the scan to that device. Only one target is active; disconnect before selecting a sibling.
 

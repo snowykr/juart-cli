@@ -79,30 +79,51 @@ class _DeviceList(ctypes.Structure):
 _DeviceList._fields_ = [("next", ctypes.POINTER(_DeviceList)), ("dev", ctypes.c_void_p)]
 
 
-def library_paths():
-    """Return matching absolute Homebrew paths after file-only preflight.
+# Each variable replaces one default path with an absolute path to that dylib,
+# for libraries outside the default Homebrew prefixes. They are the user's own
+# environment naming code to load into the user's own process: the same trust as
+# PATH. The worker inherits them, so preflight and loading use the same files.
+LIBRARY_VARIABLES = ("JUART_LIBFTDI", "JUART_LIBUSB")
 
-    No library search, load, or USB access occurs here. The OS loader remains
-    authoritative for the dylib's architecture and transitive dependencies.
+
+def library_paths():
+    """Return the two absolute dylib paths after file-only preflight.
+
+    The matching Homebrew locations are the default. No library search, load,
+    or USB access occurs here. The OS loader remains authoritative for the
+    dylib's architecture and transitive dependencies.
     """
     machine = platform.machine()
     prefixes = {"arm64": "/opt/homebrew", "x86_64": "/usr/local"}
     if machine not in prefixes or ctypes.sizeof(ctypes.c_void_p) != 8:
         raise CableError(-4, "macOS USB-Blaster requires 64-bit arm64 or x86_64 Python", "library")
     prefix = prefixes[machine]
-    paths = (
+    defaults = (
         prefix + "/opt/libftdi/lib/libftdi1.dylib",
         prefix + "/opt/libusb/lib/libusb-1.0.dylib",
     )
-    for path in paths:
+    paths = []
+    for variable, default in zip(LIBRARY_VARIABLES, defaults):
+        path = os.environ.get(variable) or default
+        # The macOS rule, whichever host runs this file-only preflight.
+        if not path.startswith("/"):
+            raise CableError(
+                -4,
+                "{} must be an absolute path to the library file, not {!r}".format(variable, path),
+                "library",
+            )
         if not os.path.isfile(path):
             raise CableError(
                 -4,
                 "Missing native library {}; run brew install libftdi libusb "
-                "with Homebrew matching the Python architecture ({})".format(path, machine),
+                "with Homebrew matching the Python architecture ({}), or set {} "
+                "to the absolute paths of the two libraries".format(
+                    path, machine, " and ".join(LIBRARY_VARIABLES)
+                ),
                 "library",
             )
-    return paths
+        paths.append(path)
+    return tuple(paths)
 
 
 def _load_library(name):

@@ -146,7 +146,7 @@ uv run juart --list-drivers
 uv run juart --list-cables
 ```
 
-macOS は以下の絶対パスのライブラリを使用します。一般の `PATH` / `DYLD` 検索やカレントディレクトリのライブラリで代用しません。
+macOS は既定で以下の絶対パスのライブラリを使用します。別の場所にあるライブラリを使う場合は、環境変数 `JUART_LIBFTDI` と `JUART_LIBUSB` にそれぞれの dylib の絶対パスを指定します。一般の `PATH` / `DYLD` 検索やカレントディレクトリのライブラリで代用しません。
 
 | Python アーキテクチャ | libftdi1 | libusb |
 | --- | --- | --- |

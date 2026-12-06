@@ -44,6 +44,8 @@ def forbid_native_load(monkeypatch):
         raise AssertionError("Unit tests must not load native libraries")
 
     monkeypatch.setattr(ctypes, "CDLL", forbidden)
+    for variable in usb.LIBRARY_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
 
 
 class Clock:
@@ -206,6 +208,64 @@ def test_absolute_architecture_specific_loader(monkeypatch, machine, prefix):
     assert usb._load_library("usb-1.0") is handles[1]
     assert loaded == list(expected)
     assert set(seen) == set(expected)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"JUART_LIBFTDI": "/opt/local/lib/libftdi1.dylib"},
+        {"JUART_LIBUSB": "/nix/store/x-libusb/lib/libusb-1.0.dylib"},
+        {"JUART_LIBFTDI": "/custom/libftdi1.2.dylib", "JUART_LIBUSB": "/custom/libusb.dylib"},
+        {"JUART_LIBFTDI": "", "JUART_LIBUSB": ""},
+    ],
+)
+def test_environment_variables_replace_the_default_library_paths(monkeypatch, overrides):
+    monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
+    for variable, value in overrides.items():
+        monkeypatch.setenv(variable, value)
+    seen = []
+    monkeypatch.setattr(usb.os.path, "isfile", lambda path: seen.append(path) or True)
+    loaded = []
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: loaded.append(path) or object())
+    expected = (
+        overrides.get("JUART_LIBFTDI") or "/opt/homebrew/opt/libftdi/lib/libftdi1.dylib",
+        overrides.get("JUART_LIBUSB") or "/opt/homebrew/opt/libusb/lib/libusb-1.0.dylib",
+    )
+    # File-only preflight: the same paths are loaded later, in the worker only.
+    assert usb.library_paths() == expected
+    assert seen == list(expected) and not loaded
+    usb._load_library("ftdi1")
+    usb._load_library("usb-1.0")
+    assert loaded == list(expected)
+
+
+@pytest.mark.parametrize("variable", ["JUART_LIBFTDI", "JUART_LIBUSB"])
+@pytest.mark.parametrize("value", ["libftdi1.dylib", "./lib/libusb-1.0.dylib", "~/lib/x.dylib"])
+def test_relative_library_override_is_rejected_without_file_access(monkeypatch, variable, value):
+    monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(usb.os.path, "isfile", lambda path: path.startswith("/opt/homebrew/"))
+    with pytest.raises(usb.CableError) as raised:
+        usb.library_paths()
+    assert str(raised.value) == (
+        "{} must be an absolute path to the library file, not {!r}".format(variable, value)
+    )
+    assert raised.value.category == "library"
+    with pytest.raises(usb.CableError, match="must be an absolute path"):
+        usb._load_library("ftdi1")
+
+
+def test_missing_library_message_names_the_override_variables(monkeypatch):
+    monkeypatch.setattr(usb.platform, "machine", lambda: "x86_64")
+    monkeypatch.setenv("JUART_LIBUSB", "/elsewhere/libusb-1.0.dylib")
+    monkeypatch.setattr(usb.os.path, "isfile", lambda path: path.startswith("/usr/local/"))
+    with pytest.raises(usb.CableError) as raised:
+        usb.library_paths()
+    assert str(raised.value) == (
+        "Missing native library /elsewhere/libusb-1.0.dylib; run brew install libftdi libusb "
+        "with Homebrew matching the Python architecture (x86_64), or set JUART_LIBFTDI and "
+        "JUART_LIBUSB to the absolute paths of the two libraries"
+    )
 
 
 @pytest.mark.parametrize("machine", ["aarch64", "i386", "AMD64", "unknown"])

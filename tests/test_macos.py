@@ -1235,6 +1235,47 @@ async def test_availability_does_not_load_or_enumerate(monkeypatch):
     }
 
 
+async def test_worker_inherits_the_library_overrides_and_preflight_stays_file_only(monkeypatch):
+    ftdi, libusb = "/custom/lib/libftdi1.dylib", "/custom/lib/libusb-1.0.dylib"
+    files = {ftdi, libusb}
+    monkeypatch.setenv("JUART_LIBFTDI", ftdi)
+    monkeypatch.setenv("JUART_LIBUSB", libusb)
+    monkeypatch.setattr(macos.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(usb.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(usb.os.path, "isfile", files.__contains__)
+    monkeypatch.setattr(usb.ctypes, "CDLL", lambda *args: pytest.fail("loaded in the parent"))
+    assert macos.availability()["libraries"] == [ftdi, libusb]
+    launched = {}
+
+    class Lease:
+        def acquire(self):
+            pass
+
+        def launch_worker(self, env, *, module):
+            launched.update(env=env, module=module)
+            raise OSError("stop before any process is started")
+
+    monkeypatch.setattr(macos, "HardwareLease", Lease)
+    with pytest.raises(OSError, match="stop before any process"):
+        await macos.MacOSTransport()._spawn(asyncio.get_running_loop().time() + 1)
+    assert launched["module"] == "juart.backends._macos_worker"
+    assert launched["env"]["JUART_LIBFTDI"] == ftdi
+    assert launched["env"]["JUART_LIBUSB"] == libusb
+    files.remove(libusb)
+    assert macos.availability() == {
+        "available": False,
+        "detail": (
+            f"Missing native library {libusb}; run brew install libftdi libusb with Homebrew "
+            "matching the Python architecture (arm64), or set JUART_LIBFTDI and JUART_LIBUSB "
+            "to the absolute paths of the two libraries"
+        ),
+        "root": None,
+    }
+    with pytest.raises(TransportError) as error:
+        await macos.MacOSTransport()._spawn(asyncio.get_running_loop().time() + 1)
+    assert error.value.code == "library"
+
+
 @pytest.mark.parametrize("operation", ["close", "cancel", "native_failure"])
 async def test_shutdown_consumes_unawaited_control_future_errors(operation):
     loop = asyncio.get_running_loop()

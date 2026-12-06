@@ -146,7 +146,7 @@ uv run juart --list-drivers
 uv run juart --list-cables
 ```
 
-macOS는 다음 절대 경로의 라이브러리를 사용합니다. 일반 `PATH` / `DYLD` 검색이나 작업 디렉터리의 라이브러리로 대체하지 않습니다.
+macOS는 기본적으로 다음 절대 경로의 라이브러리를 사용합니다. 다른 위치의 라이브러리를 쓰려면 환경 변수 `JUART_LIBFTDI`와 `JUART_LIBUSB`에 각 dylib의 절대 경로를 지정하세요. 일반 `PATH` / `DYLD` 검색이나 작업 디렉터리의 라이브러리로 대체하지 않습니다.
 
 | Python 아키텍처 | libftdi1 | libusb |
 | --- | --- | --- |

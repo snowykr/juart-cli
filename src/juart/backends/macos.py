@@ -38,7 +38,7 @@ def availability() -> dict[str, Any]:
         return {"available": False, "detail": str(exc), "root": None}
     return {
         "available": True,
-        "detail": "Homebrew libftdi/libusb files found; architecture, permissions and USB ownership are checked in the worker.",
+        "detail": "libftdi/libusb files found; architecture, permissions and USB ownership are checked in the worker.",
         "root": None,
         "libraries": list(paths),
     }
