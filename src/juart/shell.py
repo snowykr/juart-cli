@@ -13,13 +13,19 @@ class ShellError(ValueError):
     """The requested shell cannot be invoked safely with a known convention."""
 
 
+# Runs `:! <command>` for a POSIX login shell whose command option is unknown.
+POSIX_COMMAND_SHELL = "/bin/sh"
+
+
 def resolve_shell(explicit: str | None = None) -> str:
     selected = explicit or os.environ.get("COMSPEC" if os.name == "nt" else "SHELL")
     if not selected:
         raise ShellError("Select a shell with --shell or set COMSPEC/SHELL.")
     executable = shutil.which(selected)
     if not executable:
-        raise ShellError(f"Shell executable not found: {selected}")
+        raise ShellError(
+            f"Shell executable not found: {selected}. Select another with --shell <path>."
+        )
     shell_argv(executable, "")
     return executable
 
@@ -31,10 +37,17 @@ def shell_argv(executable: str, command: str | None) -> list[str]:
         flags = ["/d", "/s", "/c"]
     elif name in {"powershell", "pwsh"}:
         flags = ["-NoLogo", "-NoProfile", "-Command"]
-    elif name in {"sh", "bash", "zsh", "dash", "ksh", "fish"}:
+    elif name in {"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"}:
         flags = ["-c"]
+    elif os.name == "nt":
+        raise ShellError(
+            f"Unsupported shell convention: {executable}. "
+            "Select cmd, PowerShell or a POSIX shell with --shell <path>."
+        )
     else:
-        raise ShellError(f"Unsupported shell convention: {executable}")
+        # Any other POSIX shell opens as itself; a one-line command needs a known
+        # option syntax, which the standard shell provides.
+        return [executable] if command is None else [POSIX_COMMAND_SHELL, "-c", command]
     return [executable] if command is None else [executable, *flags, command]
 
 

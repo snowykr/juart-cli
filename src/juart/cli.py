@@ -2,22 +2,35 @@
 
 import argparse
 import asyncio
+import os
 import platform
 import shutil
+import signal
 import sys
 from pathlib import Path
 
 from juart import __version__
 
 
-def nonnegative_index(value: str) -> int:
+def _index(value: str, minimum: int, maximum: int | None) -> int:
     try:
         index = int(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("index must be an integer") from exc
-    if index < 0:
-        raise argparse.ArgumentTypeError("index must be nonnegative")
+    if index < minimum or (maximum is not None and index > maximum):
+        expected = f"{minimum} or greater" if maximum is None else f"from {minimum} to {maximum}"
+        raise argparse.ArgumentTypeError(f"index must be {expected}")
     return index
+
+
+def device_index(value: str) -> int:
+    # Both drivers number JTAG chain devices from 1.
+    return _index(value, 1, None)
+
+
+def instance_index(value: str) -> int:
+    # Both drivers accept JTAG UART instance IDs 0 to 255.
+    return _index(value, 0, 255)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -25,25 +38,45 @@ def parser() -> argparse.ArgumentParser:
         prog="juart",
         description="JTAG UART terminal: :direct, :buffer, :help, :disconnect, :quit",
         epilog=(
-            "macOS uses Homebrew libftdi/libusb (memory scripts run natively); "
-            "Windows and Linux use Quartus. "
-            "Install the matching cable OS driver separately. "
-            "Buffer Enter submits only edited bytes (empty is a no-op); direct Enter sends CR. Use :hex 0d for an explicit CR. Direct Ctrl+D sends 0x04."
+            "examples:\n"
+            "  juart --list-cables\n"
+            '  juart --cable "<name from --list-cables>" --device 1 --instance 0\n'
+            "  juart --copy-examples ./juart-examples\n"
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     result.add_argument("--version", action="version", version=f"juart {__version__}")
-    result.add_argument("--driver", choices=["auto", "quartus", "macos"], default="auto")
+    result.add_argument(
+        "--driver",
+        choices=["auto", "quartus", "macos"],
+        default="auto",
+        help="backend: auto selects macos on macOS and quartus on Windows/Linux (default: auto)",
+    )
     discovery = result.add_mutually_exclusive_group()
-    discovery.add_argument("--list-drivers", action="store_true")
-    discovery.add_argument("--list-cables", action="store_true")
+    discovery.add_argument(
+        "--list-drivers",
+        action="store_true",
+        help="print each driver and whether it is available, then exit",
+    )
+    discovery.add_argument(
+        "--list-cables", action="store_true", help="print the detected JTAG cables, then exit"
+    )
     discovery.add_argument(
         "--copy-examples",
         metavar="DIRECTORY",
         help="copy bundled scripts and FPGA examples to a new directory without Quartus",
     )
     result.add_argument("--cable", help="exact cable identifier reported by --list-cables")
-    result.add_argument("--device", type=nonnegative_index, help="driver-reported device index")
-    result.add_argument("--instance", type=nonnegative_index, help="driver-reported UART index")
+    result.add_argument(
+        "--device",
+        type=device_index,
+        help="device position in the JTAG chain, starting at 1 (default: the only device)",
+    )
+    result.add_argument(
+        "--instance",
+        type=instance_index,
+        help="JTAG UART instance ID, 0-255 (default: the only instance)",
+    )
     result.add_argument("--quartus-root", help="Quartus directory (or QUARTUS_ROOTDIR)")
     result.add_argument(
         "--hdl-dir",
@@ -64,6 +97,27 @@ def resolve_driver(driver: str, system: str | None = None) -> str:
     if driver not in {"auto", expected}:
         raise ValueError(f"Driver {driver} is unsupported on {system}; use --driver {expected}.")
     return expected
+
+
+def create_session(transport, target, memory, *, concurrent_io: bool):
+    """Build a session whose logger reports its own failures as session notices."""
+    from juart.logging import JsonLogger
+    from juart.session import Session
+
+    def log_error(message: str) -> None:
+        if session.notify is None:
+            print(f"juart: {message}", file=sys.stderr)
+        else:
+            session.log_error(message)
+
+    session = Session(
+        transport,
+        target,
+        logger=JsonLogger(on_error=log_error),
+        memory=memory,
+        concurrent_io=concurrent_io,
+    )
+    return session
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -114,28 +168,16 @@ async def run(args: argparse.Namespace) -> int:
         )
         return 2
 
-    from juart.logging import JsonLogger
     from juart.memory import MacOSMemory, QuartusMemory
-    from juart.session import Session
     from juart.terminal import run_terminal
 
     transport = (
         macos.MacOSTransport() if driver == "macos" else quartus.QuartusTransport(args.quartus_root)
     )
-
-    def log_error(message: str) -> None:
-        if session.notify is not None:
-            session.notify(message)
-        else:
-            print(f"juart: {message}", file=sys.stderr)
-        if session.on_change is not None:
-            session.on_change()
-
-    session = Session(
+    session = create_session(
         transport,
         Target(args.cable, args.device, args.instance),
-        logger=JsonLogger(on_error=log_error),
-        memory=(
+        (
             MacOSMemory(args.hdl_dir)
             if driver == "macos"
             else QuartusMemory(args.quartus_root, args.hdl_dir)
@@ -145,10 +187,27 @@ async def run(args: argparse.Namespace) -> int:
     return await run_terminal(session, shell=args.shell)
 
 
+def _discard_output_after_hangup() -> None:
+    # Text still buffered for the closed terminal can never be written. Without
+    # this, the interpreter's exit-time flush fails and replaces the exit status.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            descriptor = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(descriptor, stream.fileno())
+            finally:
+                os.close(descriptor)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        return asyncio.run(run(args))
+        status = asyncio.run(run(args))
+        if hasattr(signal, "SIGHUP") and status == 128 + signal.SIGHUP:
+            _discard_output_after_hangup()
+        return status
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError) as exc:

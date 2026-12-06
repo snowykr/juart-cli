@@ -1,7 +1,12 @@
 """Filesystem isolation and structured-record contracts, without UART hardware."""
 
 import asyncio
+import errno
 import json
+import os
+import signal
+import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +53,19 @@ async def test_exclusive_creation_preserves_existing_file(tmp_path):
     assert errors and "last_written=0" in errors[-1]
     assert (await logger.stop())["unwritten"] == 0
     assert logger._process is None
+
+
+async def test_startup_error_names_errno_and_path_once(tmp_path):
+    path = tmp_path / "existing.jsonl"
+    path.write_text("", encoding="utf-8")
+    logger = JsonLogger()
+    with pytest.raises(FileExistsError) as raised:
+        await logger.start(path)
+    expected = FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+    assert str(raised.value) == str(expected)
+    assert raised.value.filename == str(path)
+    assert logger.error == f"log startup failed: {expected}"
+    await logger.stop()
 
 
 @pytest.mark.parametrize("kind", ["missing_parent", "directory", "empty", "nul"])
@@ -321,3 +339,46 @@ def test_invalid_queue_bounds(value):
 def test_invalid_deadlines(value):
     with pytest.raises(ValueError):
         JsonLogger(shutdown_timeout=value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions and signals")
+async def test_worker_is_outside_the_terminal_signal_group_and_ignores_interrupt(tmp_path):
+    path = tmp_path / "interrupted.jsonl"
+    logger = JsonLogger()
+    await logger.start(path)
+    try:
+        pid = logger._process.pid
+        # Terminal-generated signals reach only the foreground group of this session.
+        assert os.getsid(pid) != os.getsid(0)
+        assert os.getpgid(pid) != os.getpgrp()
+        os.kill(pid, signal.SIGINT)
+        logger.emit("rx", data="01")
+        async with asyncio.timeout(3):
+            while logger.last_written != 1 and logger.active:
+                await asyncio.sleep(0.005)
+    finally:
+        result = await logger.stop()
+    assert result == {"last_written": 1, "unwritten": 0, "error": None}
+    assert records(path)[0]["data"] == "01"
+
+
+def test_worker_ends_when_the_parent_pipe_closes(tmp_path):
+    path = tmp_path / "orphaned.jsonl"
+    process = subprocess.Popen(
+        [sys.executable, "-u", str(logging_module._WORKER_PATH), str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert json.loads(process.stdout.readline()) == {"kind": "ready"}
+        if hasattr(signal, "SIGINT") and sys.platform != "win32":
+            process.send_signal(signal.SIGINT)
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0
+        assert json.loads(process.stdout.readline()) == {"kind": "closed"}
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdout.close()
+    assert path.read_text(encoding="utf-8") == ""

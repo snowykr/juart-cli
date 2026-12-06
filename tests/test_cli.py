@@ -20,11 +20,55 @@ def test_help_and_version_do_not_import_vendor_libraries(capsys):
     assert capsys.readouterr().out == f"juart {__version__}\n"
 
 
+def test_help_describes_every_option_with_examples_in_ascii(monkeypatch, capsys):
+    # Python 3.14 argparse can colour option names; compare the plain text.
+    monkeypatch.setenv("NO_COLOR", "1")
+    for variable in ("FORCE_COLOR", "PYTHON_COLORS"):
+        monkeypatch.delenv(variable, raising=False)
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    text = capsys.readouterr().out
+    assert text.isascii()
+    described = " ".join(text.split())
+    for fragment in (
+        "auto selects macos on macOS and quartus on Windows/Linux",
+        "--list-drivers print each driver and whether it is available, then exit",
+        "--list-cables print the detected JTAG cables, then exit",
+        "device position in the JTAG chain, starting at 1",
+        "JTAG UART instance ID, 0-255",
+    ):
+        assert fragment in described
+    examples = text[text.index("examples:") :].splitlines()[1:]
+    assert [line.split()[:2] for line in examples if line.strip()] == [
+        ["juart", "--list-cables"],
+        ["juart", "--cable"],
+        ["juart", "--copy-examples"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--device", "1"], (1, None)),
+        (["--device", "12", "--instance", "0"], (12, 0)),
+        (["--instance", "255"], (None, 255)),
+    ],
+)
+def test_target_indexes_within_the_driver_ranges_are_accepted(args, expected):
+    parsed = parser().parse_args(args)
+    assert (parsed.device, parsed.instance) == expected
+
+
 @pytest.mark.parametrize(
     "args",
     [
         ["--driver", "unimplemented"],
         ["--device", "-1"],
+        ["--device", "0"],
+        ["--device", "1.5"],
+        ["--instance", "-1"],
+        ["--instance", "256"],
+        ["--instance", "999"],
         ["--instance", "NaN"],
         ["--list-cables", "--list-drivers"],
         ["--copy-examples", "examples", "--list-cables"],
@@ -248,3 +292,18 @@ def test_module_entry_point_rejects_noninteractive_input():
     )
     assert result.returncode == 2
     assert "interactive terminal" in result.stderr
+
+
+async def test_session_logger_diagnostics_reach_the_session_or_stderr(capsys):
+    from juart.backends.base import Target
+
+    session = cli.create_session(object(), Target(), None, concurrent_io=True)
+    assert session.concurrent_io and session.memory is None
+    report = session.logger._on_error
+    report("log write failed")
+    assert capsys.readouterr().err == "juart: log write failed\n"
+    messages = []
+    session.notify = messages.append
+    report("log write failed")
+    assert messages == ["log write failed"]
+    assert capsys.readouterr().err == ""

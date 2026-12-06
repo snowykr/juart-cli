@@ -1,11 +1,16 @@
 """Observable session behavior with bounded, explicitly injected transport fakes."""
 
 import asyncio
+import errno
+import os
 from collections import deque
 
 import pytest
 
+from juart import cli
+from juart import logging as logging_module
 from juart import memory as memory_module
+from juart import session as session_module
 from juart.backends import quartus
 from juart.backends.base import Target, TransportError
 from juart.session import Session
@@ -841,6 +846,7 @@ async def test_command_completion_ctrl_d_unknown_and_empty_return(env):
     await session.key(":")
     await session.paste("invalid")
     assert not (await session.key("enter")).ok
+    assert session.last_error == "Unknown command: invalid. Use :help for available commands."
     assert session.context == "TRANSMIT"
     await session.key(":")
     assert (await session.key("enter")).ok
@@ -977,7 +983,13 @@ def test_send_timeout_must_be_finite_positive(timeout):
 
 @pytest.mark.parametrize(
     "command,operation",
-    [("memeset", "memeset"), ("mset", "memeset"), ("memget", "memget"), ("mget", "memget")],
+    [
+        ("memeset", "memeset"),
+        ("memset", "memeset"),
+        ("mset", "memeset"),
+        ("memget", "memget"),
+        ("mget", "memget"),
+    ],
 )
 async def test_memory_connected_order_pinned_target_and_exact_editor_retention(
     memory_env, command, operation
@@ -1044,7 +1056,9 @@ async def test_memory_unavailable_and_prepare_failure_do_not_disconnect(memory_e
     await session.connect()
     session.memory = None
     assert not (await session.execute("memget ram image.hex")).ok
-    assert "unavailable" in session.last_error
+    assert session.last_error == (
+        "Memory preflight failed: Memory commands are unavailable in this session."
+    )
     assert transport.close_calls == 0
     session.memory = memory
     memory.prepare_error = ValueError("input file does not exist")
@@ -1542,8 +1556,12 @@ async def test_memory_shutdown_retries_retained_child_on_repeated_shutdown(memor
 async def test_memory_help_lists_canonical_commands_and_aliases(memory_env):
     session, _, _, messages = memory_env
     assert (await session.execute("help")).ok
-    for name in (":mset", ":memeset", ":mget", ":memget"):
+    for name in (":mset", ":memset", ":mget", ":memget"):
         assert name in messages[-1]
+    # The same wording on every driver; the tool is named when the command runs.
+    assert "Write a .mif/.hex file into a memory instance." in messages[-1]
+    assert "Read a memory instance into a new .mif/.hex file." in messages[-1]
+    assert "Quartus" not in messages[-1]
 
 
 @pytest.mark.parametrize(
@@ -1556,3 +1574,320 @@ async def test_memory_notice_names_the_runner_tool(memory_env, tool, expected):
     await session.connect()
     assert (await session.execute(':memget ram "dump.mif"')).ok
     assert f"Memory memget: running {expected}." in messages
+
+
+@pytest.fixture
+def short_deadlines(monkeypatch):
+    monkeypatch.setattr(session_module, "_LIFECYCLE_DEADLINE", 0.1)
+    monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 0.1)
+    monkeypatch.setattr(session_module, "_READ_TIMEOUT", 0.02)
+    monkeypatch.setattr(session_module, "_READ_MARGIN", 0.03)
+
+
+def state_codes(logger):
+    return [(row["state"], row["code"]) for row in logger.records if row["event"] == "state"]
+
+
+async def test_hanging_connect_reports_a_timeout_and_releases(env, short_deadlines):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+
+    async def hang(target):
+        await asyncio.Event().wait()
+
+    transport.connect = hang
+    await asyncio.wait_for(session.connect(), 2)
+    assert messages == [
+        "Connection failed: timed out after 0.2 s waiting for the driver to connect. "
+        "Check the cable and board power, then use :connect."
+    ]
+    assert state_codes(logger) == [
+        ("CONNECTING", "connect_started"),
+        ("ERROR", "timeout"),
+        ("DISCONNECTED", "released"),
+    ]
+    assert transport.close_calls == 1
+
+
+async def test_hanging_close_reports_a_timeout_and_keeps_ownership(env, short_deadlines):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    release = asyncio.Event()
+    original_close = transport.close
+
+    async def hang():
+        await release.wait()
+        await original_close()
+
+    transport.close = hang
+    await session.connect()
+    del messages[:]
+    await asyncio.wait_for(session.disconnect(), 2)
+    assert messages == [
+        "Release failed; transport ownership is unconfirmed: timed out after 0.2 s "
+        "waiting for the driver to close. Use :disconnect to retry."
+    ]
+    assert state_codes(logger)[-2:] == [
+        ("DISCONNECTING", "disconnect_started"),
+        ("ERROR", "timeout"),
+    ]
+    assert session.state == "ERROR"
+    await session.connect()
+    assert "Release is not confirmed" in messages[-1]
+    release.set()
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
+    assert state_codes(logger)[-1] == ("DISCONNECTED", "released")
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_hanging_read_reports_a_timeout_and_releases(env, short_deadlines, concurrent):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    session.concurrent_io = concurrent
+
+    async def hang(max_bytes, timeout):
+        await asyncio.Event().wait()
+
+    transport.read = hang
+    await session.connect()
+    await asyncio.wait_for(session._rx_task, 2)
+    await asyncio.wait_for(session.wait_idle(), 2)
+    assert messages[1:] == [
+        "Transport failed: timed out after 0.05 s waiting for the driver to read. "
+        "Check the cable and board power, then use :connect."
+    ]
+    assert state_codes(logger)[-2:] == [("ERROR", "timeout"), ("DISCONNECTED", "released")]
+    assert transport.close_calls == 1
+
+
+@pytest.mark.parametrize("operation", ["connect", "close"])
+async def test_backend_timeout_message_arrives_before_the_session_deadline(
+    env, short_deadlines, monkeypatch, operation
+):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    failed = False
+    # Never reached here: wide enough that a stalled test host cannot expire it.
+    monkeypatch.setattr(session_module, "_LIFECYCLE_MARGIN", 5.0)
+
+    async def backend(*args):
+        nonlocal failed
+        if failed:
+            return
+        failed = True
+        # A backend reports only after its own deadline and after reaping its worker.
+        await asyncio.sleep(session_module._LIFECYCLE_DEADLINE + 0.02)
+        raise TransportError("backend timed out; worker reaped.", code="timeout")
+
+    setattr(transport, operation, backend)
+    await session.connect()
+    if operation == "close":
+        del messages[:]
+        await session.disconnect()
+    expected = (
+        "Connection failed: backend timed out; worker reaped."
+        if operation == "connect"
+        else "Release failed; transport ownership is unconfirmed: "
+        "backend timed out; worker reaped. Use :disconnect to retry."
+    )
+    assert messages == [expected]
+    # A timeout the backend reports is a timeout, whichever side noticed it.
+    assert ("ERROR", "timeout") in state_codes(logger)
+    assert ("ERROR", "release_failed") not in state_codes(logger)
+    if operation == "close":
+        # Ownership stays unconfirmed until a release succeeds.
+        assert session._owns_transport and session.state == "ERROR"
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
+
+
+async def test_close_failure_other_than_a_timeout_stays_a_release_failure(env):
+    session, transport, messages, _, logger, _ = env
+    logger.active = True
+    failed = False
+
+    async def close():
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise TransportError("driver refused the close.", code="driver")
+
+    transport.close = close
+    await session.connect()
+    del messages[:]
+    await session.disconnect()
+    assert messages == [
+        "Release failed; transport ownership is unconfirmed: driver refused the close."
+    ]
+    assert ("ERROR", "release_failed") in state_codes(logger)
+    assert session._owns_transport
+    await session.disconnect()
+    assert session.state == "DISCONNECTED"
+
+
+@pytest.fixture
+async def real_log(tmp_path):
+    # The CLI's own wiring: logger diagnostics and command results share one sink.
+    session = cli.create_session(FakeTransport(), Target(), None, concurrent_io=False)
+    messages = []
+    session.notify = messages.append
+    yield session, messages, tmp_path
+    await session.shutdown()
+
+
+async def test_log_start_confirms_the_resolved_path_and_stop_reports_once(real_log, monkeypatch):
+    session, messages, tmp_path = real_log
+    monkeypatch.chdir(tmp_path)
+    assert (await session.execute(":log start relative.jsonl")).ok
+    shown = os.path.abspath("relative.jsonl")
+    assert os.path.isabs(shown) and os.path.samefile(shown, tmp_path / "relative.jsonl")
+    assert messages == [f"Logging to {shown}."]
+    assert session.logger.active
+    assert (await session.execute(":log stop")).ok
+    assert messages[1:] == ["Log stopped: last sequence 1, unwritten 0."]
+    assert (tmp_path / "relative.jsonl").read_text(encoding="utf-8").count("log_started") == 1
+
+
+async def test_log_start_expands_the_home_directory(real_log, monkeypatch):
+    session, messages, tmp_path = real_log
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert (await session.execute(":log start ~/home.jsonl")).ok
+    assert messages == [f"Logging to {tmp_path / 'home.jsonl'}."]
+    assert (await session.execute(":log stop")).ok
+    assert (tmp_path / "home.jsonl").is_file()
+
+
+async def test_log_start_failure_is_one_clean_notice_and_quit_adds_none(real_log):
+    session, messages, tmp_path = real_log
+    path = tmp_path / "existing.jsonl"
+    path.write_text("kept\n", encoding="utf-8")
+    assert not (await session.execute(f':log start "{path}"')).ok
+    expected = FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+    assert messages == [f"Log command failed: {expected}"]
+    assert path.read_text(encoding="utf-8") == "kept\n"
+    await session.shutdown()
+    assert messages[1:] == ["Already disconnected.", "Discarded 0 pending byte(s)."]
+
+
+async def test_log_stop_while_idle_says_logging_is_not_active(real_log):
+    session, messages, tmp_path = real_log
+    assert (await session.execute(":log stop")).ok
+    assert messages == ["Logging is not active."]
+
+
+async def test_log_failure_while_running_is_reported_once_then_stop_is_idle(real_log):
+    session, messages, tmp_path = real_log
+    await session.execute(f':log start "{tmp_path / "broken.jsonl"}"')
+    del messages[:]
+    session.logger.emit("shell", command="never logged")
+    assert messages == ["invalid log record: unsupported log event; last_written=0"]
+    assert (await session.execute(":log stop")).ok
+    await session.shutdown()
+    assert messages[1:] == [
+        "Logging is not active.",
+        "Already disconnected.",
+        "Discarded 0 pending byte(s).",
+    ]
+
+
+@pytest.mark.parametrize("action", ["stop", "quit"])
+async def test_log_stop_failure_is_one_notice_with_the_reason(real_log, monkeypatch, action):
+    session, messages, tmp_path = real_log
+    worker = tmp_path / "stalled_worker.py"
+    worker.write_text(
+        "import json, sys, time\n"
+        "open(sys.argv[1], 'x').close()\n"
+        "print(json.dumps({'kind': 'ready'}), flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(logging_module, "_WORKER_PATH", worker)
+    session.logger._timeout = 0.25
+    await session.execute(f':log start "{tmp_path / "stalled.jsonl"}"')
+    del messages[:]
+    if action == "stop":
+        assert not (await session.execute(":log stop")).ok
+    else:
+        await session.shutdown()
+    report = "Log stopped: last sequence 0, unwritten 1. Error: log shutdown timed out."
+    lifecycle = (
+        [] if action == "stop" else ["Already disconnected.", "Discarded 0 pending byte(s)."]
+    )
+    assert messages == [*lifecycle, report]
+
+
+async def test_requested_connect_names_the_resolved_target_once(env):
+    session, transport, messages, *_ = env
+    await session.connect()
+    assert messages == ["Connected: cable selected, device 2, instance 3."]
+    await session.connect()
+    assert messages[1:] == ["Already connected."]
+    assert (await session.execute(":reconnect")).ok
+    assert messages[2:] == ["Connected: cable selected, device 2, instance 3."]
+    transport.info = lambda: {"driver": "test"}
+    session.target = Target()
+    assert (await session.execute(":r")).ok
+    assert messages[-1] == "Connected: cable unavailable, device unavailable, instance unavailable."
+
+
+async def test_failed_connect_and_memory_restore_do_not_announce_a_connection(memory_env):
+    session, transport, memory, messages = memory_env
+    transport.connect_error = TransportError("no cable", code="target")
+    await session.connect()
+    assert not any(message.startswith("Connected:") for message in messages)
+    transport.connect_error = None
+    await session.connect()
+    del messages[:]
+    assert (await session.execute(":memset ram image.hex")).ok
+    assert session.state == "CONNECTED"
+    assert "Memory access released; restoring the original UART target." in messages
+    assert not any(message.startswith("Connected:") for message in messages)
+
+
+async def test_info_prints_the_same_leading_keys_for_every_driver(env):
+    session, transport, messages, *_ = env
+    assert (await session.execute(":info")).ok
+    assert messages[-1].splitlines() == [
+        "driver: test",
+        "cable: unavailable",
+        "device: unavailable",
+        "instance: unavailable",
+        "state: DISCONNECTED",
+    ]
+    await session.connect()
+    transport.info = lambda: {
+        "driver": "macos",
+        "connected": True,
+        "cable": "selected",
+        "device": 2,
+        "instance": 3,
+        "worker_pid": None,
+        "high_water": {"ring": 12, "tx": 0},
+        "epoch": 4,
+    }
+    assert (await session.execute(":i")).ok
+    assert messages[-1].splitlines() == [
+        "driver: macos",
+        "cable: selected",
+        "device: 2",
+        "instance: 3",
+        "state: CONNECTED",
+        "metadata.connected: True",
+        "metadata.worker_pid: unavailable",
+        "metadata.high_water.ring: 12",
+        "metadata.high_water.tx: 0",
+        "metadata.epoch: 4",
+    ]
+    transport.info = lambda: 1 / 0
+    assert (await session.execute(":info")).ok
+    assert messages[-1].splitlines()[0] == "driver: unavailable"
+
+
+async def test_status_keeps_its_single_line_summary(env):
+    session, *_ = env
+    assert session.status() == (
+        "[disconnected] [direct] [transmit] pending=0/4096 [idle] "
+        "view=text log=off shell=not selected last_error=none"
+    )

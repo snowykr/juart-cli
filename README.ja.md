@@ -151,7 +151,7 @@ quartus_sh -t build.tcl echo_memory
 | `--device N` | 正の JTAG デバイス番号（macOS では TDO に最も近いデバイスが `1`）。 |
 | `--instance N` | JTAG UART ランタイム ID（`0`〜`255`）。macOS では HDL ID・ハブアドレス・一覧の添字ではありません。 |
 | `--quartus-root PATH` | Quartus インストール先（`QUARTUS_ROOTDIR` より優先）。macOS は明示指定を拒否し、環境変数は無視します。 |
-| `--shell PATH` | `:!` で使用するシェル実行ファイル（`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`）。 |
+| `--shell PATH` | `:!` で使用するシェル実行ファイル（`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `tcsh`。macOS と Linux ではその他のシェルも使用できます）。 |
 | `--hdl-dir PATH` | `memset.tcl` / `memget.tcl` を含むカスタムスクリプトディレクトリ。デフォルトは同梱スクリプトです。 |
 | `--copy-examples DIRECTORY` | 同梱スクリプトと FPGA ソースを新規ディレクトリにコピーして終了します。既存の出力先は上書きしません。 |
 
@@ -175,7 +175,7 @@ quartus_sh -t build.tcl echo_memory
 | `:view text\|hex` | 受信表示をエスケープ済みテキストと大文字 HEX 表示の間で切り替えます。 |
 | `:log start <path>` | 新規 JSONL ログファイルを排他作成して記録開始（空白を含むパスは引用符で囲みます）。 |
 | `:log stop` | 記録中の JSONL ログをフラッシュして閉じます。 |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` または `.hex` ファイルからメモリインスタンスへ書き込みます。 |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` または `.hex` ファイルからメモリインスタンスへ書き込みます（`:memeset` も使用できます）。 |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | メモリインスタンスを新規 `.mif` または `.hex` ファイルへ読み出します。既存の出力先は拒否します。 |
 | `:! [command]` | 外部コマンドを実行、または対話シェルを起動（事前に `:d` で `DISCONNECTED` 状態にする必要があります）。 |
 | `::` | リテラルの `:` を送信（`direct`）または挿入（`buffer`）します。 |

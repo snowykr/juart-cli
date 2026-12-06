@@ -1,6 +1,8 @@
 """Exercise the real prompt_toolkit parser without a terminal or FPGA."""
 
 import asyncio
+import re
+import signal
 from contextlib import asynccontextmanager
 
 import pytest
@@ -12,7 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from juart import terminal
 from juart.logging import JsonLogger
 from juart.session import Session
-from juart.terminal import _Terminal, render_rx, run_terminal
+from juart.terminal import RxLines, _Terminal, render_rx, run_terminal
 
 
 class RecordingOutput(DummyOutput):
@@ -188,6 +190,91 @@ def test_render_rx_escapes_all_unsafe_bytes_and_hex_preserves_every_byte():
     assert bytes.fromhex(render_rx(data, "hex")) == data
     assert render_rx(b"Hello\r\n\t!", "text") == "Hello\r\n\t!"
     assert render_rx(b"\x1b[2J\x07", "text") == "\\x1B[2J\\x07"
+
+
+def rx_rows(output):
+    return re.findall(r"\[RX\] ?([^\r\n]*)", output.text)
+
+
+def test_rx_lines_are_independent_of_read_boundaries():
+    stream = b"Hello, world\r\nsecond\rthird\n\nlast\r\n"
+    expected = [b"Hello, world", b"second", b"third", b"", b"last"]
+    whole = RxLines()
+    assert whole.feed(stream) == expected and not whole.pending
+    for first in range(len(stream) + 1):
+        for second in range(first, len(stream) + 1):
+            lines = RxLines()
+            chunks = (stream[:first], stream[first:second], stream[second:])
+            assert [line for chunk in chunks for line in lines.feed(chunk)] == expected
+            assert not lines.pending and lines.flush() == []
+
+
+def test_rx_lines_keep_and_release_an_unterminated_tail(monkeypatch):
+    lines = RxLines()
+    assert lines.feed(b"Hel") == [] and lines.feed(b"lo") == []
+    assert lines.pending
+    assert lines.flush() == [b"Hello"]
+    assert not lines.pending and lines.flush() == []
+    # The terminator of an already shown partial line ends it without an empty line.
+    for terminator in (b"\r\n", b"\r", b"\n"):
+        assert lines.feed(b"prompt> ") == [] and lines.flush() == [b"prompt> "]
+        assert lines.feed(terminator + b"next\n") == [b"next"]
+    assert lines.feed(b"shown") == [] and lines.flush() == [b"shown"]
+    assert lines.feed(b"\r") == [] and lines.feed(b"\n") == []
+    assert lines.feed(b"\n") == [b""]
+    monkeypatch.setattr(terminal, "RX_TAIL_LIMIT", 8)
+    assert lines.feed(b"1234567") == []
+    assert lines.feed(b"89") == [b"123456789"]
+    assert lines.feed(b"\nabc\n") == [b"abc"]
+
+
+async def test_rx_line_split_across_reads_is_one_row(monkeypatch):
+    monkeypatch.setattr(terminal, "RX_IDLE_FLUSH_SECONDS", 30)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        for chunk in (b"Hel", b"lo, wor", b"ld\r", b"\nnext line\r\n"):
+            await transport.incoming.put(chunk)
+        await eventually(lambda: "next line" in output.text)
+        assert rx_rows(output) == ["Hello, world", "next line"]
+        assert not ui.rx_lines.pending and ui.rx_timer is None
+
+
+async def test_rx_tail_is_shown_after_idle_period_without_an_empty_row(monkeypatch):
+    monkeypatch.setattr(terminal, "RX_IDLE_FLUSH_SECONDS", 0.02)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        await transport.incoming.put(b"login: ")
+        await eventually(lambda: "[RX] login: " in output.text)
+        await transport.incoming.put(b"\r\nwelcome\r\n")
+        await eventually(lambda: "welcome" in output.text)
+        assert rx_rows(output) == ["login: ", "welcome"]
+
+
+@pytest.mark.parametrize("trigger", ["notice", "view", "disconnect", "quit"])
+async def test_rx_tail_is_flushed_in_order_before_notices_and_state_changes(monkeypatch, trigger):
+    monkeypatch.setattr(terminal, "RX_IDLE_FLUSH_SECONDS", 30)
+    async with running(auto_connect=True) as (ui, pipe, transport, output):
+        await transport.incoming.put(b"partial")
+        await eventually(lambda: ui.rx_lines.pending)
+        assert "[RX]" not in output.text
+        if trigger == "notice":
+            ui.session.notify("a notice")
+            await eventually(lambda: "a notice" in output.text)
+            assert output.text.index("[RX] partial") < output.text.index("[juart] a notice")
+        elif trigger == "view":
+            pipe.send_text(":view hex\r")
+            await eventually(lambda: "[RX] partial" in output.text)
+            await transport.incoming.put(b"\r\n")
+            await eventually(lambda: "[RX] 0D 0A" in output.text)
+            assert rx_rows(output) == ["partial", "0D 0A"]
+        elif trigger == "disconnect":
+            pipe.send_text(":d\r")
+            await eventually(lambda: "[RX] partial" in output.text)
+        else:
+            pipe.send_text(":q\r")
+            # Closing is marked before the release that flushes the tail.
+            await eventually(lambda: ui.session.closed and not ui.rx_lines.pending)
+        assert not ui.rx_lines.pending and ui.rx_timer is None
+    assert output.text.index("[RX] partial") < output.text.index("Discarded 0 pending byte(s).")
+    assert rx_rows(output)[0] == "partial"
 
 
 async def test_actual_direct_sequences_controls_navigation_and_colon_escape():
@@ -668,3 +755,214 @@ async def test_final_diagnostic_flush_failure_releases_resources_and_restores_ho
             await asyncio.gather(task, return_exceptions=True)
             await session.shutdown()
             await logger.stop()
+
+
+EXIT_SIGNALS = [
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("signum", EXIT_SIGNALS)
+async def test_termination_signal_takes_the_quit_path_and_reports_the_signal(
+    monkeypatch, tmp_path, signum, fallback
+):
+    if fallback:
+        # Windows event loops have no add_signal_handler/remove_signal_handler.
+        loop = asyncio.get_running_loop()
+        for name in ("add_signal_handler", "remove_signal_handler"):
+
+            def unavailable(number, *args, supported=getattr(loop, name)):
+                if number in EXIT_SIGNALS:
+                    raise NotImplementedError
+                return supported(number, *args)
+
+            monkeypatch.setattr(loop, name, unavailable)
+    original = signal.getsignal(signum)
+    transport = MemoryTransport()
+    logger = JsonLogger()
+    await logger.start(tmp_path / "terminated.jsonl")
+    session = Session(transport, logger=logger)
+    output = RecordingOutput()
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(run_terminal(session, input=pipe, output=output))
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            pipe.send_text(":buffer\rabc")
+            await eventually(lambda: session.buffer == "abc")
+            # Never raise a signal that would end the test run itself.
+            assert signal.getsignal(signum) not in (signal.SIG_DFL, original)
+            signal.raise_signal(signum)
+            assert await asyncio.wait_for(task, 3) == 128 + signum
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+            await logger.stop()
+    assert signal.getsignal(signum) is original
+    assert session.closed and session.state == "DISCONNECTED"
+    assert transport.close_calls == 1 and not transport.connected
+    assert not logger.active and logger._process is None
+    assert "Discarded 3 pending byte(s)." in output.text
+
+
+async def test_ignored_termination_signal_stays_ignored():
+    signum = EXIT_SIGNALS[0]
+    original = signal.signal(signum, signal.SIG_IGN)
+    try:
+        async with running() as (ui, pipe, transport, output):
+            assert signal.getsignal(signum) is signal.SIG_IGN
+            signal.raise_signal(signum)
+            await asyncio.sleep(0.02)
+            assert ui.exit_signal is None and not ui.app.is_done
+        assert signal.getsignal(signum) is signal.SIG_IGN
+    finally:
+        signal.signal(signum, original)
+
+
+async def test_repeated_termination_signal_does_not_interrupt_release():
+    signum = EXIT_SIGNALS[0]
+    transport = MemoryTransport()
+    closing = asyncio.Event()
+    finish = asyncio.Event()
+    original_close = transport.close
+
+    async def slow_close():
+        closing.set()
+        await finish.wait()
+        await original_close()
+
+    transport.close = slow_close
+    session = Session(transport)
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_terminal(session, input=pipe, output=RecordingOutput(), auto_connect=True)
+        )
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            assert signal.getsignal(signum) is not signal.SIG_DFL
+            signal.raise_signal(signum)
+            await asyncio.wait_for(closing.wait(), 3)
+            signal.raise_signal(signum)
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            finish.set()
+            assert await asyncio.wait_for(task, 3) == 128 + signum
+        finally:
+            finish.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+    assert transport.close_calls == 1 and not transport.connected
+
+
+async def test_signal_exit_tolerates_a_closed_terminal(monkeypatch):
+    class ClosedOutput(RecordingOutput):
+        closed = False
+
+        def flush(self):
+            if self.closed:
+                raise OSError(5, "Input/output error")
+            super().flush()
+
+    signum = EXIT_SIGNALS[0]
+    transport = MemoryTransport()
+    session = Session(transport)
+    output = ClosedOutput()
+    with create_pipe_input() as pipe:
+        task = asyncio.create_task(
+            run_terminal(session, input=pipe, output=output, auto_connect=True)
+        )
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            assert signal.getsignal(signum) is not signal.SIG_DFL
+            output.closed = True
+            signal.raise_signal(signum)
+            assert await asyncio.wait_for(task, 3) == 128 + signum
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+    assert session.closed and session.state == "DISCONNECTED"
+    assert transport.close_calls == 1 and not transport.connected
+
+
+async def test_interrupt_still_queued_when_the_shell_exits_does_not_quit(monkeypatch):
+    monkeypatch.setattr(terminal, "resolve_shell", lambda explicit=None: "/test/sh")
+
+    async def shell_runner(command, executable):
+        # The terminal signals the child and juart together. Under load the
+        # child's exit can be observed while juart's own signal is still queued.
+        asyncio.get_running_loop().call_soon(get_app().key_processor.send_sigint)
+        return 130
+
+    monkeypatch.setattr(terminal, "run_shell", shell_runner)
+    async with running() as (ui, pipe, transport, output):
+        pipe.send_text(":! interrupted\r")
+        await eventually(lambda: "Shell exited with status 130." in output.text)
+        await asyncio.sleep(0.02)
+        assert not ui.session.closed and not ui.app.is_done
+        assert ui.session.context == "TRANSMIT"
+
+
+@pytest.mark.parametrize("command", ["", " echo ok"])
+async def test_unusable_shell_is_reported_at_first_use_and_names_the_option(monkeypatch, command):
+    calls = []
+
+    async def unexpected_shell(text, executable):
+        calls.append(text)
+        return 0
+
+    monkeypatch.setattr(terminal, "run_shell", unexpected_shell)
+    session = Session(MemoryTransport())
+    output = RecordingOutput()
+    with create_pipe_input() as pipe:
+        ui = _Terminal(
+            session,
+            shell="juart-shell-does-not-exist",
+            input=pipe,
+            output=output,
+            auto_connect=False,
+        )
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: bool(ui.tasks))
+            pipe.send_text(":s\r")
+            await eventually(lambda: "shell=not selected" in output.text)
+            assert "Shell" not in output.text
+            pipe.send_text(f":buffer\rab:!{command}\r")
+            await eventually(lambda: "Shell unavailable:" in output.text)
+            assert (
+                "[juart] Shell unavailable: Shell executable not found: "
+                "juart-shell-does-not-exist. Select another with --shell <path>."
+            ) in output.text
+            assert calls == []
+            assert session.context == "TRANSMIT" and session.buffer == "ab"
+            pipe.send_text(":q\r")
+            assert await asyncio.wait_for(task, 3) == 0
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+
+
+async def test_first_screen_shows_a_command_hint_and_the_connected_target():
+    class NamedTransport(MemoryTransport):
+        def info(self):
+            return {"driver": "test", "target": {"cable": "bench", "device": 1, "instance": 0}}
+
+    async with running(auto_connect=True, transport=NamedTransport()) as (ui, pipe, _, output):
+        hint = "[juart] Type : to enter a command - :h shows help, :q quits."
+        connected = "[juart] Connected: cable bench, device 1, instance 0."
+        await eventually(lambda: connected in output.text)
+        assert output.text.count(hint) == 1
+        assert output.text.index(hint) < output.text.index(connected)
+        pipe.send_text(":nope\r")
+        await eventually(lambda: "[juart] Unknown command: nope." in output.text)
+        pipe.send_text(":i\r")
+        await eventually(lambda: "[juart] state: CONNECTED" in output.text)
+        assert "[juart] driver: test" in output.text and "[juart] cable: bench" in output.text

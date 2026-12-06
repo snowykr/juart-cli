@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import signal
 from typing import TYPE_CHECKING
 
 from prompt_toolkit import Application
@@ -24,6 +26,17 @@ if TYPE_CHECKING:
     from juart.session import Session
 
 
+# Requests to end the process: kill, a closed terminal window, console Ctrl+Break.
+EXIT_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+)
+
+# An unterminated tail (a prompt, for example) is shown after this much silence.
+RX_IDLE_FLUSH_SECONDS = 0.1
+# A device that never ends a line cannot hold back more than this many bytes.
+RX_TAIL_LIMIT = 4096
+
+
 def render_rx(data: bytes, view: str = "text") -> str:
     """Render bytes without allowing device-controlled terminal escape sequences."""
     if view == "hex":
@@ -31,6 +44,52 @@ def render_rx(data: bytes, view: str = "text") -> str:
     return "".join(
         chr(byte) if byte in (9, 10, 13) or 32 <= byte <= 126 else f"\\x{byte:02X}" for byte in data
     )
+
+
+class RxLines:
+    """Assemble text-view bytes into display lines, whatever the read boundaries.
+
+    CR, LF and CRLF each end exactly one line, as they do within a single read.
+    """
+
+    def __init__(self) -> None:
+        self._tail = bytearray()
+        # The last byte was CR; a directly following LF belongs to the same break.
+        self._after_cr = False
+        # The start of the current line was already shown by flush(); the
+        # terminator that ends it must not add an empty line.
+        self._shown = False
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._tail)
+
+    def feed(self, data: bytes) -> list[bytes]:
+        """Return the lines completed by ``data`` and keep the unterminated rest."""
+        if not data:
+            return []
+        if self._after_cr and data[:1] == b"\n":
+            data = data[1:]
+        self._after_cr = False
+        *lines, tail = re.split(rb"\r\n|\r|\n", bytes(self._tail) + data)
+        if lines:
+            if self._shown and not lines[0]:
+                del lines[0]
+            self._shown = False
+            self._after_cr = data.endswith(b"\r")
+        self._tail = bytearray(tail)
+        if len(self._tail) >= RX_TAIL_LIMIT:
+            lines.extend(self.flush())
+        return lines
+
+    def flush(self) -> list[bytes]:
+        """Release the unterminated tail as a line of its own."""
+        if not self._tail:
+            return []
+        line = bytes(self._tail)
+        self._tail.clear()
+        self._shown = True
+        return [line]
 
 
 def _safe_text(text: str, *, column: int = 0) -> str:
@@ -72,6 +131,9 @@ class _Terminal:
         self.shell_task: asyncio.Task | None = None
         self.shell_executable: str | None = None
         self.return_code = 0
+        self.exit_signal: int | None = None
+        self.rx_lines = RxLines()
+        self.rx_timer: asyncio.TimerHandle | None = None
         self.status_control = FormattedTextControl(self.status)
         self.editor_control = FormattedTextControl(self.editor, focusable=True, show_cursor=True)
         self.app: Application[int] = Application(
@@ -128,17 +190,46 @@ class _Terminal:
         )
 
     def notify(self, text: str) -> None:
+        # Received bytes held for line assembly precede the notice they arrived before.
+        self.flush_rx()
         # FormattedText is deliberately plain text, never ANSI/HTML.
         lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
         self.output_queue.put_nowait(("juart", "\n".join(_safe_text(line) for line in lines)))
         self.app.invalidate()
 
     def on_rx(self, data: bytes) -> None:
-        if data:
-            self.output_queue.put_nowait(("RX", render_rx(data, self.session.view)))
+        if data and self.session.view == "hex":
+            # Hex view has no line structure: each read stays one row of byte pairs.
+            self.flush_rx()
+            self.rx_lines = RxLines()
+            self.output_queue.put_nowait(("RX", render_rx(data, "hex")))
+        elif data:
+            self.queue_rx(self.rx_lines.feed(data))
+            self.cancel_rx_timer()
+            if self.rx_lines.pending:
+                self.rx_timer = asyncio.get_running_loop().call_later(
+                    RX_IDLE_FLUSH_SECONDS, self.flush_rx
+                )
         self.app.invalidate()
 
+    def queue_rx(self, lines: list[bytes]) -> None:
+        if lines:
+            self.output_queue.put_nowait(("RX", "\n".join(render_rx(line) for line in lines)))
+
+    def cancel_rx_timer(self) -> None:
+        if self.rx_timer is not None:
+            self.rx_timer.cancel()
+            self.rx_timer = None
+
+    def flush_rx(self) -> None:
+        self.cancel_rx_timer()
+        if self.rx_lines.pending:
+            self.queue_rx(self.rx_lines.flush())
+            self.app.invalidate()
+
     def changed(self) -> None:
+        if self.session.view != "text" or self.session.state != "CONNECTED":
+            self.flush_rx()
         if self.session.memory_active:
             # Input already queued with the command must not become UART data later.
             while not self.input_queue.empty():
@@ -224,13 +315,58 @@ class _Terminal:
                         self.print_message(*self.pending_output)
                         self.pending_output = None
 
+    def exit_app(self) -> None:
+        # A signal and a quit command can both ask; the first request ends the app.
+        if self.app.future is not None and not self.app.future.done():
+            self.app.exit(result=self.return_code)
+
+    def terminate(self, signum: int) -> None:
+        """End through the same release path as quitting; run() reports the signal."""
+        if self.exit_signal is None:
+            self.exit_signal = signum
+        self.exit_app()
+
+    def watch_exit_signals(self) -> list[tuple[int, object]]:
+        """Route termination signals to an orderly shutdown; return what to restore."""
+        loop = asyncio.get_running_loop()
+        watched: list[tuple[int, object]] = []
+        for signum in EXIT_SIGNALS:
+            try:
+                previous = signal.getsignal(signum)
+                if previous is signal.SIG_IGN:
+                    # Deliberately ignored by the caller (nohup, for example).
+                    continue
+                try:
+                    loop.add_signal_handler(signum, self.terminate, signum)
+                except NotImplementedError:
+                    # Windows event loops: the handler runs in the main thread.
+                    signal.signal(
+                        signum,
+                        lambda number, frame: loop.call_soon_threadsafe(self.terminate, number),
+                    )
+            except (ValueError, RuntimeError, OSError):
+                # Signal handlers exist only in the main thread of the main interpreter.
+                continue
+            watched.append((signum, previous))
+        return watched
+
+    def restore_exit_signals(self, watched: list[tuple[int, object]]) -> None:
+        loop = asyncio.get_running_loop()
+        for signum, previous in watched:
+            try:
+                loop.remove_signal_handler(signum)
+            except NotImplementedError:
+                pass
+            if previous is not None:
+                signal.signal(signum, previous)
+
     async def handle_result(self, result: CommandResult | None) -> bool:
         if result is None:
             return False
         if result.exit_requested:
             if not result.ok:
                 self.return_code = 1
-            self.app.exit(result=self.return_code)
+            self.exit_app()
             return True
         if result.shell_requested:
             await self.invoke_shell(result.shell_command)
@@ -247,7 +383,11 @@ class _Terminal:
         self.app.invalidate()
         try:
             if self.shell_executable is None:
-                self.shell_executable = resolve_shell(self.shell)
+                try:
+                    self.shell_executable = resolve_shell(self.shell)
+                except (OSError, ValueError) as exc:
+                    self.notify(f"Shell unavailable: {exc}")
+                    return
                 session.shell = self.shell_executable
             async with self.output_lock:
                 async with in_terminal():
@@ -256,6 +396,9 @@ class _Terminal:
                     self.shell_task = asyncio.current_task()
                     try:
                         status = await run_shell(command, self.shell_executable)
+                        # The Ctrl+C that ended the child signalled juart too. Handle
+                        # that queued signal while the context still says SHELL.
+                        await asyncio.sleep(0)
                     finally:
                         self.shell_task = None
             self.notify(f"Shell exited with status {status}.")
@@ -303,11 +446,15 @@ class _Terminal:
             self.shell_task.cancel()
 
     def start(self) -> None:
+        if self.exit_signal is not None:
+            self.exit_app()
         try:
             self.shell_executable = resolve_shell(self.shell)
             self.session.shell = self.shell_executable
-        except (OSError, ValueError) as exc:
-            self.notify(f"Shell unavailable: {exc}")
+        except (OSError, ValueError):
+            # Only `:!` needs a shell; it reports the problem when it is used.
+            pass
+        self.notify("Type : to enter a command - :h shows help, :q quits.")
         if self.auto_connect:
             self.input_queue.put_nowait(("connect", ""))
         self.tasks = [
@@ -330,6 +477,8 @@ class _Terminal:
             self.changed,
         )
         failures: list[BaseException] = []
+        # Watched until release has finished: a repeated signal must not cut it short.
+        watched = self.watch_exit_signals()
         try:
             try:
                 result = await self.app.run_async(pre_run=self.start)
@@ -365,6 +514,7 @@ class _Terminal:
                     failures.append(exc)
                 finally:
                     try:
+                        self.flush_rx()
                         # run_async restored cooked mode; show final discard/close notices.
                         if self.pending_output is not None:
                             self.print_message(*self.pending_output)
@@ -376,13 +526,20 @@ class _Terminal:
         except BaseException as exc:
             failures.append(exc)
         finally:
+            self.cancel_rx_timer()
             session.notify, session.on_rx, session.on_change = previous
+            self.restore_exit_signals(watched)
+        if self.exit_signal is not None:
+            # A closed terminal makes every remaining write fail; that is not a new error.
+            failures = [failure for failure in failures if not isinstance(failure, OSError)]
         if failures:
             failure = failures[0]
             for extra in failures[1:]:
                 if extra is not failure:
                     failure.add_note(f"Additional terminal cleanup failure: {extra!r}")
             raise failure
+        if self.exit_signal is not None:
+            return 128 + self.exit_signal
         return self.return_code
 
 

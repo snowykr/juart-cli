@@ -151,7 +151,7 @@ quartus_sh -t build.tcl echo_memory
 | `--device N` | 양수 JTAG 디바이스 번호(macOS에서는 TDO에 가장 가까운 디바이스가 `1`). |
 | `--instance N` | JTAG UART 런타임 ID(`0`–`255`); macOS에서는 HDL ID·허브 주소·목록 인덱스가 아닙니다. |
 | `--quartus-root PATH` | Quartus 설치 디렉터리(`QUARTUS_ROOTDIR`보다 우선). macOS에서는 명시적 지정 거부, 환경 변수 무시. |
-| `--shell PATH` | `:!`에 사용할 셸 실행 파일(`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
+| `--shell PATH` | `:!`에 사용할 셸 실행 파일(`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `tcsh`. macOS와 Linux에서는 그 밖의 셸도 사용할 수 있습니다). |
 | `--hdl-dir PATH` | `memset.tcl` / `memget.tcl`이 있는 사용자 스크립트 디렉터리. 기본값은 내장 스크립트입니다. |
 | `--copy-examples DIRECTORY` | 내장 스크립트와 FPGA 소스를 새 디렉터리로 복사하고 종료합니다. 기존 대상은 덮어쓰지 않습니다. |
 
@@ -175,7 +175,7 @@ quartus_sh -t build.tcl echo_memory
 | `:view text\|hex` | 수신 표시를 이스케이프된 텍스트와 대문자 HEX 간에 전환합니다. |
 | `:log start <path>` | 새 JSONL 로그 파일을 배타적으로 생성해 기록 시작(공백이 포함된 경로는 따옴표로 감쌈). |
 | `:log stop` | 활성 JSONL 로그 파일을 플러시하고 닫습니다. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다. |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | `.mif` 또는 `.hex` 파일로 메모리 인스턴스를 씁니다(`:memeset`도 사용할 수 있습니다). |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽습니다. 기존 대상 파일은 거부합니다. |
 | `:! [command]` | 셸 명령을 실행하거나 대화형 셸을 엽니다(`:d`로 `DISCONNECTED` 상태가 먼저 필요). |
 | `::` | 리터럴 `:`를 전송(`direct`)하거나 버퍼에 삽입(`buffer`)합니다. |

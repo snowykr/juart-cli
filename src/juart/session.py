@@ -1,6 +1,7 @@
 """Session/editor state and bounded, serialized byte transport orchestration."""
 
 import asyncio
+import os
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,23 @@ from .commands import (
     parse_log,
     parse_memory,
 )
+
+# Each backend bounds connect and close at 3.0 s, and a read at the timeout it is
+# given, then reports the failure in its own words after releasing its worker.
+# The session deadlines only catch a driver that does not answer at all, so each
+# one is longer by a margin that lets the backend's own message arrive first.
+_LIFECYCLE_DEADLINE = 3.0
+_LIFECYCLE_MARGIN = 1.0
+_READ_TIMEOUT = 0.5
+_READ_MARGIN = 0.25
+
+
+def _timed_out(operation: str, seconds: float, advice: str) -> TransportError:
+    # TimeoutError has no text of its own; say what was waited for and what to do.
+    return TransportError(
+        f"timed out after {seconds:g} s waiting for the driver to {operation}. {advice}",
+        code="timeout",
+    )
 
 
 @dataclass(frozen=True)
@@ -80,6 +98,7 @@ class Session:
         self._send_kind: str | None = None
         self._stop_io = False
         self._owns_transport = False
+        self._log_reporting = 0
         self._generation = 0
         self._history_position = 0
         self._history_draft = ""
@@ -116,6 +135,33 @@ class Session:
         self._notice(message)
         return CommandResult(ok=False)
 
+    @staticmethod
+    def _shown(value) -> str:
+        return "unavailable" if value is None else str(value)
+
+    def _info_lines(self) -> list[str]:
+        """The same leading keys on every driver, then driver-specific metadata."""
+        info = self._info()
+        fields = {
+            "driver": info.get("driver"),
+            "cable": self.target.cable,
+            "device": self.target.device,
+            "instance": self.target.instance,
+            "state": self.state,
+        }
+        pending = [
+            (f"metadata.{key}", value)
+            for key, value in info.items()
+            if key not in {"driver", "target", "cable", "device", "instance"}
+        ]
+        while pending:
+            key, value = pending.pop(0)
+            if isinstance(value, dict):
+                pending[:0] = [(f"{key}.{name}", item) for name, item in value.items()]
+            else:
+                fields[key] = value
+        return [f"{key}: {self._shown(value)}" for key, value in fields.items()]
+
     def _info(self) -> dict:
         try:
             return self.transport.info()
@@ -137,10 +183,55 @@ class Session:
             **fields,
         )
 
+    def log_error(self, message: str) -> None:
+        """Show a diagnostic the logger raised on its own (its ``on_error`` hook)."""
+        # A :log command or shutdown in progress reports the same failure itself.
+        if not self._log_reporting:
+            self._notice(message)
+
+    async def _reported(self, logger_call):
+        self._log_reporting += 1
+        try:
+            return await logger_call
+        finally:
+            self._log_reporting -= 1
+
+    @staticmethod
+    def _log_stopped(report: dict) -> str:
+        message = (
+            f"Log stopped: last sequence {report.get('last_written', 0)}, "
+            f"unwritten {report.get('unwritten', 0)}."
+        )
+        if report.get("error"):
+            message += f" Error: {report['error']}."
+        return message
+
+    async def _start_log(self, path: str) -> None:
+        path = os.path.expanduser(path)
+        if not self.logger.active:
+            # Settle a log that failed earlier, outside the window that hides
+            # this command's own diagnostics.
+            await self.logger.stop()
+        await self._reported(self.logger.start(path))
+        self._log("state", state=self.state, code="log_started")
+        self._notice(f"Logging to {os.path.abspath(path)}.")
+
+    async def _stop_log(self) -> CommandResult:
+        if not self.logger.active:
+            await self.logger.stop()
+            self._notice("Logging is not active.")
+            return CommandResult()
+        report = await self._reported(self.logger.stop())
+        self._notice(self._log_stopped(report))
+        return CommandResult(ok=not (report.get("error") or report.get("unwritten")))
+
     def _state(self, state: str, code: str) -> None:
         self.state = state
         self._log("state", state=state, code=code)
         self._changed()
+
+    def _lifecycle_timeout(self) -> float:
+        return max(_LIFECYCLE_DEADLINE, self.write_timeout) + _LIFECYCLE_MARGIN
 
     async def connect(self) -> None:
         if self.memory_active:
@@ -150,7 +241,15 @@ class Session:
             if self.memory_active:
                 self._error("Memory access is active; UART connect is locked.")
                 return
+            generation = self._generation
             await self._connect_unlocked()
+            if self._generation != generation:
+                # Only for a requested connect: a memory command reports its own restore.
+                target = ", ".join(
+                    f"{name} {self._shown(getattr(self.target, name))}"
+                    for name in ("cable", "device", "instance")
+                )
+                self._notice(f"Connected: {target}.")
 
     async def _connect_unlocked(self) -> None:
         if self.closed:
@@ -167,11 +266,10 @@ class Session:
             return
         self._state("CONNECTING", "connect_started")
         self._owns_transport = True
+        timeout = self._lifecycle_timeout()
         try:
             async with self._io_lock:
-                await asyncio.wait_for(
-                    self.transport.connect(self.target), max(3.0, self.write_timeout)
-                )
+                await asyncio.wait_for(self.transport.connect(self.target), timeout)
             if self.closed:
                 await self._release()
                 return
@@ -189,6 +287,12 @@ class Session:
             await self._release()
             raise
         except Exception as error:
+            if isinstance(error, TimeoutError):
+                error = _timed_out(
+                    "connect",
+                    timeout,
+                    "Check the cable and board power, then use :connect.",
+                )
             self._error(f"Connection failed: {error}")
             code = error.code if isinstance(error, TransportError) else "connect_failed"
             self._state("ERROR", code)
@@ -201,13 +305,24 @@ class Session:
         self._rx_task = asyncio.create_task(self._receive(self._generation))
 
     async def _release(self) -> bool:
+        timeout = self._lifecycle_timeout()
         try:
             async with self._io_lock:
-                await asyncio.wait_for(self.transport.close(), max(3.0, self.write_timeout))
+                await asyncio.wait_for(self.transport.close(), timeout)
         except Exception as error:
+            retry = "Use :disconnect to retry."
+            # The backend's own deadline expires first and reports in its own words;
+            # the session deadline only catches a driver that does not answer.
+            timed_out = isinstance(error, TimeoutError) or (
+                isinstance(error, TransportError) and error.code == "timeout"
+            )
+            if isinstance(error, TimeoutError):
+                error = _timed_out("close", timeout, retry)
+            elif timed_out:
+                error = f"{error} {retry}"
             self._owns_transport = True
             self._error(f"Release failed; transport ownership is unconfirmed: {error}")
-            self._state("ERROR", "release_failed")
+            self._state("ERROR", "timeout" if timed_out else "release_failed")
             return False
         self._owns_transport = False
         self._state("DISCONNECTED", "released")
@@ -315,12 +430,13 @@ class Session:
         self._notice(f"Discarded {discarded} pending byte(s).")
         if self.logger is not None:
             try:
-                report = await self.logger.stop()
-                if report.get("unwritten") or report.get("error"):
-                    self._notice(
-                        f"Log stopped: last sequence {report.get('last_written', 0)}, "
-                        f"unwritten {report.get('unwritten', 0)}."
-                    )
+                # A log that already failed or never started was reported then.
+                active = self.logger.active
+                report = await (
+                    self._reported(self.logger.stop()) if active else self.logger.stop()
+                )
+                if active and (report.get("unwritten") or report.get("error")):
+                    self._notice(self._log_stopped(report))
             except Exception as error:
                 self._error(f"Log shutdown failed: {error}")
         self._changed()
@@ -329,9 +445,7 @@ class Session:
         try:
             instance, filename = parse_memory(argument)
             if self.memory is None:
-                raise ValueError(
-                    "Memory commands are unavailable; configure Quartus memory access."
-                )
+                raise ValueError("Memory commands are unavailable in this session.")
             if self.memory_active or self._memory_owned:
                 raise ValueError("Memory tool is busy or release is unconfirmed; use :disconnect.")
             if self.sending:
@@ -461,15 +575,18 @@ class Session:
             await self._release()
 
     async def _receive(self, generation: int) -> None:
+        timeout = _READ_TIMEOUT + _READ_MARGIN
         try:
             while not self._stop_io and generation == self._generation:
                 if self.concurrent_io:
-                    data = await asyncio.wait_for(self.transport.read(4096, 0.5), 0.75)
+                    data = await asyncio.wait_for(self.transport.read(4096, _READ_TIMEOUT), timeout)
                 else:
                     async with self._io_lock:
                         if self._stop_io or generation != self._generation:
                             return
-                        data = await asyncio.wait_for(self.transport.read(4096, 0.5), 0.75)
+                        data = await asyncio.wait_for(
+                            self.transport.read(4096, _READ_TIMEOUT), timeout
+                        )
                 if self._stop_io or generation != self._generation:
                     return
                 if data:
@@ -482,6 +599,12 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            if isinstance(error, TimeoutError):
+                error = _timed_out(
+                    "read",
+                    timeout,
+                    "Check the cable and board power, then use :connect.",
+                )
             self._transport_failure(error, generation)
 
     def _submit(self, data: bytes, kind: str) -> CommandResult:
@@ -724,26 +847,7 @@ class Session:
         elif name == "status":
             self._notice(self.status())
         elif name == "info":
-            info = self._info()
-            metadata = {
-                key: value
-                for key, value in info.items()
-                if key not in {"driver", "target", "cable", "device", "instance"}
-            }
-            fields = {
-                "driver": info.get("driver", "unavailable"),
-                "cable": self.target.cable,
-                "device": self.target.device,
-                "instance": self.target.instance,
-                "state": self.state,
-                "metadata": metadata or "unavailable",
-            }
-            self._notice(
-                " ".join(
-                    f"{key}={value if value is not None else 'unavailable'}"
-                    for key, value in fields.items()
-                )
-            )
+            self._notice("\n".join(self._info_lines()))
         elif name == "help":
             self._notice(
                 "Commands\n"
@@ -758,8 +862,10 @@ class Session:
                 "  :q / :quit           Release resources and exit.\n"
                 "  :hex <pairs>         Send exact bytes, e.g. :hex 61 62 63.\n"
                 "  :view text|hex       Select receive display format.\n"
-                "  :mset / :memeset <instance> <file>  Write memory with Quartus tools.\n"
-                "  :mget / :memget <instance> <file>   Read memory with Quartus tools.\n"
+                "  :mset / :memset <instance> <file>\n"
+                "                       Write a .mif/.hex file into a memory instance.\n"
+                "  :mget / :memget <instance> <file>\n"
+                "                       Read a memory instance into a new .mif/.hex file.\n"
                 "  :log start <path>    Create a new JSONL log; quote paths with spaces.\n"
                 "  :log stop            Flush and close the log.\n"
                 "  :! [shell command]   Run a command, or open an interactive shell.\n"
@@ -808,16 +914,9 @@ class Session:
                 if self.logger is None:
                     return self._error("Logging is unavailable.")
                 if action == "start":
-                    await self.logger.start(path)
-                    self._log("state", state=self.state, code="log_started")
+                    await self._start_log(path)
                 else:
-                    report = await self.logger.stop()
-                    self._notice(
-                        f"Log stopped: last sequence {report.get('last_written', 0)}, "
-                        f"unwritten {report.get('unwritten', 0)}."
-                    )
-                    if report.get("error") or report.get("unwritten"):
-                        result = CommandResult(ok=False)
+                    result = await self._stop_log()
             except (OSError, ValueError) as error:
                 return self._error(f"Log command failed: {error}")
         if result.ok and history_allowed(parsed):

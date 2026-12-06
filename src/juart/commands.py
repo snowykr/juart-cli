@@ -14,6 +14,7 @@ ALIASES = {
     "i": "info",
     "h": "help",
     "mset": "memeset",
+    "memset": "memeset",
     "mget": "memget",
 }
 COMMANDS = (
@@ -50,6 +51,19 @@ class ParsedCommand:
     argument: str = ""
 
 
+def _printable(token: str, limit: int = 32) -> str:
+    """Echo user text in a message without control or non-ASCII characters."""
+    shown = "".join(
+        character
+        if " " <= character <= "~"
+        else f"\\x{ord(character):02X}"
+        if ord(character) <= 0xFF
+        else f"\\u{ord(character):04X}"
+        for character in token[:limit]
+    )
+    return shown + ("..." if len(token) > limit else "")
+
+
 def parse_command(line: str) -> ParsedCommand:
     """Keep shell arguments verbatim, including quoting and Windows backslashes."""
     if any(character in line for character in "\x00\r\n"):
@@ -64,7 +78,9 @@ def parse_command(line: str) -> ParsedCommand:
     parts = text.strip().split(None, 1)
     name = ALIASES.get(parts[0], parts[0])
     if name not in COMMANDS:
-        raise ValueError("Unknown command. Use :help for available commands.")
+        raise ValueError(
+            f"Unknown command: {_printable(parts[0])}. Use :help for available commands."
+        )
     argument = parts[1] if len(parts) == 2 else ""
     if name in NO_ARGUMENTS and argument:
         raise ValueError(f":{name} does not accept arguments.")

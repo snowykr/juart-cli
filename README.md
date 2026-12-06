@@ -152,7 +152,7 @@ Program the resulting `.sof` onto the matching board with Quartus Programmer bef
 | `--device N` | 1-based JTAG chain device index. |
 | `--instance N` | JTAG UART instance index (`0`–`255`). |
 | `--quartus-root PATH` | Windows/Linux Quartus installation directory (overrides `QUARTUS_ROOTDIR`); rejected on macOS. |
-| `--shell PATH` | Shell executable for `:!` (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`). |
+| `--shell PATH` | Shell executable for `:!` (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `tcsh`; on macOS and Linux any other shell also works). |
 | `--hdl-dir PATH` | Custom `memset.tcl` / `memget.tcl` directory; defaults to bundled scripts. |
 | `--copy-examples DIRECTORY` | Copy bundled scripts and FPGA sources into a new directory and exit; never overwrite an existing destination. |
 
@@ -176,7 +176,7 @@ Press `:` in either transmission mode to enter command mode (`::` sends/inserts 
 | `:view text\|hex` | Toggle RX display between sanitized ASCII text and uppercase hex bytes. |
 | `:log start <path>` | Create a new JSONL log file exclusively (quote paths containing spaces). |
 | `:log stop` | Flush and close the active JSONL log file. |
-| `:memeset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file. |
+| `:memset <instance> <filename>` / `:mset <instance> <filename>` | Write a memory instance from a `.mif` or `.hex` file (`:memeset` is also accepted). |
 | `:memget <instance> <filename>` / `:mget <instance> <filename>` | Read a memory instance into a new `.mif` or `.hex` file; existing destinations are refused. |
 | `:! [command]` | Run a shell command or open an interactive shell (requires `DISCONNECTED` state via `:d`). |
 | `::` | Send (`direct`) or insert (`buffer`) a literal `:`. |
