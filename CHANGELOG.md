@@ -7,6 +7,8 @@ for prereleases). Release dates are the UTC date of publication.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
 ### Added
 
 - A native macOS backend. JTAG UART sessions and the memory commands (`:mset` / `:memeset`, `:mget` / `:memget`) run on macOS over a USB-Blaster I with Homebrew `libftdi` and `libusb`, without Quartus. `--driver auto` selects `macos` on macOS, and `--list-drivers` and `--list-cables` support it. (#7)
@@ -53,6 +55,7 @@ for prereleases). Release dates are the UTC date of publication.
 - The state directory and its missing parents are created private to the user under any umask, and the error for a directory that another account can replace names that directory and the variable that relocates the state. (#40)
 - On Windows, the worker's `PATH` uses the directory named by `SystemRoot`. (#40)
 - On Linux, the Quartus UART worker ends about 5 seconds after its `juart` process is killed, also while it waits in a Quartus library call. (#45)
+- On macOS, a check for Tcl that a terminal signal ended is run again by the next memory command. (#45)
 
 ## [0.2.0] - 2026-12-03
 
@@ -98,7 +101,8 @@ for prereleases). Release dates are the UTC date of publication.
 - Cable, device and UART instance selection with `--list-cables`, `--cable`, `--device` and `--instance`.
 - English, Japanese and Korean READMEs and user guides.
 
-[Unreleased]: https://github.com/snowykr/juart-cli/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/snowykr/juart-cli/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/snowykr/juart-cli/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/snowykr/juart-cli/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/snowykr/juart-cli/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/snowykr/juart-cli/releases/tag/v0.1.0

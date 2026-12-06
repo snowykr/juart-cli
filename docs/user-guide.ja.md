@@ -32,14 +32,14 @@ juart --version
 
 pip を使う場合は、仮想環境の中で `python -m pip install juart-cli` を実行します。`juart` と `python -m juart` は同じプログラムを起動します。
 
-macOS では、先に 2 つのライブラリを入れてから、リポジトリから `juart` をインストールします。
+macOS では、先に 2 つのライブラリを入れます。
 
 ```bash
 brew install libftdi libusb
-uv tool install git+https://github.com/snowykr/juart-cli
+uv tool install juart-cli
 ```
 
-macOS ドライバと同梱サンプルは、0.2.0 の次のリリースに入ります。それまではリポジトリからインストールしてください。同じ `git+https` コマンドは Windows と Linux でも使えます。Homebrew 以外の場所にある `libftdi` と `libusb` を使う方法は §2.1 にあります。
+開発中のバージョンを使う場合は、どのプラットフォームでも `uv tool install git+https://github.com/snowykr/juart-cli` でリポジトリからインストールします。Homebrew 以外の場所にある `libftdi` と `libusb` を使う方法は §2.1 にあります。
 
 ソースのチェックアウトから実行する方法は §8.1 にあります。
 

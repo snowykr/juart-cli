@@ -22,14 +22,14 @@ uv tool install juart-cli
 
 With pip, run `python -m pip install juart-cli` inside a virtual environment.
 
-On macOS, install the two libraries first, then `juart` from the repository:
+On macOS, install the two libraries first:
 
 ```bash
 brew install libftdi libusb
-uv tool install git+https://github.com/snowykr/juart-cli
+uv tool install juart-cli
 ```
 
-The macOS driver and the bundled examples ship in the next release after 0.2.0; until then install from the repository. The same `git+https` command works on Windows and Linux.
+To run the development version on any platform, install from the repository with `uv tool install git+https://github.com/snowykr/juart-cli`.
 
 For `libftdi` and `libusb` outside Homebrew, set `JUART_LIBFTDI` and `JUART_LIBUSB` to the absolute paths of the two library files.
 
