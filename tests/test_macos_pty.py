@@ -70,13 +70,7 @@ def test_real_pty_exact_bytes_logs_reconnect_shell_and_termios(tmp_path):
         stdout=slave,
         stderr=slave,
         start_new_session=True,
-        env={
-            **os.environ,
-            "TERM": "xterm-256color",
-            "JUART_RUN_HARDWARE": "0",
-            # The CLI reads the memory state at its first connect and when it quits.
-            "XDG_STATE_HOME": str(tmp_path / "state"),
-        },
+        env={**os.environ, "TERM": "xterm-256color", "JUART_RUN_HARDWARE": "0"},
     )
     os.close(slave)
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))

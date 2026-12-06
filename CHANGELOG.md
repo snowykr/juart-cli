@@ -13,7 +13,6 @@ for prereleases). Release dates are the UTC date of publication.
 - Bundled example Tcl scripts (`memset.tcl`, `memget.tcl`) and FPGA test designs for the DE0-CV (UART echo, and UART echo with editable memory) in the wheel and the source distribution. (#6)
 - `--copy-examples DIRECTORY` copies the bundled scripts and FPGA examples to a new directory. (#6)
 - `--connect-timeout`, `--write-timeout` and `--memory-timeout` set the time limits for a connect and `--list-cables` (0.1 to 60 seconds, default 3), for a send that makes no progress (0.1 to 60 seconds, default 2) and for one memory command (0.1 to 3600 seconds, default 120). (#45)
-- Before its first connect and before `--list-cables` lists the cables, `juart` clears the record of a memory command whose process was killed and prints `Recovered an interrupted memory operation; its hardware result is unknown.` (#45)
 - Quartus is found through `jtagconfig` or `quartus_stp` on `PATH` when neither `--quartus-root` nor `QUARTUS_ROOTDIR` is set. A directory that holds the installation in a `quartus` or `qprogrammer` subdirectory is accepted as the Quartus directory. (#40)
 - `JUART_LIBFTDI` and `JUART_LIBUSB` give the macOS driver the absolute paths of its `libftdi` and `libusb` files. (#44)
 - `:memset` names the memory write command, beside `:mset` and `:memeset`. (#42)

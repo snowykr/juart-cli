@@ -209,7 +209,7 @@ jtagconfig --debug
 - **起動時にボードがない場合**: `juart` は `Connection failed: ...` に続けて原因を表示し、`disconnected` 状態のまま開き続けます。原因を取り除いてから `:c` で接続します。
 - **ワーカープロセス**: 各ドライバは、ネイティブライブラリを別のワーカープロセスで読み込みます。ターミナル側のプロセスは読み込みません。ワーカーとメモリ用のツールは、それぞれ独立したセッション（Windows では独立したプロセスグループ）で動きます。そのため、`Ctrl+C` は `juart` だけに届きます。macOS と Linux では、ターミナルのウィンドウを閉じたときも同じです。`juart` はそれを受けて、ハードウェアを順に解放します。`jtagconfig` はターミナルのプロセスグループで動き、`juart` と一緒に終了します。
 - **同時に 1 セッション**: OS アカウントごとに 1 つの `juart` プロセスが、ケーブルの検出からワーカーの終了までハードウェアを保持します。2 つ目のセッションには、ハードウェアが使用中であることが表示されます。その 2 つ目のセッションでも、`:d` と `:q` は通常どおり使えます。
-- **中断したメモリコマンド**: 強制終了されたメモリコマンドが残した記録（§5.4）は、`juart` が最初の接続の前に消します。`--list-cables` も、ケーブルを一覧表示する前に同じことをします。このとき `Recovered an interrupted memory operation; its hardware result is unknown.` と表示されます。
+- **中断したメモリコマンド**: `juart` プロセスが強制終了されたメモリコマンドは、ハードウェアをふさぐ記録を残します（§5.4）。次のセッションの接続は、`An unreconciled memory journal blocks hardware access.` を含むメッセージで失敗します。`:d` が記録を消して `Recovered an interrupted memory operation; its hardware result is unknown.` と表示し、`:c` で接続します。
 - **自動再送なし**: タイムアウト、送信の失敗、再接続のあとで、`juart` が自分から送り直すことはありません。そのときの表示は §6.1 で説明します。
 - **終了シグナル**: `SIGTERM`、`SIGHUP`（ターミナルのウィンドウを閉じたとき）、`SIGBREAK`（Windows の `Ctrl+Break`）を受け取ると、`juart` は `:q` と同じ手順で終了します。JTAG UART を解放し、ログを止め、ターミナルを元の状態に戻します。終了ステータスは 128 にシグナル番号を足した値で、`SIGTERM` なら 143、`SIGHUP` なら 129 です。`nohup` のもとでの `SIGHUP` のように、`juart` の起動時に無視する設定になっているシグナルは、無視されたままです。
 - **強制終了されたとき**: `juart` プロセスが強制終了されると、macOS と Linux の UART ワーカーは約 5 秒以内に自分で終了し、ケーブルを解放します。Windows のワーカーは、入力が閉じた時点で終了します。
@@ -459,7 +459,7 @@ OS アカウントごとに 1 つの `juart` プロセスがハードウェア�
 
 `juart` はシステムの一時ディレクトリに作業ファイルを置きます。このディレクトリは、実行ユーザー専用のものか、`/tmp` のようにスティッキービットの付いたものである必要があります。
 
-メモリコマンドの実行中に `juart` が強制終了されると、転送も一緒に止まり、中断したコマンドの記録が残ります。古いプロセスがなくなっていれば、次に起動した `juart` が最初の接続の前にこの記録を消します。`--list-cables` も同じことをします。このとき `Recovered an interrupted memory operation; its hardware result is unknown.` と表示されます。すでに動いているセッションでは、`:d` で記録が消え、`:c` で接続できます。ほかの `juart` プロセスがまだハードウェアを保持している間は、`:d` は `Another juart process holds the hardware; its memory operation record remains.` と表示します。中断した `:mset` のあとのメモリ内容は不定なので、読み戻して確認してください。
+メモリコマンドの実行中に `juart` が強制終了されると、転送も一緒に止まり、中断したコマンドの記録が残ります。次に起動した `juart` セッションの接続は、`An unreconciled memory journal blocks hardware access.` を含むメッセージで失敗し、`--list-cables` も同じエラーを報告します。そのセッションで `:d` を実行すると、古いプロセスがなくなったあとで記録が消え、`Recovered an interrupted memory operation; its hardware result is unknown.` と表示されます。続けて `:c` で接続します。ほかの `juart` プロセスがまだハードウェアを保持している間は、`:d` は `Another juart process holds the hardware; its memory operation record remains.` と表示します。中断した `:mset` のあとのメモリ内容は不定なので、読み戻して確認してください。
 
 **Linux**
 

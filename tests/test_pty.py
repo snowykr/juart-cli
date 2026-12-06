@@ -69,7 +69,7 @@ class _Juart:
             stdout=self.slave,
             stderr=self.slave,
             start_new_session=True,
-            # The CLI reads the memory state at its first connect and when it quits.
+            # The memory state the CLI reads is this test's own.
             env={
                 **os.environ,
                 "XDG_STATE_HOME": str(tmp_path / "state"),
@@ -155,7 +155,7 @@ def _state_codes(path):
     return [row["code"] for row in rows if row["event"] == "state"]
 
 
-def test_shell_ctrl_c_returns_to_cli_in_real_terminal(tmp_path):
+def test_shell_ctrl_c_returns_to_cli_in_real_terminal():
     import fcntl
     import pty
     import struct
@@ -166,7 +166,6 @@ def test_shell_ctrl_c_returns_to_cli_in_real_terminal(tmp_path):
     pid, master = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
-        os.environ["XDG_STATE_HOME"] = str(tmp_path / "state")
         # Exercise the real CLI/terminal/shell without probing an attached cable.
         script = """
 from juart.backends import quartus, macos

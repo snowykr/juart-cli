@@ -157,13 +157,7 @@ def resolve_driver(driver: str, system: str | None = None) -> str:
 
 
 def create_session(
-    transport,
-    target,
-    memory,
-    *,
-    concurrent_io: bool,
-    write_timeout: float = WRITE_TIMEOUT,
-    recover=None,
+    transport, target, memory, *, concurrent_io: bool, write_timeout: float = WRITE_TIMEOUT
 ):
     """Build a session whose logger reports its own failures as session notices."""
     from juart.logging import JsonLogger
@@ -182,7 +176,6 @@ def create_session(
         memory=memory,
         write_timeout=write_timeout,
         concurrent_io=concurrent_io,
-        recover=recover,
     )
     return session
 
@@ -198,7 +191,6 @@ async def run(args: argparse.Namespace) -> int:
         return 0
 
     # Vendor loading occurs only in an isolated backend child, never at CLI import.
-    from juart._memory_owner import recover_at_startup
     from juart.backends import macos, quartus
     from juart.backends.base import Target, TransportError
 
@@ -214,10 +206,6 @@ async def run(args: argparse.Namespace) -> int:
     if driver == "macos" and args.quartus_root is not None:
         raise ValueError("--quartus-root is unsupported with the macos driver.")
     if args.list_cables:
-        # A session does the same before its first connect.
-        notice = recover_at_startup()
-        if notice:
-            print(f"juart: {notice}", file=sys.stderr)
         try:
             cables = (
                 await macos.list_cables(timeout=args.connect_timeout)
@@ -258,7 +246,6 @@ async def run(args: argparse.Namespace) -> int:
         ),
         concurrent_io=driver == "macos",
         write_timeout=args.write_timeout,
-        recover=recover_at_startup,
     )
     return await run_terminal(session, shell=args.shell)
 

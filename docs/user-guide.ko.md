@@ -209,7 +209,7 @@ jtagconfig --debug
 - **시작할 때 보드가 없는 경우**: `juart`는 `Connection failed: ...` 뒤에 원인을 출력하고 `disconnected` 상태로 열려 있습니다. 원인을 해결한 뒤 `:c`로 연결합니다.
 - **워커 프로세스**: 각 드라이버는 네이티브 라이브러리를 별도의 워커 프로세스에서 로드합니다. 터미널 프로세스는 로드하지 않습니다. 워커와 메모리 도구는 각각 별도의 세션(Windows에서는 별도의 프로세스 그룹)에서 실행됩니다. 그래서 `Ctrl+C`는 `juart`에만 전달됩니다. macOS와 Linux에서는 터미널 창을 닫을 때도 마찬가지입니다. `juart`는 이를 받아 하드웨어를 차례로 해제합니다. `jtagconfig`는 터미널의 프로세스 그룹에서 실행되며 `juart`와 함께 끝납니다.
 - **한 번에 한 세션**: OS 계정마다 `juart` 프로세스 하나가 케이블 탐색부터 워커 종료까지 하드웨어를 점유합니다. 두 번째 세션에는 하드웨어가 사용 중이라는 메시지가 나옵니다. 그 두 번째 세션에서도 `:d`와 `:q`는 평소처럼 쓸 수 있습니다.
-- **중단된 메모리 명령**: 강제 종료된 메모리 명령이 남긴 기록(§5.4)은 `juart`가 첫 연결 전에 지웁니다. `--list-cables`도 케이블 목록을 조회하기 전에 같은 일을 합니다. 이때 `Recovered an interrupted memory operation; its hardware result is unknown.`이 출력됩니다.
+- **중단된 메모리 명령**: `juart` 프로세스가 강제 종료된 메모리 명령은 하드웨어를 막는 기록을 남깁니다(§5.4). 다음 세션의 연결은 `An unreconciled memory journal blocks hardware access.`가 들어 있는 메시지와 함께 실패합니다. `:d`가 기록을 지우고 `Recovered an interrupted memory operation; its hardware result is unknown.`을 출력하며, `:c`로 연결합니다.
 - **자동 재전송 없음**: 타임아웃, 전송 실패, 재연결 뒤에 `juart`가 알아서 다시 보내는 일은 없습니다. 이때 나오는 메시지는 §6.1에서 설명합니다.
 - **종료 시그널**: `SIGTERM`, `SIGHUP`(터미널 창을 닫을 때), `SIGBREAK`(Windows의 `Ctrl+Break`)를 받으면 `juart`는 `:q`와 같은 절차로 종료합니다. JTAG UART를 해제하고, 로그를 멈추고, 터미널을 원래 상태로 되돌립니다. 종료 상태는 128에 시그널 번호를 더한 값으로, `SIGTERM`이면 143, `SIGHUP`이면 129입니다. `nohup`으로 실행했을 때의 `SIGHUP`처럼 `juart`를 시작할 때 무시하도록 설정되어 있던 시그널은 계속 무시됩니다.
 - **강제 종료된 경우**: `juart` 프로세스가 강제 종료되면 macOS와 Linux의 UART 워커는 약 5초 안에 스스로 종료하고 케이블을 해제합니다. Windows의 워커는 입력이 닫히면 종료합니다.
@@ -459,7 +459,7 @@ OS 계정마다 `juart` 프로세스 하나가 하드웨어를 점유합니다. 
 
 `juart`는 시스템 임시 디렉터리에 작업 파일을 둡니다. 이 디렉터리는 본인 전용이거나 `/tmp`처럼 스티키 비트가 설정된 디렉터리여야 합니다.
 
-메모리 명령이 실행되는 도중에 `juart`가 강제 종료되면 전송도 함께 멈추고, 중단된 명령의 기록이 남습니다. 예전 프로세스가 모두 사라졌다면, 다음에 시작한 `juart`가 첫 연결 전에 이 기록을 지웁니다. `--list-cables`도 같은 일을 합니다. 이때 `Recovered an interrupted memory operation; its hardware result is unknown.`이 출력됩니다. 이미 실행 중인 세션에서는 `:d`로 기록을 지우고 `:c`로 연결할 수 있습니다. 다른 `juart` 프로세스가 아직 하드웨어를 점유하고 있는 동안에는 `:d`가 `Another juart process holds the hardware; its memory operation record remains.`를 출력합니다. 중단된 `:mset` 뒤의 메모리 내용은 알 수 없으므로 다시 읽어 확인하세요.
+메모리 명령이 실행되는 도중에 `juart`가 강제 종료되면 전송도 함께 멈추고, 중단된 명령의 기록이 남습니다. 다음에 시작한 `juart` 세션의 연결은 `An unreconciled memory journal blocks hardware access.`가 들어 있는 메시지와 함께 실패하고, `--list-cables`도 같은 오류를 보고합니다. 그 세션에서 `:d`를 실행하면, 예전 프로세스가 모두 사라진 뒤에 기록이 지워지고 `Recovered an interrupted memory operation; its hardware result is unknown.`이 출력됩니다. 그다음 `:c`로 연결합니다. 다른 `juart` 프로세스가 아직 하드웨어를 점유하고 있는 동안에는 `:d`가 `Another juart process holds the hardware; its memory operation record remains.`를 출력합니다. 중단된 `:mset` 뒤의 메모리 내용은 알 수 없으므로 다시 읽어 확인하세요.
 
 **Linux**
 

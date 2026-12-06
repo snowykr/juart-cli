@@ -923,7 +923,6 @@ def assert_hardware_clear() -> None:
 # Another juart process (or its tool) holds the lease and may still own the record; it
 # stays in place and keeps blocking hardware access until then.
 _HELD = "Another juart process holds the hardware; its memory operation record remains."
-_RECOVERED = "Recovered an interrupted memory operation; its hardware result is unknown."
 
 
 def reconcile() -> str | None:
@@ -974,7 +973,7 @@ def reconcile() -> str | None:
         # only after committing child birth, so the identity checks above remain
         # mandatory even with a free lease. Windows retains it until child wait.
         path.unlink()
-        return _RECOVERED
+        return "Recovered an interrupted memory operation; its hardware result is unknown."
     finally:
         if job is not None:
             _windows().close(job)
@@ -998,25 +997,9 @@ def _reconcile_darwin(path: Path) -> str | None:
         # The owner held this lease for the whole operation and its tool child
         # inherited it; holding it now proves both are gone.
         path.unlink()
-        return _RECOVERED
+        return "Recovered an interrupted memory operation; its hardware result is unknown."
     finally:
         lease.close()
-
-
-def recover_at_startup() -> str | None:
-    """reconcile() for a process that has not used the hardware yet.
-
-    Returns the notice only when an interrupted operation was recovered. A refusal
-    (a live owner, an unreadable or untrusted state directory, an invalid record) is
-    left to the hardware access that follows, which applies the same gate and reports
-    it. Without a record nothing is validated, created or locked.
-    """
-    try:
-        _state_path().lstat()
-        notice = reconcile()
-    except Exception:
-        return None
-    return notice if notice == _RECOVERED else None
 
 
 def _job_clear(job: int) -> bool:
