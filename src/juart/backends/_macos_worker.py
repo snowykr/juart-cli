@@ -28,6 +28,8 @@ TX_LIMIT = 4096
 OUTPUT_LIMIT = 32768
 CONTROL_RESERVE = 4096
 CONTROL_LIMIT = 16
+# Longest timeout, in seconds, that a discover, connect or write request may carry.
+REQUEST_TIMEOUT_LIMIT = 60.0
 # Environment variable naming the PID that launched this worker.
 PARENT_ENV = "JUART_WORKER_PARENT"
 # After the parent dies, time left for the orderly EOF path and native close.
@@ -398,7 +400,7 @@ class Worker:
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout)
-            or not 0 < timeout <= 3
+            or not 0 < timeout <= REQUEST_TIMEOUT_LIMIT
         ):
             raise ValueError("invalid operation timeout")
         deadline = time.monotonic() + timeout

@@ -60,10 +60,6 @@ def seconds(maximum: float):
     return parse
 
 
-class UsageError(ValueError):
-    """Options that are each valid but that the selected driver cannot honour."""
-
-
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         prog="juart",
@@ -124,8 +120,7 @@ def parser() -> argparse.ArgumentParser:
         default=CONNECT_TIMEOUT,
         help=(
             "time limit for a connect (cable discovery, driver start and open together) and "
-            f"for --list-cables, {MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {CONNECT_TIMEOUT:g}; "
-            "at most 3 with the macos driver)"
+            f"for --list-cables, {MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {CONNECT_TIMEOUT:g})"
         ),
     )
     result.add_argument(
@@ -135,8 +130,7 @@ def parser() -> argparse.ArgumentParser:
         default=WRITE_TIMEOUT,
         help=(
             "time a send may make no progress before it fails and the UART disconnects, "
-            f"{MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {WRITE_TIMEOUT:g}; "
-            "at most 3 with the macos driver)"
+            f"{MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {WRITE_TIMEOUT:g})"
         ),
     )
     result.add_argument(
@@ -219,16 +213,6 @@ async def run(args: argparse.Namespace) -> int:
     driver = resolve_driver(args.driver)
     if driver == "macos" and args.quartus_root is not None:
         raise ValueError("--quartus-root is unsupported with the macos driver.")
-    if driver == "macos":
-        limit = macos.REQUEST_TIMEOUT_LIMIT
-        for option, value in (
-            ("--connect-timeout", args.connect_timeout),
-            ("--write-timeout", args.write_timeout),
-        ):
-            if value > limit:
-                raise UsageError(
-                    f"argument {option}: the macos driver accepts at most {limit:g} seconds"
-                )
     if args.list_cables:
         # A session does the same before its first connect.
         notice = recover_at_startup()
@@ -294,8 +278,7 @@ def _discard_output_after_hangup() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    options = parser()
-    args = options.parse_args(argv)
+    args = parser().parse_args(argv)
     try:
         status = asyncio.run(run(args))
         if hasattr(signal, "SIGHUP") and status == 128 + signal.SIGHUP:
@@ -303,8 +286,6 @@ def main(argv: list[str] | None = None) -> int:
         return status
     except KeyboardInterrupt:
         return 130
-    except UsageError as exc:
-        options.error(str(exc))
     except (OSError, ValueError) as exc:
         print(f"juart: {exc}", file=sys.stderr)
         return 1

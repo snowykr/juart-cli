@@ -16,6 +16,7 @@ from ._macos_worker import (
     CONTROL_LIMIT,
     LINE_LIMIT,
     PARENT_ENV,
+    REQUEST_TIMEOUT_LIMIT,
     TX_LIMIT,
     VERSION,
     WINDOW,
@@ -24,9 +25,6 @@ from ._macos_worker import (
     validate_target,
 )
 from .base import Target, TransportError
-
-# The worker refuses a request whose timeout is longer than this many seconds.
-REQUEST_TIMEOUT_LIMIT = 3.0
 
 
 def availability() -> dict[str, Any]:
@@ -157,14 +155,12 @@ class _Pending:
 class MacOSTransport:
     def __init__(self, *, operation_timeout: float = 3.0, connect_timeout: float | None = None):
         # connect_timeout bounds worker start and open together, and cable discovery.
-        # operation_timeout caps a read or write and is the default for connect_timeout.
-        self.operation_timeout = min(_timeout(operation_timeout), REQUEST_TIMEOUT_LIMIT)
+        # operation_timeout caps a read and is the default for connect_timeout.
+        self.operation_timeout = min(_timeout(operation_timeout), 3.0)
         if connect_timeout is None:
             connect_timeout = self.operation_timeout
         elif _timeout(connect_timeout) > REQUEST_TIMEOUT_LIMIT:
-            raise ValueError(
-                f"connect_timeout must be at most {REQUEST_TIMEOUT_LIMIT:g} seconds on macOS"
-            )
+            raise ValueError(f"connect_timeout must be at most {REQUEST_TIMEOUT_LIMIT:g} seconds")
         self.connect_timeout = connect_timeout
         self._admission = asyncio.Lock()
         self._send_lock = asyncio.Lock()
@@ -662,9 +658,8 @@ class MacOSTransport:
             return b""
 
     async def write(self, data: bytes, timeout: float) -> int:
-        deadline = asyncio.get_running_loop().time() + min(
-            _timeout(timeout), self.operation_timeout
-        )
+        # The caller's timeout alone bounds a write, up to what the worker accepts.
+        deadline = asyncio.get_running_loop().time() + min(_timeout(timeout), REQUEST_TIMEOUT_LIMIT)
         if not isinstance(data, bytes):
             raise TypeError("data must be bytes")
         if not data:

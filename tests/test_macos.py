@@ -1338,9 +1338,9 @@ def test_connect_timeout_must_be_finite_positive(timeout):
 
 
 def test_connect_timeout_above_the_worker_bound_is_refused():
-    assert macos.MacOSTransport(connect_timeout=macos.REQUEST_TIMEOUT_LIMIT).connect_timeout == 3.0
-    with pytest.raises(ValueError, match="at most 3 seconds on macOS"):
-        macos.MacOSTransport(connect_timeout=3.001)
+    assert macos.MacOSTransport(connect_timeout=macos.REQUEST_TIMEOUT_LIMIT).connect_timeout == 60.0
+    with pytest.raises(ValueError, match="at most 60 seconds"):
+        macos.MacOSTransport(connect_timeout=60.001)
 
 
 def test_connect_timeout_defaults_to_the_operation_timeout():
