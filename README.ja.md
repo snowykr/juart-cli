@@ -257,10 +257,10 @@ CI はロックファイル固定の依存関係、Ruff、Windows/Linux/macOS �
 1. ワークフローを `main` に push し、リポジトリの Settings → Environments で **`pypi`** 環境を作成します。利用可能なら承認保護も設定します。
 2. [PyPI Publishing](https://pypi.org/manage/account/publishing/) で **pending publisher** を登録します。プロジェクト `juart-cli`、所有者 `snowykr`、リポジトリ `juart-cli`、ワークフローファイル名 **`publish.yml`**、環境 **`pypi`** を指定します。既存の PyPI プロジェクトがある場合は、その trusted publisher を設定します。API トークンの secret は不要です。
 
-各リリースの手順:
+各リリースの手順（全体の手順は [RELEASING.md](https://github.com/snowykr/juart-cli/blob/main/RELEASING.md) にあります）:
 
-1. `pyproject.toml` と `src/juart/__init__.py` のバージョンを揃え、`uv lock` を実行して `main` にコミット・push します。`X.Y.Z` または `X.Y.Zrc1` などのプレリリース形式を使います。
-2. `main` で **Actions → Prepare release → Run workflow** を実行します。検証後、対象コミットと自動生成ノートを使って `v<バージョン>` の下書きを作成します。既存タグは再利用しません。
+1. `pyproject.toml` と `src/juart/__init__.py` のバージョンを揃え、`uv lock` を実行します。`CHANGELOG.md` の `## [Unreleased]` セクションを `## [<バージョン>] - <日付>` に改名し、その上に空の `## [Unreleased]` を新しく置いてから、この変更を `main` に反映します。`X.Y.Z` または `X.Y.Zrc1` などのプレリリース形式を使います。
+2. `main` で **Actions → Prepare release → Run workflow** を実行します。検証後、対象コミットに対して `v<バージョン>` の下書きを作成し、リリースノートは changelog の該当バージョンのセクションから取ります。そのセクションがない場合や空の場合、ワークフローは停止します。既存タグは再利用しません。
 3. 下書きを確認し、自分で **Publish release** を押します。**Publish release** ワークフローがタグ・バージョン・main の履歴を確認し、CI を再実行して、検証済み wheel/sdist を OIDC で PyPI に公開します。同じファイルと `SHA256SUMS` を GitHub リリースにも添付します。
 
 下書きの作成だけでは PyPI に公開されません。別のワークフローが `GITHUB_TOKEN` でリリースを公開しても後続ワークフローは起動しないため、最終公開は手動で行います。リポジトリが非公開でも PyPI パッケージは公開され、公開済みバージョンは上書きできません。一部のファイルだけがアップロードされた場合は PyPI の状態を確認してから対処してください。既存ファイルは自動でスキップしません。GitHub の添付だけが失敗した場合は、成功した PyPI ジョブではなく失敗した添付ジョブだけを再実行します。

@@ -254,10 +254,10 @@ One-time setup:
 1. Push the workflows to `main`. Create the GitHub environment **`pypi`** under repository Settings → Environments; configure approval protection where available.
 2. On [PyPI Publishing](https://pypi.org/manage/account/publishing/), add a **pending publisher**: project `juart-cli`, owner `snowykr`, repository `juart-cli`, workflow filename **`publish.yml`**, environment **`pypi`**. For an existing PyPI project, configure its trusted publisher instead. No API-token secret is required.
 
-For each release:
+For each release (the complete procedure is in [RELEASING.md](https://github.com/snowykr/juart-cli/blob/main/RELEASING.md)):
 
-1. Set the same version in `pyproject.toml` and `src/juart/__init__.py`, run `uv lock`, then commit and push to `main`. Use `X.Y.Z` or a prerelease such as `X.Y.Zrc1`.
-2. Run **Actions → Prepare release → Run workflow** on `main`. After validation, it creates a draft `v<version>` release with generated notes for that exact commit. Existing tags are not reused.
+1. Set the same version in `pyproject.toml` and `src/juart/__init__.py`, run `uv lock`, and rename the `## [Unreleased]` section of `CHANGELOG.md` to `## [<version>] - <date>` with a new empty `## [Unreleased]` above it; then bring the change to `main`. Use `X.Y.Z` or a prerelease such as `X.Y.Zrc1`.
+2. Run **Actions → Prepare release → Run workflow** on `main`. After validation, it creates a draft `v<version>` release for that exact commit, with notes taken from that changelog section. The workflow stops when the section is missing or empty. Existing tags are not reused.
 3. Review the draft and click **Publish release** yourself. The **Publish release** workflow validates the tag/version and main ancestry, reruns CI, publishes the tested wheel/sdist to PyPI through OIDC, then attaches those files and `SHA256SUMS` to GitHub.
 
 Draft creation does not publish to PyPI. The manual publication is intentional: a release published by another workflow using `GITHUB_TOKEN` would not trigger the publishing workflow. PyPI packages are public even when this repository is private, and uploaded versions cannot be overwritten. On a partial upload failure, inspect which files reached PyPI before retrying; the workflow does not silently skip existing files. If only GitHub asset attachment fails, rerun that failed job rather than the successful PyPI job.
