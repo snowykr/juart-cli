@@ -220,7 +220,7 @@ jtagconfig --debug
 | オプション | 制限する対象 | 範囲（秒） | 既定値 | 制限時間に達したとき |
 | --- | --- | --- | --- | --- |
 | `--connect-timeout SECONDS` | 1 回の接続。ケーブルの検出、ドライバの起動、JTAG UART のオープンを合わせた時間です。`--list-cables` にも適用されます。 | 0.1〜60 | 3 | `juart` は `Connection failed: ...` に続けてタイムアウトを示すメッセージを表示し、`disconnected` 状態のまま開き続けます。 |
-| `--write-timeout SECONDS` | 送信が進まない状態を待つ時間。1 バイトでも受け付けられると、計り直します。 | 0.1〜60 | 2 | `juart` は `Send stopped: ...` の行（§6.1）と `Transport failed: ...` を表示し、UART は切断されます。 |
+| `--write-timeout SECONDS` | 送信が、JTAG UART によるデータの受け付けを待つ時間。`juart` は最大 256 バイトのブロック単位で送ります。`quartus` ドライバではブロックの一部でも受け付けられると計り直し、`macos` ドライバではブロック全体が受け付けられると計り直します。 | 0.1〜60 | 2 | `juart` は `Send stopped: ...` の行（§6.1）と `Transport failed: ...` を表示し、UART は切断されます。 |
 | `--memory-timeout SECONDS` | `:mset` または `:mget` の 1 回の実行。 | 0.1〜3600 | 120 | 転送が止まり、Windows と Linux では `Memory command failed: Quartus memory operation timed out.`、macOS では `Memory command failed: Memory tool operation timed out.` と表示されます。 |
 
 範囲はどちらのドライバでも同じです。範囲外の値や、数値でない値を指定すると、使い方のエラーになり、ステータス 2 で終了します。

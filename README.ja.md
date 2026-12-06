@@ -149,7 +149,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--shell SHELL` | `:!` で使うシェル。既定は Windows では `COMSPEC`、それ以外では `SHELL` です。Windows では `cmd`、PowerShell、POSIX シェルを、macOS と Linux では任意のシェルを指定できます。 |
 | `--hdl-dir HDL_DIR` | 自作の `memset.tcl` と `memget.tcl` を置いたディレクトリ。既定は同梱のスクリプトです。 |
 | `--connect-timeout SECONDS` | 接続と `--list-cables` の制限時間。0.1〜60。既定は 3 です。 |
-| `--write-timeout SECONDS` | 送信が進まない状態を待つ時間。これを過ぎると送信は失敗し、UART は切断されます。0.1〜60。既定は 2 です。 |
+| `--write-timeout SECONDS` | 送信が、JTAG UART によるデータの受け付けを待つ時間。これを過ぎると送信は失敗し、UART は切断されます。0.1〜60。既定は 2 です。 |
 | `--memory-timeout SECONDS` | `:mset` または `:mget` 1 回の制限時間。0.1〜3600。既定は 120 です。 |
 | `--copy-examples DIRECTORY` | 同梱のスクリプトと FPGA ソースを新しいディレクトリにコピーして終了します。 |
 | `--version`, `--help` | バージョンまたはオプション一覧を表示して終了します。 |

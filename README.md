@@ -149,7 +149,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--shell SHELL` | Shell for `:!`. The default is `COMSPEC` on Windows and `SHELL` elsewhere. Windows takes `cmd`, PowerShell or a POSIX shell; macOS and Linux take any shell. |
 | `--hdl-dir HDL_DIR` | Directory with your own `memset.tcl` and `memget.tcl`. The default is the bundled scripts. |
 | `--connect-timeout SECONDS` | Time limit for a connect and for `--list-cables`, 0.1–60. The default is 3. |
-| `--write-timeout SECONDS` | Time a send may make no progress before it fails and the UART disconnects, 0.1–60. The default is 2. |
+| `--write-timeout SECONDS` | Time a send may wait for the JTAG UART to accept data before it fails and the UART disconnects, 0.1–60. The default is 2. |
 | `--memory-timeout SECONDS` | Time limit for one `:mset` or `:mget` run, 0.1–3600. The default is 120. |
 | `--copy-examples DIRECTORY` | Copy the bundled scripts and FPGA sources into a new directory, and exit. |
 | `--version`, `--help` | Print the version or the option summary, and exit. |

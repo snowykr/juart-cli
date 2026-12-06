@@ -149,7 +149,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--shell SHELL` | `:!`에 쓸 셸. 기본값은 Windows에서 `COMSPEC`, 그 밖에서는 `SHELL`입니다. Windows에서는 `cmd`, PowerShell, POSIX 셸을, macOS와 Linux에서는 어떤 셸이든 지정할 수 있습니다. |
 | `--hdl-dir HDL_DIR` | 직접 만든 `memset.tcl`과 `memget.tcl`이 있는 디렉터리. 기본값은 번들 스크립트입니다. |
 | `--connect-timeout SECONDS` | 연결과 `--list-cables`의 제한 시간. 0.1~60. 기본값은 3입니다. |
-| `--write-timeout SECONDS` | 전송이 진행되지 않는 상태를 기다리는 시간. 이 시간이 지나면 전송은 실패하고 UART 연결이 끊깁니다. 0.1~60. 기본값은 2입니다. |
+| `--write-timeout SECONDS` | 전송이 JTAG UART가 데이터를 받아들이기를 기다리는 시간. 이 시간이 지나면 전송은 실패하고 UART 연결이 끊깁니다. 0.1~60. 기본값은 2입니다. |
 | `--memory-timeout SECONDS` | `:mset` 또는 `:mget` 한 번의 제한 시간. 0.1~3600. 기본값은 120입니다. |
 | `--copy-examples DIRECTORY` | 번들 스크립트와 FPGA 소스를 새 디렉터리에 복사하고 종료합니다. |
 | `--version`, `--help` | 버전 또는 옵션 요약을 출력하고 종료합니다. |

@@ -328,8 +328,8 @@ def test_help_states_what_each_timeout_bounds_its_range_and_default(plain_argpar
     for fragment in (
         "--connect-timeout SECONDS time limit for a connect (cable discovery, driver start "
         "and open together) and for --list-cables, 0.1-60 (default: 3)",
-        "--write-timeout SECONDS time a send may make no progress before it fails and the "
-        "UART disconnects, 0.1-60 (default: 2)",
+        "--write-timeout SECONDS time a send may wait for the JTAG UART to accept data before "
+        "it fails and the UART disconnects, 0.1-60 (default: 2)",
         "--memory-timeout SECONDS time limit for one :memset or :memget run, 0.1-3600 "
         "(default: 120)",
     ):

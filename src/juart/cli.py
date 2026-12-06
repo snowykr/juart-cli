@@ -129,7 +129,8 @@ def parser() -> argparse.ArgumentParser:
         type=seconds(MAX_IO_TIMEOUT),
         default=WRITE_TIMEOUT,
         help=(
-            "time a send may make no progress before it fails and the UART disconnects, "
+            "time a send may wait for the JTAG UART to accept data before it fails and the "
+            "UART disconnects, "
             f"{MIN_TIMEOUT:g}-{MAX_IO_TIMEOUT:g} (default: {WRITE_TIMEOUT:g})"
         ),
     )
