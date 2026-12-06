@@ -326,6 +326,22 @@ def _helper_argv(module: str, lease: int) -> list[str]:
     ]
 
 
+def signal_isolation() -> dict:
+    """Process-creation arguments that keep the terminal's signals from a helper.
+
+    Ctrl+C in a cooked-mode window, ``kill -INT -<pgid>`` and the hangup of a
+    closed terminal go to the foreground process group. A helper in its own
+    session (POSIX) or process group (Windows, where this covers Ctrl+C) leaves
+    that group, so only its owner ends it: by protocol, by closing its pipes, or
+    by kill. No helper relies on the group to follow its owner's death: workers
+    end on stdin end-of-file or watch their parent, the Linux memory launcher
+    holds a parent-death signal and the Windows one a job object.
+    """
+    if sys.platform == "win32":
+        return {"creationflags": 0x00000200}  # CREATE_NEW_PROCESS_GROUP
+    return {"start_new_session": True}
+
+
 def _close_handles(handles: list[int]) -> None:
     while handles:
         handle = handles[-1]
@@ -388,7 +404,7 @@ class HardwareLease:
         lease = self._lease.duplicate()
         self._launch_handles.append(lease)
         try:
-            kwargs: dict = {"env": env, "close_fds": True}
+            kwargs: dict = {"env": env, "close_fds": True, **signal_isolation()}
             if sys.platform == "win32":
                 startup = subprocess.STARTUPINFO()
                 startup.lpAttributeList = {"handle_list": [lease]}
@@ -588,7 +604,7 @@ class MemoryOwner:
         lease = self._lease.duplicate()
         self._launch_handles.append(lease)
         job = 0
-        kwargs: dict = {"env": env, "close_fds": True}
+        kwargs: dict = {"env": env, "close_fds": True, **signal_isolation()}
         if sys.platform == "win32":
             assert self._job is not None
             job = _windows().duplicate(self._job)

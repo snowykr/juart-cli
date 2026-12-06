@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +30,7 @@ class FakeMemoryOwner:
 
     def launch(self, argv, env):
         self.events.append("launch")
-        return argv, {"env": env, "close_fds": True}
+        return argv, {"env": env, "close_fds": True, "start_new_session": True}
 
     def spawned(self, process=None):
         self.events.append("spawned")
@@ -637,7 +638,9 @@ async def test_run_argv_environment_streaming_and_reaped_success(configured, mon
     assert kwargs["stderr"] == asyncio.subprocess.STDOUT
     assert kwargs["stdout"] == asyncio.subprocess.PIPE
     assert kwargs["env"]["LD_LIBRARY_PATH"] == str(request.installation.directory)
-    assert "shell" not in kwargs
+    # The owner decides how its child starts; the spawn passes that through.
+    assert kwargs["close_fds"] is True and kwargs["start_new_session"] is True
+    assert "shell" not in kwargs and "preexec_fn" not in kwargs
     assert "".join(notices) == "\x1b[31mnotice\nutf8: ☃\n"
     assert child.returncode == 0
     assert runner.started and not runner.busy
@@ -1768,3 +1771,44 @@ def test_tcl_guard_instance_listing_is_bounded_printable_ascii(tmp_path):
     assert lines[3:33] == [f"  {index}: M{index} (8 x 8)" for index in range(2, 32)]
     assert lines[33:] == ["  ... and 8 more"]
     assert result.stderr.isascii()
+
+
+def test_tcl_probe_runs_outside_the_terminal_signal_group(monkeypatch):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(memory, "_TCL_PROBE", None)
+    monkeypatch.setattr(memory.subprocess, "run", run)
+    assert memory._embedded_tcl_available()
+    ((argv, kwargs),) = calls
+    assert argv[1:4] == ["-I", "-S", "-c"]
+    # An interrupted probe would be remembered as "no Tcl" for the whole session.
+    if sys.platform == "win32":
+        assert kwargs["creationflags"] == subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        assert kwargs["start_new_session"] is True
+    assert "preexec_fn" not in kwargs
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
+def test_tcl_probe_process_is_in_its_own_session(monkeypatch):
+    sessions = []
+    real_run = subprocess.run
+
+    def run(argv, **kwargs):
+        # The same spawn arguments, with a command that reports where it runs.
+        report = "import os; print(os.getsid(0), os.getpgrp())"
+        result = real_run(
+            [*argv[:-1], report], **{**kwargs, "stdout": subprocess.PIPE, "text": True}
+        )
+        sessions.extend(int(value) for value in result.stdout.split())
+        return result
+
+    monkeypatch.setattr(memory, "_TCL_PROBE", None)
+    monkeypatch.setattr(memory.subprocess, "run", run)
+    assert memory._embedded_tcl_available()
+    session, group = sessions
+    assert session != os.getsid(0) and group != os.getpgrp()

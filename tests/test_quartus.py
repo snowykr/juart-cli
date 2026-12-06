@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import json
 import os
 import sys
 from pathlib import Path
@@ -1268,7 +1269,17 @@ async def test_discovery_reap_failure_keeps_ownership_until_close_retry(
 
 
 async def test_connect_uses_lease_launch_and_borrows_it_for_discovery(installation, monkeypatch):
-    lease = FakeHardwareLease()
+    class Lease(FakeHardwareLease):
+        # The lease decides how its children start; every spawn passes that through.
+        def launch_worker(self, env):
+            argv, kwargs = super().launch_worker(env)
+            return argv, {**kwargs, "start_new_session": True}
+
+        def launch_discovery(self, argv, env):
+            argv, kwargs = super().launch_discovery(argv, env)
+            return argv, {**kwargs, "start_new_session": True}
+
+    lease = Lease()
     monkeypatch.setattr(quartus, "HardwareLease", lambda: lease)
     original_spawn = asyncio.create_subprocess_exec
     calls = []
@@ -1296,11 +1307,13 @@ async def test_connect_uses_lease_launch_and_borrows_it_for_discovery(installati
             assert argv == (str(installation.jtagconfig), argument)
             assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
             assert kwargs["close_fds"] is True
+            assert kwargs["start_new_session"] is True
             assert kwargs["stdout"] == asyncio.subprocess.PIPE
             assert kwargs["stderr"] == asyncio.subprocess.PIPE
         argv, kwargs = calls[2]
         assert argv == (sys.executable, "-u", "-c", WORKER, "normal")
         assert kwargs["env"]["LD_LIBRARY_PATH"] == str(installation.directory)
+        assert kwargs["start_new_session"] is True
         assert kwargs["stdin"] == asyncio.subprocess.PIPE
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
         assert kwargs["stderr"] == asyncio.subprocess.DEVNULL
@@ -1641,3 +1654,52 @@ async def test_list_cables_gives_discovery_the_configured_timeout(
     await _stub_discovery(monkeypatch, seen)
     assert await quartus.list_cables(str(installation.root), **options) == [CABLE]
     assert seen == [("--listhardware", expected)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
+async def test_real_discovery_process_runs_in_its_own_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    executable = Path(sys._base_executable)
+    installation = quartus.Installation(
+        tmp_path, executable.parent, executable, executable, executable, "Linux"
+    )
+    transport = quartus.QuartusTransport()
+    report = "import os; print(os.getsid(0), os.getpgrp())"
+    output = await quartus._discover(installation, ["-I", "-S", "-c", report], 8, owner=transport)
+    session, group = map(int, output.split())
+    # Terminal signals for this process's group or session do not reach discovery.
+    assert session != os.getsid(0) and group != os.getpgrp()
+    assert transport._lease is None and transport._discovery_process is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sessions")
+async def test_real_worker_runs_in_its_own_session_and_ends_with_its_input(tmp_path, monkeypatch):
+    from juart._memory_owner import HardwareLease
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    lease = HardwareLease()
+    lease.acquire()
+    argv, kwargs = lease.launch_worker(os.environ.copy())
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        **kwargs,
+    )
+    lease.spawned(process)
+    try:
+        assert os.getsid(process.pid) != os.getsid(0)
+        assert os.getpgid(process.pid) != os.getpgrp()
+        # No vendor library is loaded before a connect request.
+        process.stdin.write(b'{"id":1,"op":"read","length":1}\n')
+        reply = json.loads(await asyncio.wait_for(process.stdout.readline(), 8))
+        assert reply["error"]["code"] == "closed"
+        # Parent death closes this pipe; end-of-input alone ends the worker.
+        process.stdin.close()
+        assert await asyncio.wait_for(process.wait(), 8) == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        lease.close()

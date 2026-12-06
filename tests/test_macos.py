@@ -1279,6 +1279,31 @@ async def test_worker_inherits_the_library_overrides_and_preflight_stays_file_on
     assert error.value.code == "library"
 
 
+async def test_worker_spawn_passes_the_lease_arguments_through(monkeypatch):
+    monkeypatch.setattr(macos, "availability", lambda: {"available": True})
+    spawned = {}
+
+    class Lease:
+        def acquire(self):
+            pass
+
+        def launch_worker(self, env, *, module):
+            # The lease decides how its child starts (inherited lease, own session).
+            return ["worker"], {"env": env, "start_new_session": True, "pass_fds": (7,)}
+
+    async def spawn(*argv, **kwargs):
+        spawned.update(argv=argv, **kwargs)
+        raise OSError("stop before any process is started")
+
+    monkeypatch.setattr(macos, "HardwareLease", Lease)
+    monkeypatch.setattr(macos.asyncio, "create_subprocess_exec", spawn)
+    with pytest.raises(OSError, match="stop before any process"):
+        await macos.MacOSTransport()._spawn(asyncio.get_running_loop().time() + 1)
+    assert spawned["argv"] == ("worker",)
+    assert spawned["start_new_session"] is True and spawned["pass_fds"] == (7,)
+    assert "preexec_fn" not in spawned and "creationflags" not in spawned
+
+
 @pytest.mark.parametrize("operation", ["close", "cancel", "native_failure"])
 async def test_shutdown_consumes_unawaited_control_future_errors(operation):
     loop = asyncio.get_running_loop()
