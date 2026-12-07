@@ -305,7 +305,7 @@ In the text view, `juart` prints received data line by line, however the bytes a
 
 ### 4.2 Commands and Keys
 
-Press `:` in either mode to open the command line.
+Press `:` in either mode to open the command line. Commands accept typed or pasted printable Unicode, including filenames, without Unicode normalization. Printable means Python's `str.isprintable()`: controls, nonprintable characters, surrogates and Unicode line/paragraph separators are rejected. Pasted Tab characters are also accepted and remain literal; pressing `Tab` still completes commands. Quoting and literal backslashes keep their existing meaning (§5.5). This does not enable UTF-8 UART transmission: `direct` and `buffer` data entry remains ASCII (§4.3).
 
 | Command or key | Action |
 | --- | --- |
@@ -341,8 +341,11 @@ Press `:` in either mode to open the command line.
 | `Backspace` | Sends `0x08`. | Deletes the character before the cursor. |
 | `Ctrl+D` | Sends `0x04`. | Ignored. |
 | CR or LF on demand | `Enter` sends CR; `:hex 0a` sends LF. | `:hex 0d` or `:hex 0a`, with an empty editor. |
-| Pasted single line of ASCII and Tab | Handled like typed keys, including `:`. | Handled like typed keys, including `:`. |
-| Pasted text with line breaks or other control bytes | Rejected as a whole. | Rejected as a whole. |
+| Non-ASCII text outside the command line | Rejected; not encoded as UTF-8. | Rejected; not encoded as UTF-8. |
+| Pasted single line of printable text and Tab | ASCII/Tab in transmit context; printable Unicode/Tab in command context (§4.2). | ASCII/Tab in transmit context; printable Unicode/Tab in command context (§4.2). |
+| Paste with a character invalid in its effective context | Rejected as a whole before any bytes are sent or editor/context changes occur. | Rejected as a whole before any bytes are sent or editor/context changes occur. |
+
+The entire paste is checked first, including context changes caused by `:` and `::`. For example, pasting `:macro run load_memory DMEM "images/更新.mif"` opens a command and accepts the filename; pasting `::更新` returns to transmit context and is rejected in full. CR, LF, other controls (except pasted Tab), nonprintable characters, surrogates and Unicode line/paragraph separators are rejected.
 
 - Text typed in `buffer` mode while disconnected stays in the editor. After `:c`, press `Enter` to send it.
 - While a `buffer` or `:hex` write is in progress, `juart` refuses editing, new submissions and mode changes with a `Busy sending; ...` message. They work again when the write has finished.
@@ -481,6 +484,8 @@ On macOS, `juart` parses input files and writes dumps itself, following Quartus:
 
 ### 5.5 Command Macros
 
+Macros and Unicode command input require **0.4.0 or later**. Before 0.4.0 is published, use the repository/development install in §1.2.
+
 Macros run a named sequence of existing commands with positional parameters. Load a TOML file explicitly when starting an ordinary interactive session:
 
 ```bash
@@ -504,12 +509,12 @@ steps = [
 ]
 ```
 
-Prepare an existing valid `images/update.mif` for the intended memory instance (§5.4). After launching with the file, inspect the definition, then run it only when you intend to change the board's memory:
+Prepare an existing valid `images/更新.mif` for the intended memory instance (§5.4). After launching with the file, inspect the definition, then run it only when you intend to change the board's memory:
 
 ```text
 :macro list
 :macro show load_memory
-:macro run load_memory DMEM "images/update.mif"
+:macro run load_memory DMEM "images/更新.mif"
 ```
 
 `list` lists loaded macro names; `show NAME` displays its parameters and steps, including literal arguments; `run NAME [ARG ...]` binds arguments in the order declared by `parameters`. Supply exactly that many arguments. `Tab` completes macro subcommands and names. Loading, listing and showing definitions do not execute their steps.
@@ -517,10 +522,10 @@ Prepare an existing valid `images/update.mif` for the intended memory instance (
 For Windows, the equivalent invocation is:
 
 ```text
-:macro run load_memory DMEM 'C:\FPGA images\update.mif'
+:macro run load_memory DMEM 'C:\FPGA images\更新.mif'
 ```
 
-Invocation arguments support single or double quotes around a whole token. Backslashes stay literal; there are no backslash escapes or concatenated quoted/unquoted fragments. In TOML, use single-quoted literal strings for Windows paths, such as `'C:\FPGA images\update.mif'`, or escape backslashes in double-quoted strings. Relative paths, including paths inside a macro, start at the **process working directory**, not the macro file's directory. Existing command-specific path rules still apply (§5.4).
+Invocation arguments support single or double quotes around a whole token. Backslashes stay literal; there are no backslash escapes or concatenated quoted/unquoted fragments. In TOML, use single-quoted literal strings for Windows paths, such as `'C:\FPGA images\更新.mif'`, or escape backslashes in double-quoted strings. Relative paths, including paths inside a macro, start at the **process working directory**, not the macro file's directory. Existing command-specific path rules still apply (§5.4).
 
 **Schema and supported operations**
 
@@ -566,6 +571,10 @@ Progress and completion identify the macro, step index and command, not argument
 | `Send stopped: accepted A/N, uncertain=... Snapshot: ... Re-enter deliberately; no automatic replay.` | The driver accepted `A` bytes, or cannot tell how many. The editor is cleared and the payload is printed. | Check the state of the device, then enter the remaining bytes yourself. |
 | `Transport failed: Write made no progress.` | No byte was accepted within `--write-timeout`, so `juart` closed the connection. | Check that the design reads its JTAG UART, then `:c`. `--write-timeout` sets a longer wait (§2.4). |
 | `Transport failed: ...` | Closed the connection after a driver error; the state passes through `error` to `disconnected`. | Check the cable and board, look at `:s`, then `:c`. |
+| `Only printable characters are accepted in commands.` | Rejected a nonprintable command character. | Use printable characters (§4.2). |
+| `Paste rejected: use single-line printable characters/Tab in commands without CR/LF.` | Rejected the whole paste because a character was invalid in command context. | Remove controls, line breaks and other nonprintable characters. Pasted Tab is allowed. |
+| `Only printable ASCII is accepted.`, `Only printable ASCII and Tab are accepted.` | Rejected non-ASCII or unsupported control input in transmit context. | Use ASCII/Tab for data entry or `:hex` for explicit bytes. |
+| `Paste rejected: use single-line printable ASCII/Tab without CR/LF.` | Rejected the whole paste because a character was invalid in transmit context, including after `::`. | Use ASCII/Tab for UART data; put printable Unicode filenames on the command line. |
 
 ### 6.2 Connection and Driver Errors
 

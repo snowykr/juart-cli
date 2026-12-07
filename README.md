@@ -77,6 +77,8 @@ On Windows and Linux, `juart` finds Quartus through `jtagconfig` or `quartus_stp
 
 Press `:` to open the command line. `Tab` completes a command name, `Up` and `Down` recall earlier commands, and `Esc` cancels.
 
+Command entry and paste accept printable Unicode without normalization, including Japanese/Korean macro and path arguments. Pasted tabs are allowed; CR/LF and other control characters are rejected. Unicode support is command-only: UART text input in `direct` and `buffer` modes remains ASCII, and `:hex` sends explicitly specified bytes.
+
 | Command | Action |
 | --- | --- |
 | `:c` / `:connect` | Connect to the selected JTAG UART. |
@@ -107,6 +109,8 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 `DMEM` is the 256-word, 32-bit memory instance of the bundled `echo_memory` design. `:mget` reads the instance into a new file and refuses an existing one; `:mset` writes a file into the instance. `juart` releases the JTAG UART for the transfer and reconnects afterwards. Windows and Linux run the transfer with Quartus `quartus_stp`; the macOS driver runs it itself. Memory commands use the session's cable, and the FPGA must be the only device in that cable's chain; a session without a selected cable needs exactly one cable attached. One transfer may take up to 120 seconds, or the time set with `--memory-timeout`. Section 5.4 of the [user guide](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) covers file rules and limits.
 
 ## Command Macros
+
+Macros and Unicode command input require version 0.4.0 or later. Before 0.4.0 is published, use the repository/development installation described above.
 
 Named macros run parameterized sequences of existing commands, including `:mset` and `:mget`, one step at a time. Select a TOML file explicitly with `juart --macro-file macros.toml`; it loads once before connection, with no automatic discovery, reload or execution. Steps use literal arguments or whole-argument parameter references, not shell commands or arbitrary UART text.
 
