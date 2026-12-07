@@ -248,10 +248,8 @@ DIRECT_FAULT_CASES = [
     pytest.param(boundary, prefix, id=f"{boundary}-{prefix}")
     for boundary in FAULT_BARRIERS
     for prefix in FAULT_PREFIXES
-    # Zero has no progress record to flush. A single submitted 4096-byte
-    # request has no next TX native entry after its entire prefix is accepted.
+    # Zero has no progress record to flush.
     if not (boundary == "after_flush" and prefix == 0)
-    and not (boundary == "before_native" and prefix == 4096)
 ]
 SESSION_FAULT_CASES = [
     pytest.param(boundary, prefix, id=f"{boundary}-{prefix}")
@@ -318,8 +316,8 @@ class BoundaryPeer(FinitePeer):
             if barrier.boundary == "before_native" and self.accepted == barrier.prefix:
                 barrier.hold()
             if barrier.boundary == "before_terminal" and self.accepted == barrier.prefix:
-                # Force a real scheduler error terminal for partial prefixes;
-                # complete requests instead reach their normal terminal.
+                # Zero acceptance has no successful terminal. Force the error
+                # path so this boundary also exercises an unaccepted request.
                 raise OSError("model invalid response after the chosen prefix")
         offered = data
         if data and barrier is not None and self.accepted <= barrier.prefix:
@@ -434,7 +432,9 @@ class BoundaryTransport(PipeTransport):
             # Deliberately broken CLIENT, not an oracle-side fabricated byte.
             # A fresh scheduler/native peer actually consumes the old tag.
             data, self.failed_chunk = self.failed_chunk, None
-            assert await super().write(data, 1) == len(data)
+            offset = 0
+            while offset < len(data):
+                offset += await super().write(data[offset:], 1)
 
 
 class BoundaryHarness(WorkerHarness):
@@ -472,11 +472,35 @@ class BoundaryHarness(WorkerHarness):
         self.worker_error = None
 
 
+def boundary_request_offsets(boundary, prefix):
+    # This peer accepts one FIFO slot per request. The width is a property of
+    # this model, not the transport's partial-write contract.
+    offsets = list(range(0, prefix, FinitePeer.tx_fifo_size)) or [0]
+    if boundary == "before_native" and prefix:
+        offsets.append(prefix)
+    return offsets
+
+
+def healthy_submissions(payload, limit=4096):
+    return [
+        payload[offset : offset + limit]
+        for offset in range(0, len(payload), FinitePeer.tx_fifo_size)
+    ]
+
+
 def boundary_observed_prefix(boundary, prefix):
     if boundary == "after_return" and prefix:
-        # The current <=64-byte native result has not reached the scheduler.
-        return ((prefix - 1) // 64) * 64
+        # The current native result has not reached the scheduler.
+        return boundary_request_offsets(boundary, prefix)[-1]
     return prefix
+
+
+async def write_all(transport, payload, timeout):
+    offset = 0
+    while offset < len(payload):
+        count = await transport.write(payload[offset:], timeout)
+        assert 0 < count <= len(payload) - offset
+        offset += count
 
 
 async def wait_event(event, timeout=1):
@@ -489,7 +513,16 @@ async def exercise_direct_boundary(boundary, prefix, kind, *, replay=False):
     async with BoundaryHarness(boundary, prefix, replay=replay) as harness:
         client = harness.transport
         old_epoch = client.info()["epoch"]
-        writing = asyncio.create_task(client.write(payload, 0.5 if kind == "timeout" else 3))
+        completed = 0
+
+        async def submit_suffixes():
+            nonlocal completed
+            while completed < len(payload):
+                completed += await client.write(
+                    payload[completed:], 0.5 if kind == "timeout" else 3
+                )
+
+        writing = asyncio.create_task(submit_suffixes())
         try:
             await wait_event(harness.barrier.reached)
             returns_at_barrier = harness.peer.native_returns
@@ -497,8 +530,11 @@ async def exercise_direct_boundary(boundary, prefix, kind, *, replay=False):
             with pytest.raises(TransportError) as error:
                 await asyncio.wait_for(writing, 4)
             observed = boundary_observed_prefix(boundary, prefix)
-            assert error.value.accepted == observed
-            assert error.value.uncertain is (observed < 4096)
+            offsets = boundary_request_offsets(boundary, prefix)
+            chunks = [payload[offset : offset + 4096] for offset in offsets]
+            assert completed == offsets[-1]
+            assert error.value.accepted + completed == observed
+            assert error.value.uncertain is (observed - completed < len(chunks[-1]))
             assert (
                 error.value.code
                 == {"kill": "worker", "cancel": "cancelled", "timeout": "timeout"}[kind]
@@ -507,18 +543,17 @@ async def exercise_direct_boundary(boundary, prefix, kind, *, replay=False):
             # final ACK. This catches the ordinary ThreadProcess.unblock bug.
             assert harness.peer.native_returns == returns_at_barrier
             harness.model.assert_epoch(
-                old_epoch, chunks=[payload[:4096]], accepted=payload[:prefix], observed=observed
+                old_epoch, chunks=chunks, accepted=payload[:prefix], observed=observed
             )
-            assert len(payload) > 4096  # Remaining public bytes are known unsent.
             await harness.next_peer()
             await client.connect(Target())
             new_epoch = client.info()["epoch"]
             assert new_epoch != old_epoch
-            assert await client.write(fresh, 1) == len(fresh)
+            await write_all(client, fresh, 1)
             # Retain the first epoch as well: replacing a fake peer must not
             # erase unexplained pre-fault bytes from the no-replay oracle.
             harness.model.assert_epoch(
-                old_epoch, chunks=[payload[:4096]], accepted=payload[:prefix], observed=observed
+                old_epoch, chunks=chunks, accepted=payload[:prefix], observed=observed
             )
             return harness.model, new_epoch, fresh
         finally:
@@ -532,7 +567,9 @@ async def exercise_direct_boundary(boundary, prefix, kind, *, replay=False):
 @pytest.mark.parametrize("boundary,prefix", DIRECT_FAULT_CASES)
 async def test_boundary_fault_matrix_real_client_scheduler(boundary, prefix, kind):
     model, epoch, fresh = await exercise_direct_boundary(boundary, prefix, kind)
-    model.assert_epoch(epoch, chunks=[fresh], accepted=fresh, observed=len(fresh))
+    model.assert_epoch(
+        epoch, chunks=healthy_submissions(fresh), accepted=fresh, observed=len(fresh)
+    )
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["fixed", "deliberately-replaying"])
@@ -544,11 +581,18 @@ async def test_boundary_model_oracle_rejects_replaying_client(replay, kind):
     model, epoch, fresh = await exercise_direct_boundary("after_return", 65, kind, replay=replay)
     if replay:
         with pytest.raises(AssertionError, match="model TX provenance"):
-            model.assert_epoch(epoch, chunks=[fresh], accepted=fresh, observed=len(fresh))
-        assert model.accepted_bytes(epoch) == tagged_payload("old-client", 4353)[:4096] + fresh
+            model.assert_epoch(
+                epoch, chunks=healthy_submissions(fresh), accepted=fresh, observed=len(fresh)
+            )
+        failed_offset = boundary_request_offsets("after_return", 65)[-1]
+        assert model.accepted_bytes(epoch) == (
+            tagged_payload("old-client", 4353)[failed_offset : failed_offset + 4096] + fresh
+        )
         assert model.observed_count(epoch) == 4096 + len(fresh)
     else:
-        model.assert_epoch(epoch, chunks=[fresh], accepted=fresh, observed=len(fresh))
+        model.assert_epoch(
+            epoch, chunks=healthy_submissions(fresh), accepted=fresh, observed=len(fresh)
+        )
 
 
 async def test_duplex_full_ring_pending_write_resumes_on_actual_consumption():
@@ -677,10 +721,13 @@ async def test_submitted_cancellation_settles_observed_prefix():
 async def test_native_failure_retains_exact_received_prefix(prefix):
     peer = FinitePeer(writable=True, fail_after=prefix)
     async with WorkerHarness(peer) as harness:
+        payload = tagged_payload("failure", 5000)
+        completed = 0
         with pytest.raises(TransportError) as error:
-            await harness.transport.write(b"z" * 5000, 2)
-        assert error.value.accepted == prefix
-        assert error.value.uncertain
+            while completed < len(payload):
+                completed += await harness.transport.write(payload[completed:], 2)
+        assert completed == prefix
+        assert error.value.accepted == 0 and error.value.uncertain
         assert peer.accepted == prefix
         assert harness.transport._process is None
 
@@ -862,10 +909,11 @@ async def test_failed_write_cause_reaches_a_concurrent_reader_and_later_callers(
         client = harness.transport
         reading = asyncio.create_task(client.read(1, 2))
         await wait_event(peer.entered)
+        assert await client.write(b"abcdef", 1) == 3
         with pytest.raises(TransportError) as failed:
-            await client.write(b"abcdef", 1)
+            await client.write(b"def", 1)
         assert (failed.value.code, str(failed.value)) == ("native", cause)
-        assert failed.value.accepted == 3 and failed.value.uncertain
+        assert failed.value.accepted == 0 and failed.value.uncertain
         for call in (reading, client.read(1, 1), client.write(b"late", 1)):
             with pytest.raises(TransportError) as seen:
                 await call
@@ -928,22 +976,22 @@ class BlockedClosePeer(FinitePeer):
 
 
 @pytest.mark.parametrize("release_failure", [False, True])
-async def test_caller_deadline_during_error_cleanup_preserves_acknowledged_prefix(release_failure):
+async def test_caller_deadline_during_suffix_error_cleanup_does_not_replay_prefix(release_failure):
     peer = BlockedClosePeer()
     async with WorkerHarness(peer) as harness:
-        writing = asyncio.create_task(harness.transport.write(b"abcdef", 2))
+        assert await harness.transport.write(b"abcdef", 2) == 3
+        writing = asyncio.create_task(harness.transport.write(b"def", 2))
         await wait_event(peer.close_entered)
-        # Native close entry precedes parent pipe dispatch; wait for the
-        # actual observed acknowledgement before injecting caller cancellation.
+        # Native close entry precedes parent pipe dispatch of the suffix error.
         async with asyncio.timeout(0.5):
-            while not any(pending.accepted == 3 for pending in harness.transport._pending.values()):
+            while harness.transport._failure is None:
                 await asyncio.sleep(0)
 
         if release_failure:
             harness.process.kill_error = OSError("retained kill failure")
         with pytest.raises(TransportError) as error:
             await asyncio.wait_for(writing, 0.02)
-        assert error.value.accepted == 3 and error.value.uncertain
+        assert error.value.accepted == 0 and error.value.uncertain
         assert error.value.code == ("release" if release_failure else "cancelled")
         if not release_failure:
             # The caller's deadline does not replace the cause of the failure.
@@ -955,7 +1003,7 @@ async def test_caller_deadline_during_error_cleanup_preserves_acknowledged_prefi
             assert harness.transport._process is None
 
 
-async def test_session_deadline_during_error_cleanup_logs_current_chunk_prefix():
+async def test_session_deadline_during_suffix_error_cleanup_keeps_completed_prefix():
     peer = BlockedClosePeer()
     records = []
     logger = SimpleNamespace(emit=lambda event, **fields: records.append((event, fields)))
@@ -965,7 +1013,7 @@ async def test_session_deadline_during_error_cleanup_logs_current_chunk_prefix()
         await wait_event(peer.close_entered)
         accepted, uncertain, error = await delivery
         assert accepted == 3 and uncertain
-        assert isinstance(error, TransportError) and error.accepted == 3
+        assert isinstance(error, TransportError) and error.accepted == 0
         assert error.code == "cancelled"
         assert session.send_accepted == 3
         assert [(event, fields["data"]) for event, fields in records if event == "tx"] == [
@@ -975,19 +1023,21 @@ async def test_session_deadline_during_error_cleanup_logs_current_chunk_prefix()
         assert harness.transport._process is None
 
 
-async def test_repeated_cleanup_cancellation_still_drains_prefix_evidence():
+async def test_repeated_suffix_cleanup_cancellation_never_replays_completed_prefix():
     peer = BlockedClosePeer()
     async with WorkerHarness(peer) as harness:
-        writing = asyncio.create_task(harness.transport.write(b"abcdef", 2))
+        assert await harness.transport.write(b"abcdef", 2) == 3
+        writing = asyncio.create_task(harness.transport.write(b"def", 2))
         await wait_event(peer.close_entered)
         writing.cancel()
         await asyncio.sleep(0)
         writing.cancel()
         with pytest.raises(TransportError) as error:
             await writing
-        assert error.value.accepted == 3 and error.value.uncertain
+        assert error.value.accepted == 0 and error.value.uncertain
         assert error.value.code == "cancelled"
         assert str(error.value) == "injected invalid native response"
+        assert peer.accepted == 3
         assert harness.transport._process is None
 
 
@@ -1038,7 +1088,7 @@ async def test_native_return_before_ack_is_not_invented_acceptance():
 
 class TerminalGapWorker(Worker):
     def _terminal(self, request_id, **fields):
-        if self.active is not None and fields.get("accepted") == 4096:
+        if self.active is not None and fields.get("accepted") == len(self.active["data"]):
             # A test-only flush barrier proves that complete progress reached
             # the pipe before the missing terminal, not merely the output queue.
             import select
@@ -1058,18 +1108,50 @@ async def test_full_submitted_ack_has_no_unknown_suffix_even_without_terminal():
     peer = FinitePeer(writable=True)
     async with WorkerHarness(peer, worker_factory=TerminalGapWorker) as harness:
         with pytest.raises(TransportError) as error:
-            await harness.transport.write(b"z" * 5000, 2)
-        assert error.value.accepted == 4096
+            await harness.transport.write(b"z" * peer.tx_fifo_size, 2)
+        assert error.value.accepted == peer.tx_fifo_size
         assert not error.value.uncertain
-        assert peer.accepted == 4096  # public bytes beyond chunk were never submitted
+        assert peer.accepted == peer.tx_fifo_size
 
 
-async def test_large_write_returns_only_the_4096_submitted_prefix_and_empty_is_noop():
+@pytest.mark.parametrize("accept_limit", [1, 3, 17, 65])
+async def test_partial_write_returns_native_count_and_submits_only_suffixes(accept_limit):
+    class PrefixPeer(FinitePeer):
+        tx_fifo_size = 256
+
+        def __init__(self):
+            super().__init__(writable=True)
+            self.offers = []
+            self.native_bytes = bytearray()
+
+        def exchange(self, data, read_capacity):
+            if data:
+                self.offers.append(data)
+            count, received = super().exchange(data[:accept_limit], read_capacity)
+            self.native_bytes.extend(data[:count])
+            return count, received
+
+    peer = PrefixPeer()
+    async with WorkerHarness(peer) as harness:
+        payload = tagged_payload("partial", 139)
+        offset = 0
+        while offset < len(payload):
+            count = await harness.transport.write(payload[offset:], 1)
+            assert count == min(accept_limit, len(payload) - offset)
+            assert peer.offers[-1] == payload[offset:]
+            offset += count
+        assert bytes(peer.native_bytes) == payload
+        assert peer.accepted == len(payload)
+        assert harness.transport.info()["connected"]
+
+
+async def test_large_write_returns_first_partial_count_and_empty_is_noop():
     async with WorkerHarness(FinitePeer(writable=True)) as harness:
         assert await harness.transport.write(b"", 1) == 0
         assert harness.peer.accepted == 0
-        assert await harness.transport.write(b"z" * 5000, 2) == 4096
-        assert harness.peer.accepted == 4096
+        count = await harness.transport.write(b"z" * 5000, 2)
+        assert count == harness.peer.tx_fifo_size
+        assert harness.peer.accepted == count
         assert harness.worker.high_water["tx"] == 4096
 
 
