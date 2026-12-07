@@ -144,7 +144,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 
 `--copy-examples` copies two FPGA designs and the memory scripts into a new directory. `echo` returns every byte it receives, and `echo_memory` adds the `DMEM` memory instance; build that one with `build.tcl echo_memory`. Both target the DE0-CV board (Cyclone V 5CEBA4F23C7), and the build needs Quartus with Cyclone V support. The build writes `build/<design>/output_files/<design>.sof`.
 
-`juart` does not program FPGAs. Quartus Programmer (`quartus_pgm`) on Windows or Linux loads the `.sof`, and the design stays loaded until the board loses power. In both designs the byte `0x04` (`Ctrl+D` in `direct` mode) stops the echo until `KEY[1]` is pressed.
+`juart` does not program FPGAs. Quartus Programmer (`quartus_pgm`) on Windows or Linux loads the `.sof`, and the design stays loaded until the board loses power. If unplugging USB also cuts board power, reload the design before running `:connect`. In both designs the byte `0x04` (`Ctrl+D` in `direct` mode) stops the echo until `KEY[1]` is pressed.
 
 ## Options
 

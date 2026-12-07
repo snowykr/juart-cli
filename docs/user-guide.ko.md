@@ -588,7 +588,7 @@ Windows에서는 같은 작업을 다음처럼 지정합니다.
 | `No JTAG cable found. ...` | 케이블이 연결되어 있지 않거나, OS 드라이버나 JTAG 서버가 케이블을 인식하지 못합니다. macOS에서는 USB-Blaster II가 연결되어 있으면 메시지가 그 사실을 알려 줍니다(§7.1). | 케이블과 그 드라이버를 확인하고, `--list-cables`에 케이블이 나오는지 본 뒤 `:c`를 실행합니다. |
 | `Several JTAG cables found: ... Select one with --cable.` | 케이블이 여러 개 연결되어 있습니다. 메시지에 그 목록이 나옵니다. | 목록에 있는 식별자 하나를 `--cable`로 지정합니다. |
 | `Requested cable ... is unavailable; ...`(Windows, Linux), `Cable ... is not connected; ...`(macOS) | `--cable`로 지정한 식별자와 일치하는 케이블이 연결되어 있지 않습니다. | `--list-cables`를 실행하고 현재 식별자를 지정합니다. |
-| `No JTAG UART found on ...; is the FPGA programmed with a design that contains a JTAG UART?` | FPGA가 구성되지 않았거나 디자인에 JTAG UART가 없습니다. | JTAG UART가 들어 있는 디자인을 올린 뒤(§1.4) `:c`를 실행합니다. |
+| `No JTAG UART found on ...; is the FPGA programmed with a design that contains a JTAG UART?` | FPGA가 구성되지 않았거나 현재 디자인에 JTAG UART가 없습니다. USB를 뽑을 때 보드 전원도 꺼지면 SRAM에 올린 디자인이 사라집니다. | JTAG UART가 들어 있는 디자인을 올리거나 다시 올린 뒤(§1.4) `:c`를 실행합니다. macOS에서 이전 케이블 ID가 연결되어 있지 않다고 나오면 현재 ID로 다시 실행합니다(§2.2). |
 | `Several JTAG UARTs found: ... Select one with --device and --instance.` | 체인에 JTAG UART가 여러 개 있습니다. 메시지에 디바이스와 인스턴스 쌍의 목록이 나옵니다. | 목록에 있는 쌍 하나를 `--device`와 `--instance`로 지정합니다. |
 | `No JTAG UART with instance N on ...`(Windows, Linux), `No JTAG UART with --instance N on ...`(macOS) | `--instance`로 지정한 번호의 JTAG UART가 없습니다. 메시지에 찾은 것의 목록이 나옵니다. | 목록에 있는 번호를 지정합니다. |
 | `No UART matches --device and --instance; ...`, `Multiple cables available; ...`, `Multiple UARTs available; ...` | Quartus 라이브러리가 지정한 `--cable`, `--device`, `--instance`에 해당하는 JTAG UART를 하나로 정하지 못했습니다. | 지정한 값을 `jtagconfig --debug`의 출력과 비교합니다(§2.2). |

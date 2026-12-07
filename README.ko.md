@@ -144,7 +144,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 
 `--copy-examples`는 FPGA 디자인 두 개와 메모리용 스크립트를 새 디렉터리에 복사합니다. `echo`는 받은 바이트를 모두 그대로 돌려줍니다. `echo_memory`는 여기에 `DMEM` 메모리 인스턴스를 더한 것으로, `build.tcl echo_memory`로 빌드합니다. 둘 다 DE0-CV 보드(Cyclone V 5CEBA4F23C7)용이며, 빌드하려면 Cyclone V를 지원하는 Quartus가 필요합니다. 빌드 결과는 `build/<design>/output_files/<design>.sof`에 생깁니다.
 
-`juart`는 FPGA를 프로그래밍하지 않습니다. `.sof`는 Windows나 Linux의 Quartus Programmer(`quartus_pgm`)로 올리며, 올린 디자인은 보드 전원이 꺼질 때까지 유지됩니다. 두 디자인 모두 바이트 `0x04`(`direct` 모드의 `Ctrl+D`)를 받으면 `KEY[1]`을 누를 때까지 에코를 멈춥니다.
+`juart`는 FPGA를 프로그래밍하지 않습니다. `.sof`는 Windows나 Linux의 Quartus Programmer(`quartus_pgm`)로 올리며, 올린 디자인은 보드 전원이 꺼질 때까지 유지됩니다. USB를 뽑을 때 보드 전원도 꺼진다면 디자인을 다시 올린 뒤 `:connect`를 실행합니다. 두 디자인 모두 바이트 `0x04`(`direct` 모드의 `Ctrl+D`)를 받으면 `KEY[1]`을 누를 때까지 에코를 멈춥니다.
 
 ## 옵션
 
