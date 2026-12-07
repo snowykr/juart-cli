@@ -7,6 +7,8 @@ for prereleases). Release dates are the UTC date of publication.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
 ### Added
 
 - `--macro-file` loads explicitly selected TOML command macros; `:macro list`, `:macro show`, and `:macro run` inspect and execute parameterized sequences with existing memory safety, delivery-aware sends, and cooperative cancellation. (#49)
@@ -110,7 +112,8 @@ for prereleases). Release dates are the UTC date of publication.
 - Cable, device and UART instance selection with `--list-cables`, `--cable`, `--device` and `--instance`.
 - English, Japanese and Korean READMEs and user guides.
 
-[Unreleased]: https://github.com/snowykr/juart-cli/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/snowykr/juart-cli/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/snowykr/juart-cli/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/snowykr/juart-cli/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/snowykr/juart-cli/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/snowykr/juart-cli/compare/v0.1.0...v0.1.1
