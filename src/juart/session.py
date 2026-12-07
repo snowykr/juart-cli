@@ -1299,15 +1299,13 @@ class Session:
             if len(candidates) > 1:
                 self._notice("Completions: " + " ".join(candidates))
         elif len(name) == 1:
-            if not " " <= name <= "~":
-                return self._error("Only printable ASCII is accepted in commands.")
+            if not name.isprintable():
+                return self._error("Only printable characters are accepted in commands.")
             return self._insert_command(name)
         self._changed()
         return CommandResult()
 
     def _validate_paste(self, text: str) -> str | None:
-        if any(character != "\t" and not " " <= character <= "~" for character in text):
-            return "Paste rejected: use single-line printable ASCII/Tab without CR/LF."
         # Simulate colon transitions before applying any portion of the paste.
         context = self.context
         command_length = len(self.command)
@@ -1315,6 +1313,11 @@ class Session:
         direct_bytes = 0
         for character in text:
             if context == "COMMAND":
+                if character != "\t" and not character.isprintable():
+                    return (
+                        "Paste rejected: use single-line printable characters/Tab "
+                        "in commands without CR/LF."
+                    )
                 if character == ":" and command_length == 0:
                     context = "TRANSMIT"
                 else:
@@ -1324,6 +1327,8 @@ class Session:
                 context = "COMMAND"
                 command_length = 0
                 continue
+            if character != "\t" and not " " <= character <= "~":
+                return "Paste rejected: use single-line printable ASCII/Tab without CR/LF."
             if self.mode == "buffer":
                 if self.sending:
                     return "Busy sending; paste was not applied."

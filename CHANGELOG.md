@@ -13,6 +13,7 @@ for prereleases). Release dates are the UTC date of publication.
 
 ### Fixed
 
+- Command typing and paste accept printable Unicode for macro parameters and paths while direct and buffered UART input remain ASCII-only; invalid paste is rejected before any input is applied. (#52)
 - The macOS driver returns accepted write prefixes so a slow, progressing send receives a fresh timeout for its remaining bytes instead of timing out on the whole block. (#47)
 
 ## [0.3.0] - 2026-12-07

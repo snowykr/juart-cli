@@ -13,7 +13,7 @@ from juart import memory as memory_module
 from juart import session as session_module
 from juart.backends import quartus
 from juart.backends.base import Target, TransportError
-from juart.macros import parse_macros
+from juart.macros import MAX_ARGUMENT_BYTES, parse_macros
 from juart.session import Session
 
 
@@ -565,6 +565,63 @@ async def test_macro_memory_steps_have_separate_complete_transactions(memory_env
     assert not any("touch nope" in message or "RAM 0" in message for message in progress)
 
 
+@pytest.mark.parametrize("entry", ["typing", "paste", "paste-from-transmit"])
+@pytest.mark.parametrize("mode", ["direct", "buffer"])
+@pytest.mark.parametrize("filename", [r"C:\画像\入力 é.hex", r"C:\이미지\입력 é.hex"])
+async def test_unicode_macro_arguments_reach_typed_memory_handler(
+    memory_env, entry, mode, filename
+):
+    session, transport, memory, _ = memory_env
+    session.macros = _macro_registry(
+        '{command="mset", args=[{param="memory"}, {param="file"}]}',
+        parameters=("memory", "file"),
+    )
+    await session.execute(mode)
+    if mode == "buffer":
+        await session.paste("pending")
+        await session.key("left")
+    history = list(session.history)
+    line = f"macro run example 'RAM 0' '{filename}'"
+    if entry == "paste-from-transmit":
+        assert (await session.paste(":" + line)).ok
+    else:
+        await session.key(":")
+        if entry == "typing":
+            for character in line:
+                assert (await session.key(character)).ok
+        else:
+            assert (await session.paste(line)).ok
+    assert (session.command, session.command_cursor) == (line, len(line))
+    assert (await session.key("enter")).ok
+    assert memory.requests == [("memeset", "RAM 0", filename)]
+    assert memory.discarded == memory.requests
+    assert session.history == history
+    assert (session.command, session.command_cursor, session.context) == ("", 0, "TRANSMIT")
+    assert (session.buffer, session.cursor) == (("pending", 6) if mode == "buffer" else ("", 0))
+    assert not transport.writes
+
+
+@pytest.mark.parametrize("extra", ["", "a"])
+async def test_unicode_command_entry_keeps_macro_utf8_argument_bound(memory_env, extra):
+    session, transport, memory, _ = memory_env
+    session.macros = _macro_registry(
+        '{command="mget", args=["ram", {param="file"}]}', parameters=("file",)
+    )
+    filename = "é" * (MAX_ARGUMENT_BYTES // 2) + extra
+    line = "macro run example " + filename
+    assert (await session.paste(":" + line)).ok
+    assert session.command == line and session.command_cursor == len(line)
+    result = await session.key("enter")
+    if extra:
+        assert not result.ok
+        assert session.last_error == "Macro argument exceeds 16 KiB."
+        assert not memory.requests and not transport.events
+    else:
+        assert result.ok
+        assert memory.requests == [("memget", "ram", filename)]
+    assert not session.history and not transport.writes
+
+
 async def test_macro_memory_preparation_is_just_in_time(memory_env, tmp_path):
     session, _, memory, _ = memory_env
     generated = tmp_path / "generated.hex"
@@ -969,6 +1026,140 @@ async def test_paste_rejected_atomically(env, paste):
     await session.key("left")
     assert not (await session.paste(paste)).ok
     assert (session.buffer, session.cursor, session.context) == ("old", 2, "TRANSMIT")
+
+
+@pytest.mark.parametrize(
+    "character",
+    [
+        *(chr(value) for value in range(32) if value != 9),
+        *(chr(value) for value in range(0x7F, 0xA0)),
+        "\u061c",
+        "\u200b",
+        "\u200e",
+        "\u202a",
+        "\u202e",
+        "\u2066",
+        "\u2069",
+        "\ud800",
+        "\udfff",
+        "\u2028",
+        "\u2029",
+        "\u00a0",
+        "\u3000",
+    ],
+)
+async def test_command_rejects_nonprintable_typing_and_paste_without_editing(env, character):
+    session, transport, *_ = env
+    await session.execute("buffer")
+    await session.paste("pending")
+    await session.key("left")
+    await session.key(":")
+    await session.paste("macro run example 日本한국")
+    await session.key("left")
+    before = (session.command, session.command_cursor, list(session.history))
+    assert not (await session.key(character)).ok
+    assert session.last_error == "Only printable characters are accepted in commands."
+    assert (session.command, session.command_cursor, session.history) == before
+    assert not (await session.paste("許可\t" + character)).ok
+    assert session.last_error == (
+        "Paste rejected: use single-line printable characters/Tab in commands without CR/LF."
+    )
+    assert (session.command, session.command_cursor, session.history) == before
+    assert (session.buffer, session.cursor, session.context) == ("pending", 6, "COMMAND")
+    assert not transport.writes and not session._queue and session._queued_bytes == 0
+
+
+@pytest.mark.parametrize("mode", ["direct", "buffer"])
+@pytest.mark.parametrize(
+    "paste",
+    [
+        "safe:macro run example 日本\n",
+        "safe:macro run example 한국\x1b",
+        "safe:macro run example 日本\u202e",
+        "safe::日本",
+        "safe::한국",
+        "safe::é",
+    ],
+)
+async def test_unicode_paste_invalid_tail_is_atomic_across_colon_transitions(env, mode, paste):
+    session, transport, *_ = env
+    await session.connect()
+    await session.execute(mode)
+    if mode == "buffer":
+        await session.paste("pending")
+        await session.key("left")
+    before = (session.buffer, session.cursor, session.command, session.command_cursor)
+    history = list(session.history)
+    assert not (await session.paste(paste)).ok
+    assert (session.buffer, session.cursor, session.command, session.command_cursor) == before
+    assert session.context == "TRANSMIT" and session.history == history
+    assert not session._queue and session._queued_bytes == 0
+    await session.wait_idle()
+    assert not transport.writes
+
+
+@pytest.mark.parametrize("mode", ["direct", "buffer"])
+@pytest.mark.parametrize("entry", ["typing", "paste"])
+@pytest.mark.parametrize("text", ["日本", "한국", "é", "é"])
+async def test_uart_unicode_rejection_remains_ascii_only_after_command_escape(
+    env, mode, entry, text
+):
+    session, transport, *_ = env
+    await session.connect()
+    await session.execute(mode)
+    await session.key(":")
+    if entry == "typing":
+        assert (await session.key(":")).ok
+        for character in text:
+            if character.isascii():
+                assert (await session.key(character)).ok
+            else:
+                assert not (await session.key(character)).ok
+                assert "ASCII" in session.last_error
+        expected = (":" + "".join(character for character in text if character.isascii())).encode()
+        assert session.context == "TRANSMIT"
+    else:
+        assert not (await session.paste(":" + text)).ok
+        assert session.last_error == (
+            "Paste rejected: use single-line printable ASCII/Tab without CR/LF."
+        )
+        assert (session.command, session.command_cursor, session.context) == ("", 0, "COMMAND")
+        expected = b""
+    await session.wait_idle()
+    assert transport.written == (expected if mode == "direct" else b"")
+    assert session.buffer == (expected.decode() if mode == "buffer" else "")
+
+
+async def test_command_unicode_editing_history_cancel_and_pasted_tabs_preserve_codepoints(env):
+    session, transport, *_ = env
+    await session.execute("buffer")
+    await session.paste("pending")
+    await session.key("left")
+    await session.execute("status")
+    await session.key(":")
+    text = "日本\t한국 é"
+    assert not (await session.key("\t")).ok
+    assert (await session.paste(text)).ok
+    assert (session.command, session.command_cursor) == (text, len(text))
+    await session.key("left")
+    await session.key("up")
+    assert session.command == "status"
+    await session.key("down")
+    assert (session.command, session.command_cursor) == (text, len(text) - 1)
+    await session.key("backspace")
+    assert session.command == "日本\t한국 ́"
+    assert (await session.key("e")).ok
+    assert session.command == text
+    await session.key("home")
+    await session.key("right")
+    await session.key("delete")
+    assert session.command == "日\t한국 é" and session.command_cursor == 1
+    await session.key("end")
+    assert session.command_cursor == len(session.command)
+    await session.key("escape")
+    assert (session.command, session.command_cursor, session.context) == ("", 0, "TRANSMIT")
+    assert (session.buffer, session.cursor) == ("pending", 6)
+    assert session.history == ["buffer", "status"] and not transport.writes
 
 
 @pytest.mark.parametrize(

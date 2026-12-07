@@ -14,7 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from juart import terminal
 from juart.commands import CommandResult
 from juart.logging import JsonLogger
-from juart.macros import MacroDefinition, MacroRegistry, MacroStep
+from juart.macros import MacroDefinition, MacroRegistry, MacroStep, ParameterReference
 from juart.session import Session
 from juart.terminal import RxLines, _Terminal, render_rx, run_terminal
 
@@ -352,6 +352,86 @@ class GatedMemoryTool:
         self.busy = False
 
 
+def parameterized_memory_session():
+    return Session(
+        MemoryTransport(),
+        macros=MacroRegistry(
+            (
+                MacroDefinition(
+                    "capture",
+                    ("instance", "filename"),
+                    (
+                        MacroStep(
+                            "memget",
+                            (ParameterReference("instance"), ParameterReference("filename")),
+                        ),
+                        MacroStep("view", ("hex",)),
+                    ),
+                ),
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("entry", ["typed", "pasted"])
+@pytest.mark.parametrize(
+    ("instance", "filename"),
+    [
+        ("測定 メモリ", r"C:\測定 データ\結果.mif"),
+        ("측정 메모리", r"C:\측정 데이터\결과.mif"),
+    ],
+)
+async def test_unicode_macro_arguments_reach_typed_handler_unchanged(
+    monkeypatch, entry, instance, filename
+):
+    session = parameterized_memory_session()
+    calls = []
+
+    async def capture_memory(operation, instance, filename):
+        calls.append((operation, instance, filename))
+        return CommandResult()
+
+    monkeypatch.setattr(session, "_execute_memory", capture_memory)
+    command = f'macro run capture "{instance}" "{filename}"'
+    async with running(session=session, auto_connect=True) as (ui, pipe, transport, output):
+        text = ":" + command
+        pipe.send_text(text if entry == "typed" else f"\x1b[200~{text}\x1b[201~")
+        await eventually(lambda: session.command == command)
+        # The trailing display cell anchors an end-of-line cursor; it is not input.
+        assert "".join(fragment[1] for fragment in ui.editor()) == text + " "
+        assert calls == [] and transport.written == b""
+        pipe.send_text("\r")
+        await eventually(lambda: "Macro capture: completed." in output.text)
+        assert calls == [("memget", instance, filename)]
+        assert session.view == "hex" and session.context == "TRANSMIT"
+        assert session.history == [] and transport.written == b""
+        pipe.send_text(":\x1b[A")
+        await eventually(lambda: session.context == "COMMAND")
+        assert session.command == ""
+
+
+async def test_unicode_macro_cancellation_preserves_buffer_and_excludes_history():
+    session = parameterized_memory_session()
+    tool = GatedMemoryTool()
+    session.memory = tool
+    async with running(session=session, auto_connect=True) as (ui, pipe, transport, _):
+        pipe.send_text(":buffer\rabc\x1b[D")
+        await eventually(lambda: session.buffer == "abc" and session.cursor == 2)
+        pipe.send_text(':macro run capture "測定 메모리" "C:\\測定 데이터\\結果.mif"\r')
+        await asyncio.wait_for(tool.started.wait(), 2)
+        assert session.macro_active
+        pipe.send_text("無視\x1b[200~버릴 입력\x1b[201~\x03")
+        await eventually(lambda: not session.macro_active and not session.memory_active)
+        assert "cancelled" in session.last_error
+        assert session.state == "CONNECTED" and not ui.app.is_done
+        assert session.view == "text"
+        assert (session.buffer, session.cursor) == ("abc", 2)
+        assert session.history == ["buffer"] and transport.written == b""
+        pipe.send_text("X")
+        await eventually(lambda: session.buffer == "abXc")
+        assert transport.written == b""
+
+
 async def test_memory_discards_queued_input_and_ctrl_c_cancels_without_quitting():
     async with running(auto_connect=True) as (ui, pipe, transport, output):
         tool = GatedMemoryTool()
@@ -539,6 +619,38 @@ async def test_buffer_and_command_have_independent_real_cursors():
         await eventually(lambda: ui.session.buffer == "")
 
 
+async def test_unicode_command_editing_uses_display_cells_for_wide_and_combining_text():
+    async with running(auto_connect=True) as (ui, pipe, transport, _):
+        session = ui.session
+
+        def cursor_at(column):
+            info = ui.app.layout.current_window.render_info
+            return info is not None and info.cursor_position.x == column
+
+        pipe.send_text(":buffer\rabc\x1b[D:日é한")
+        await eventually(lambda: session.command == "日é한")
+        assert session.command_cursor == 4
+        await eventually(lambda: cursor_at(6))
+        pipe.send_text("\x1b[D\x1b[D")
+        await eventually(lambda: session.command_cursor == 2)
+        await eventually(lambda: cursor_at(4))
+        pipe.send_text("\x1b[C\x7f")
+        await eventually(lambda: session.command == "日e한")
+        assert session.command_cursor == 2
+        await eventually(lambda: cursor_at(4))
+        pipe.send_text("\x1b[3~")
+        await eventually(lambda: session.command == "日e")
+        await eventually(lambda: cursor_at(4))
+        pipe.send_text("\x1b[H\x1b[C本")
+        await eventually(lambda: session.command == "日本e")
+        assert session.command_cursor == 2
+        await eventually(lambda: cursor_at(5))
+        pipe.send_text("\x1b")
+        await eventually(lambda: session.context == "TRANSMIT")
+        assert (session.buffer, session.cursor) == ("abc", 2)
+        assert session.history == ["buffer"] and transport.written == b""
+
+
 async def test_linefeed_enter_after_cooked_mode_submits_command_and_buffer():
     async with running(auto_connect=True) as (ui, pipe, transport, output):
         pipe.send_text(":buffer\nab\n")
@@ -560,6 +672,32 @@ async def test_bracketed_paste_is_atomic_and_honors_colon_rules():
         await asyncio.sleep(0.03)
         assert (ui.session.buffer, ui.session.cursor) == before
         assert not transport.written
+
+
+@pytest.mark.parametrize("mode", ["direct", "buffer"])
+@pytest.mark.parametrize("entry", ["typed", "pasted"])
+async def test_unicode_uart_input_is_rejected_without_partial_paste(mode, entry):
+    async with running(auto_connect=True) as (ui, pipe, transport, _):
+        session = ui.session
+        if mode == "buffer":
+            pipe.send_text(":buffer\rab\x1b[D")
+            await eventually(lambda: session.buffer == "ab" and session.cursor == 1)
+        before = (session.buffer, session.cursor)
+        text = "日本語한글"
+        if entry == "pasted":
+            # An invalid UART paste must reject its ASCII prefix and suffix too.
+            text = f"\x1b[200~prefix{text}suffix\x1b[201~"
+        pipe.send_text(text + ":s\r")
+        await eventually(lambda: "s" in session.history)
+        assert "ASCII" in session.last_error
+        assert (session.buffer, session.cursor) == before
+        assert session.context == "TRANSMIT" and transport.written == b""
+        pipe.send_text("X")
+        if mode == "buffer":
+            await eventually(lambda: session.buffer == "aXb")
+            assert transport.written == b""
+        else:
+            await eventually(lambda: transport.written == b"X")
 
 
 async def test_rx_redraw_preserves_editing_and_labels_unsafe_bytes():

@@ -1467,8 +1467,11 @@ async def test_launch_handle_release_failure_retains_creation_for_close_retry(
 async def test_write_release_failure_retains_lease_and_accepted_prefix(failure):
     transport = await transport_with_worker("hang_flush")
     lease, process = transport._lease, transport._process
-    lease.close_error = failure
     try:
+        # Establish child readiness before measuring a short flush timeout;
+        # interpreter startup is not the accepted-prefix behavior under test.
+        assert await transport.read(1, 2) == b"A"
+        lease.close_error = failure
         with pytest.raises(TransportError) as error:
             await transport.write(b"ABC", 0.1)
         assert error.value.code == "release"

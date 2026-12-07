@@ -187,7 +187,9 @@ class _Terminal:
             [
                 ("", prefix + before),
                 ("[SetCursorPosition]", ""),
-                ("", after),
+                # FormattedTextControl needs a real cell at the end position so
+                # Window can map the logical cursor to its display column.
+                ("", after + " "),
             ]
         )
 
