@@ -7,6 +7,10 @@ for prereleases). Release dates are the UTC date of publication.
 
 ## [Unreleased]
 
+### Changed
+
+- The connection guides explain when to reload an FPGA design after USB power loss and how to retry JTAG UART discovery. (#55)
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

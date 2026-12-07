@@ -20,11 +20,47 @@ from test_macos import (
 )
 
 from juart.backends import _macos_atlantic as atlantic
+from juart.backends.base import Target, TransportError
 from juart.session import Session
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="Mac worker requires POSIX selectable pipes"
 )
+
+
+async def test_connect_retries_after_cable_and_uart_become_available():
+    class HotplugPeer(FinitePeer):
+        error = "No JTAG cable found."
+
+        def open(self, target, deadline):
+            if self.error:
+                raise TransportError(self.error, code="target")
+            return super().open(target, deadline)
+
+    peer = HotplugPeer()
+    harness = WorkerHarness(peer)
+    session = Session(harness.transport, concurrent_io=True)
+    try:
+        await session.connect()  # Same entry point as terminal startup.
+        assert session.state == "DISCONNECTED"
+        assert session.target == Target()
+        assert session.last_error == "Connection failed: No JTAG cable found."
+
+        peer.error = "No JTAG UART found."
+        assert not (await session.execute(":connect")).ok
+        assert session.state == "DISCONNECTED"
+        assert session.target == Target()
+        assert session.last_error == "Connection failed: No JTAG UART found."
+
+        peer.error = ""
+        assert (await session.execute(":connect")).ok
+        assert session.state == "CONNECTED"
+        assert session.target.cable is not None
+        assert (session.target.device, session.target.instance) == (1, 7)
+        assert session.last_error == ""
+    finally:
+        await session.shutdown()
+        await harness.__aexit__(None, None, None)
 
 
 class GatedSession(Session):

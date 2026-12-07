@@ -588,7 +588,7 @@ Windows では、同じ操作を次のように指定できます。
 | `No JTAG cable found. ...` | ケーブルがつながっていないか、OS のドライバや JTAG サーバーがケーブルを認識していません。macOS では、USB-Blaster II がつながっている場合にその旨がメッセージに入ります（§7.1）。 | ケーブルとそのドライバを確認し、`--list-cables` にケーブルが出ることを確かめてから `:c` を実行します。 |
 | `Several JTAG cables found: ... Select one with --cable.` | ケーブルが複数つながっています。メッセージにその一覧が入ります。 | 一覧にある識別子の 1 つを `--cable` で指定します。 |
 | `Requested cable ... is unavailable; ...`（Windows、Linux）、`Cable ... is not connected; ...`（macOS） | `--cable` で指定した識別子に一致するケーブルがつながっていません。 | `--list-cables` を実行し、現在の識別子を指定します。 |
-| `No JTAG UART found on ...; is the FPGA programmed with a design that contains a JTAG UART?` | FPGA がコンフィグレーションされていないか、デザインに JTAG UART がありません。 | JTAG UART を含むデザインを書き込んでから（§1.4）、`:c` を実行します。 |
+| `No JTAG UART found on ...; is the FPGA programmed with a design that contains a JTAG UART?` | FPGA がコンフィグレーションされていないか、現在のデザインに JTAG UART がありません。USB を抜くとボードの電源も切れる場合、SRAM に書き込んだデザインは失われます。 | JTAG UART を含むデザインを書き込んでから（§1.4）、`:c` を実行します。macOS で以前のケーブル ID が接続されていないと表示された場合は、現在の ID を指定して起動し直します（§2.2）。 |
 | `Several JTAG UARTs found: ... Select one with --device and --instance.` | チェーンに JTAG UART が複数あります。メッセージに、デバイスとインスタンスの組の一覧が入ります。 | 一覧にある組の 1 つを `--device` と `--instance` で指定します。 |
 | `No JTAG UART with instance N on ...`（Windows、Linux）、`No JTAG UART with --instance N on ...`（macOS） | `--instance` で指定した番号の JTAG UART がありません。メッセージに、見つかったものの一覧が入ります。 | 一覧にある番号を指定します。 |
 | `No UART matches --device and --instance; ...`、`Multiple cables available; ...`、`Multiple UARTs available; ...` | Quartus のライブラリが、指定した `--cable`、`--device`、`--instance` に対応する JTAG UART を 1 つに決められませんでした。 | 指定した値を `jtagconfig --debug` の表示と見比べます（§2.2）。 |
