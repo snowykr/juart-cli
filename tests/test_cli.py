@@ -34,6 +34,8 @@ def test_help_describes_every_option_with_examples_in_ascii(monkeypatch, capsys)
         "auto selects macos on macOS and quartus on Windows/Linux",
         "--list-drivers print each driver and whether it is available, then exit",
         "--list-cables print the detected JTAG cables, then exit",
+        "--macro-file PATH load command macros from TOML without running them",
+        ":macro list/show/run",
         "device position in the JTAG chain, starting at 1",
         "JTAG UART instance ID, 0-255",
     ):
@@ -73,6 +75,9 @@ def test_target_indexes_within_the_driver_ranges_are_accepted(args, expected):
         ["--list-cables", "--list-drivers"],
         ["--copy-examples", "examples", "--list-cables"],
         ["--copy-examples", "examples", "--list-drivers"],
+        ["--macro-file", "macros.toml", "--list-drivers"],
+        ["--macro-file", "macros.toml", "--list-cables"],
+        ["--macro-file", "macros.toml", "--copy-examples", "examples"],
     ],
 )
 def test_invalid_configuration_is_rejected(args):
@@ -292,6 +297,122 @@ def test_module_entry_point_rejects_noninteractive_input():
     )
     assert result.returncode == 2
     assert "interactive terminal" in result.stderr
+
+
+@pytest.mark.parametrize("failure", ["missing", "toml", "schema", "shell"])
+def test_invalid_macro_file_fails_before_backend_or_session_construction(
+    monkeypatch, tmp_path, capsys, failure
+):
+    path = tmp_path / "macros.toml"
+    if failure == "toml":
+        path.write_text("version = [", encoding="utf-8")
+    elif failure == "schema":
+        path.write_text("version = 99\n[macros]\n", encoding="utf-8")
+    elif failure == "shell":
+        path.write_text(
+            "version = 1\n[macros.unsafe]\nparameters = []\n"
+            'steps = [{command = "!", args = ["echo forbidden"]}]\n',
+            encoding="utf-8",
+        )
+    original_import = builtins.__import__
+
+    def checked_import(name, *args, **kwargs):
+        assert not name.startswith("juart.backends"), "invalid macros reached backend setup"
+        return original_import(name, *args, **kwargs)
+
+    def unexpected_session(*args, **kwargs):
+        pytest.fail("invalid macros reached Session construction")
+
+    monkeypatch.setattr(builtins, "__import__", checked_import)
+    monkeypatch.setattr(cli, "create_session", unexpected_session)
+    assert main(["--macro-file", str(path)]) == 1
+    assert "juart:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "mode", [["--list-drivers"], ["--list-cables"], ["--copy-examples", "out"]]
+)
+def test_macro_mode_conflicts_do_not_load_or_connect(monkeypatch, mode):
+    from juart import macros
+
+    def unexpected_load(path):
+        pytest.fail("conflicting mode loaded a macro file")
+
+    def unexpected_session(*args, **kwargs):
+        pytest.fail("conflicting mode constructed a session")
+
+    monkeypatch.setattr(macros, "load_macros", unexpected_load)
+    monkeypatch.setattr(cli, "create_session", unexpected_session)
+    with pytest.raises(SystemExit) as result:
+        main(["--macro-file", "unused.toml", *mode])
+    assert result.value.code == 2
+
+
+async def test_macro_registry_is_loaded_once_before_session_and_not_executed(monkeypatch, tmp_path):
+    from juart import macros, terminal
+    from juart.backends import quartus
+    from juart.session import Session
+
+    path = tmp_path / "command macros.toml"
+    path.write_text(
+        'version = 1\n[macros.inspect]\nparameters = []\nsteps = [{command = "info", args = []}]\n',
+        encoding="utf-8",
+    )
+    events = []
+    original_load = macros.load_macros
+    original_create = cli.create_session
+    registry = None
+
+    def load(path):
+        nonlocal registry
+        events.append("load")
+        registry = original_load(path)
+        return registry
+
+    def create(*args, **kwargs):
+        assert events == ["load"]
+        assert kwargs["macros"] is registry
+        events.append("session")
+        return original_create(*args, **kwargs)
+
+    async def unexpected_execute(self, line):
+        pytest.fail("loading a macro executed a command")
+
+    async def unexpected_connect(self):
+        pytest.fail("CLI connected before handing control to the terminal")
+
+    async def capture(session, *, shell):
+        assert events == ["load", "session"]
+        assert session.macros is registry
+        assert session.macros.names == ("inspect",)
+        assert not session.macro_active
+        return 0
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(quartus, "QuartusTransport", lambda *args, **kwargs: object())
+    monkeypatch.setattr(macros, "load_macros", load)
+    monkeypatch.setattr(cli, "create_session", create)
+    monkeypatch.setattr(Session, "execute", unexpected_execute)
+    monkeypatch.setattr(Session, "connect", unexpected_connect)
+    monkeypatch.setattr(terminal, "run_terminal", capture)
+    assert await run(parser().parse_args(["--macro-file", str(path)])) == 0
+    assert events == ["load", "session"]
+
+
+async def test_no_macro_option_does_not_load_ambient_files(monkeypatch, tmp_path):
+    from juart import macros
+
+    (tmp_path / "macros.toml").write_text("not valid TOML", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_load(path):
+        pytest.fail("macro loading must be explicit")
+
+    monkeypatch.setattr(macros, "load_macros", unexpected_load)
+    session = await _started_session(monkeypatch, "Linux", [])
+    assert session.macros.names == ()
 
 
 async def test_session_logger_diagnostics_reach_the_session_or_stderr(capsys):

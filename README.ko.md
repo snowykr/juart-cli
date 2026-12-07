@@ -85,7 +85,7 @@ Windows와 Linux에서 `juart`는 `PATH`에 있는 `jtagconfig`나 `quartus_stp`
 | `:s` / `:status` | 연결 상태, 모드, 대기 중인 바이트 수, 표시 형식, 로그, 셸, 마지막 오류를 출력합니다. |
 | `:i` / `:info` | 드라이버, 케이블, 디바이스, 인스턴스, 상태, 드라이버 세부 정보를 한 줄에 `key: value` 하나씩 출력합니다. |
 | `:h` / `:help` | 명령과 키 조작 요약을 출력합니다. |
-| `:q` / `:quit` | 연결을 끊고 종료합니다. `Ctrl+C`도 같은 동작이며, 메모리 명령이 실행 중일 때는 그 명령을 취소합니다. |
+| `:q` / `:quit` | 연결을 끊고 종료합니다. `Ctrl+C`도 같은 동작이지만, 메모리 명령이나 매크로가 실행 중일 때는 취소를 요청합니다. |
 | `:direct` | 키를 누를 때마다 바로 보냅니다(시작할 때의 모드). `Enter`는 `0x0D`, `Tab`은 `0x09`, `Backspace`는 `0x08`, `Ctrl+D`는 `0x04`를 보냅니다. |
 | `:buffer` | 최대 4096바이트의 한 줄을 편집합니다. `Enter`는 편집한 바이트만 보내며 CR이나 LF를 붙이지 않습니다. |
 | `:hex <pairs>` | 두 자리 16진수로 적은 1~4096바이트를 보냅니다. 예: `:hex 61 62 0d` |
@@ -93,6 +93,7 @@ Windows와 Linux에서 `juart`는 `PATH`에 있는 `jtagconfig`나 `quartus_stp`
 | `:mset <instance> <file>` / `:memset` | `.mif` 또는 `.hex` 파일을 메모리 인스턴스에 씁니다. `:memeset`도 쓸 수 있습니다. |
 | `:mget <instance> <file>` / `:memget` | 메모리 인스턴스를 새 `.mif` 또는 `.hex` 파일로 읽어 냅니다. |
 | `:log start <path>`, `:log stop` | 세션을 새 JSONL 파일에 기록합니다. `:log stop`으로 기록을 멈춥니다. |
+| `:macro list`, `:macro show <name>`, `:macro run <name> [arg ...]` | 읽어 들인 매크로 목록이나 정의를 보거나, 인수를 전달해 실행합니다. |
 | `:! [command]` | 연결을 끊은 상태에서 셸 명령을 실행하거나 셸을 엽니다. |
 | `::` | `:` 문자 자체를 보냅니다(`buffer` 모드에서는 입력란에 넣습니다). |
 
@@ -104,6 +105,12 @@ Windows와 Linux에서 `juart`는 `PATH`에 있는 `jtagconfig`나 `quartus_stp`
 ```
 
 `DMEM`은 번들 `echo_memory` 디자인에 들어 있는 256워드, 32비트 메모리 인스턴스입니다. `:mget`은 인스턴스를 새 파일로 읽어 내며, 이미 있는 파일은 거부합니다. `:mset`은 파일을 인스턴스에 씁니다. 전송하는 동안 `juart`는 JTAG UART를 해제했다가 끝나면 다시 연결합니다. Windows와 Linux에서는 Quartus의 `quartus_stp`가 전송을 수행하고, macOS에서는 드라이버가 직접 수행합니다. 메모리 명령은 세션의 케이블을 쓰며, FPGA는 그 케이블 체인에 있는 유일한 디바이스여야 합니다. 케이블이 정해지지 않은 세션에서는 연결된 케이블이 정확히 하나여야 합니다. 전송 한 번에 쓸 수 있는 시간은 120초이고, `--memory-timeout`으로 바꿀 수 있습니다. 파일 규칙과 한도는 [사용자 가이드](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md) 5.4절에 있습니다.
+
+## 명령 매크로
+
+이름을 붙인 매크로는 `:mset`과 `:mget`을 포함한 기존 명령에 매개변수를 전달해 한 단계씩 순서대로 실행합니다. `juart --macro-file macros.toml`로 TOML 파일을 명시적으로 선택합니다. 연결 전에 한 번만 읽으며, 자동 탐색이나 다시 읽기, 자동 실행은 하지 않습니다. 단계의 인수는 문자열 리터럴이나 인수 전체를 대체하는 매개변수 참조이며, 셸 명령이나 임의의 UART 텍스트는 사용할 수 없습니다.
+
+실패하면 실행을 멈춥니다. `Ctrl+C`는 협력적 취소를 요청합니다. 현재 작업은 끝날 수 있지만 다음 단계는 시작하지 않습니다. 이미 끝난 작업의 영향은 되돌리지 않습니다. 형식과 예제는 [사용자 가이드 5.5절](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ko.md#55-명령-매크로)에 있습니다.
 
 ## 셸 전환과 로그
 
@@ -148,6 +155,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--quartus-root QUARTUS_ROOT` | Windows와 Linux의 Quartus 설치 디렉터리. `QUARTUS_ROOTDIR`보다 우선합니다. 둘 다 없으면 `PATH`에 있는 `jtagconfig`나 `quartus_stp`를 통해 설치 디렉터리를 찾습니다. |
 | `--shell SHELL` | `:!`에 쓸 셸. 기본값은 Windows에서 `COMSPEC`, 그 밖에서는 `SHELL`입니다. Windows에서는 `cmd`, PowerShell, POSIX 셸을, macOS와 Linux에서는 어떤 셸이든 지정할 수 있습니다. |
 | `--hdl-dir HDL_DIR` | 직접 만든 `memset.tcl`과 `memget.tcl`이 있는 디렉터리. 기본값은 번들 스크립트입니다. |
+| `--macro-file PATH` | 연결 전에 이 TOML 파일에서 명령 매크로를 한 번 읽습니다. 매크로를 자동으로 실행하지 않습니다. |
 | `--connect-timeout SECONDS` | 연결과 `--list-cables`의 제한 시간. 0.1~60. 기본값은 3입니다. |
 | `--write-timeout SECONDS` | 블록 전체가 아닌 쓰기 요청별 제한 시간. 0.1~60. 기본값은 2입니다. 시간이 지나면 전송은 실패하고 UART 연결이 끊깁니다. |
 | `--memory-timeout SECONDS` | `:mset` 또는 `:mget` 한 번의 제한 시간. 0.1~3600. 기본값은 120입니다. |

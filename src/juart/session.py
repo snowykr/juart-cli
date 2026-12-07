@@ -10,14 +10,14 @@ from math import isfinite
 from .backends.base import Target, Transport, TransportError
 from .commands import (
     MAX_PAYLOAD,
+    CommandInvocation,
     CommandResult,
+    command_invocation,
     complete_command,
     history_allowed,
     parse_command,
-    parse_hex,
-    parse_log,
-    parse_memory,
 )
+from .macros import MacroRegistry, ParameterReference
 
 # Each backend bounds a connect at its connect_timeout, a close at its
 # operation_timeout and a read at the timeout it is given, then reports the failure
@@ -46,6 +46,7 @@ def _timed_out(operation: str, seconds: float, advice: str) -> TransportError:
 class _Submission:
     data: bytes
     kind: str
+    completion: asyncio.Future[bool] | None = None
 
 
 class Session:
@@ -56,6 +57,7 @@ class Session:
         *,
         logger=None,
         memory=None,
+        macros: MacroRegistry | None = None,
         notify: Callable[[str], None] | None = None,
         on_rx: Callable[[bytes], None] | None = None,
         on_change: Callable[[], None] | None = None,
@@ -68,6 +70,7 @@ class Session:
         self.target = target
         self.logger = logger
         self.memory = memory
+        self.macros = macros if macros is not None else MacroRegistry()
         self.notify = notify
         self.on_rx = on_rx
         self.on_change = on_change
@@ -94,6 +97,10 @@ class Session:
         self._cleanup_task: asyncio.Task | None = None
         self._shutdown_task: asyncio.Task | None = None
         self._memory_task: asyncio.Task | None = None
+        self._macro_task: asyncio.Task | None = None
+        self._macro_cancel_requested = False
+        self._disconnect_requests = 0
+        self._transport_failures = 0
         self._memory_needs_close = False
         self._memory_release_failed = False
         self._memory_cancel_requested = False
@@ -116,6 +123,29 @@ class Session:
     @property
     def memory_active(self) -> bool:
         return self._memory_task is not None and not self._memory_task.done()
+
+    @property
+    def macro_active(self) -> bool:
+        return self._macro_task is not None and not self._macro_task.done()
+
+    def cancel_macro(self) -> None:
+        if self.macro_active:
+            self._macro_cancel_requested = True
+            self.cancel_memory()
+            self._changed()
+
+    async def _join_macro(self, task: asyncio.Task | None = None) -> None:
+        task = self._macro_task if task is None else task
+        if task is None or task is asyncio.current_task():
+            return
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+
+    def _outside_macro(self) -> bool:
+        return self.macro_active and asyncio.current_task() is not self._macro_task
 
     @property
     def _memory_owned(self) -> bool:
@@ -240,10 +270,16 @@ class Session:
         return max(backend_deadline, self.write_timeout) + _LIFECYCLE_MARGIN
 
     async def connect(self) -> None:
+        if self._outside_macro():
+            self._error("Macro is active; UART connect is locked.")
+            return
         if self.memory_active:
             self._error("Memory access is active; UART connect is locked.")
             return
         async with self._lifecycle_lock:
+            if self._outside_macro():
+                self._error("Macro is active; UART connect is locked.")
+                return
             if self.memory_active:
                 self._error("Memory access is active; UART connect is locked.")
                 return
@@ -343,13 +379,13 @@ class Session:
             submission = self._queue.popleft()
             if submission.kind == "direct":
                 direct_discarded += len(submission.data)
-                self._log(
-                    "send_result", requested=len(submission.data), accepted=0, uncertain=False
-                )
-            else:
-                self._settle(
-                    submission, 0, False, TransportError("Send cancelled.", code="cancelled")
-                )
+            self._settle(
+                submission,
+                0,
+                False,
+                TransportError("Send cancelled.", code="cancelled"),
+                queued=True,
+            )
         self._queued_bytes = 0
         if direct_discarded:
             self._notice(f"Discarded {direct_discarded} queued direct byte(s).")
@@ -370,15 +406,31 @@ class Session:
             self._send_task = None
 
     async def disconnect(self) -> None:
+        external = asyncio.current_task() is not self._macro_task
+        if external:
+            self._disconnect_requests += 1
+        macro = self._macro_task if self._outside_macro() else None
+        if macro is not None:
+            self._memory_reconnect = False
+            self.cancel_macro()
         if self.memory_active:
             self._memory_reconnect = False
             self.cancel_memory()
-        operation = asyncio.create_task(self._disconnect())
+        operation = asyncio.create_task(self._disconnect_after_macro(macro, external))
         try:
             await asyncio.shield(operation)
         except asyncio.CancelledError:
             await asyncio.shield(operation)
             raise
+
+    async def _disconnect_after_macro(self, macro: asyncio.Task | None, external: bool) -> None:
+        try:
+            if macro is not None:
+                await self._join_macro(macro)
+            await self._disconnect()
+        finally:
+            if external:
+                self._disconnect_requests -= 1
 
     async def _disconnect(self) -> None:
         async with self._lifecycle_lock:
@@ -415,6 +467,7 @@ class Session:
     async def shutdown(self) -> None:
         # Mark closed before waiting for the transaction's lifecycle lock.
         self.closed = True
+        self.cancel_macro()
         self.cancel_memory()
         # A cancelled UI handler must not strand a vendor operation or handle.
         if self._shutdown_task is None or (
@@ -450,9 +503,8 @@ class Session:
                 self._error(f"Log shutdown failed: {error}")
         self._changed()
 
-    async def _execute_memory(self, operation: str, argument: str) -> CommandResult:
+    async def _execute_memory(self, operation: str, instance: str, filename: str) -> CommandResult:
         try:
-            instance, filename = parse_memory(argument)
             if self.memory is None:
                 raise ValueError("Memory commands are unavailable in this session.")
             if self.memory_active or self._memory_owned:
@@ -569,6 +621,7 @@ class Session:
     def _transport_failure(self, error: Exception, generation: int) -> None:
         if generation != self._generation or self._stop_io:
             return
+        self._transport_failures += 1
         self._error(f"Transport failed: {error}")
         code = error.code if isinstance(error, TransportError) else "io_failed"
         self._state("ERROR", code)
@@ -616,7 +669,11 @@ class Session:
                 )
             self._transport_failure(error, generation)
 
-    def _submit(self, data: bytes, kind: str) -> CommandResult:
+    def _submit(
+        self, data: bytes, kind: str, completion: asyncio.Future[bool] | None = None
+    ) -> CommandResult:
+        if self._outside_macro():
+            return self._error("Macro is active; UART submissions are locked.")
         if self.closed:
             return self._error("Session is closed.")
         if self.memory_active or self._memory_owned:
@@ -629,14 +686,16 @@ class Session:
             return self._error("Transmit queue is full; input was not transmitted.")
         if (
             kind == "direct"
+            and completion is None
             and self._queue
             and self._queue[-1].kind == "direct"
+            and self._queue[-1].completion is None
             and len(self._queue[-1].data) + len(data) <= 256
         ):
             previous = self._queue.pop()
             self._queue.append(_Submission(previous.data + data, kind))
         else:
-            self._queue.append(_Submission(data, kind))
+            self._queue.append(_Submission(data, kind, completion))
         self._queued_bytes += len(data)
         if not self.sending:
             self._send_kind = kind
@@ -755,10 +814,22 @@ class Session:
             return accepted, uncertain, error
 
     def _settle(
-        self, submission: _Submission, accepted: int, uncertain: bool, error: Exception | None
+        self,
+        submission: _Submission,
+        accepted: int,
+        uncertain: bool,
+        error: Exception | None,
+        *,
+        queued: bool = False,
     ) -> None:
         requested = len(submission.data)
+        if submission.completion is not None and not submission.completion.done():
+            submission.completion.set_result(
+                error is None and not uncertain and accepted == requested
+            )
         self._log("send_result", requested=requested, accepted=accepted, uncertain=uncertain)
+        if queued and submission.kind == "direct":
+            return  # Queued direct cancellations retain their aggregate diagnostic.
         if submission.kind == "buffer" and (error is None or accepted or uncertain):
             self.buffer = ""
             self.cursor = 0
@@ -811,6 +882,8 @@ class Session:
             progress = "memory access active"
         elif self._memory_owned:
             progress = "memory release unconfirmed"
+        if self.macro_active:
+            progress = "macro active; " + progress
         return (
             f"[{self.state.lower()}] [{self.mode}] [{self.context.lower()}] "
             f"pending={len(self.buffer)}/{MAX_PAYLOAD} [{progress}] "
@@ -825,14 +898,39 @@ class Session:
             parsed = parse_command(line)
         except ValueError as error:
             return self._error(str(error))
-        name = parsed.name
-        if not name:
+        if not parsed.name:
             return CommandResult()
+        try:
+            invocation = command_invocation(parsed)
+        except ValueError as error:
+            prefix = (
+                "Memory preflight failed: "
+                if parsed.name in {"memeset", "memget"}
+                else "Log command failed: "
+                if parsed.name == "log"
+                else ""
+            )
+            return self._error(prefix + str(error))
+        result = await self._dispatch(invocation)
+        if result.ok and history_allowed(parsed):
+            self.history.append(line.strip().removeprefix(":").lstrip())
+            del self.history[:-100]
+        self._changed()
+        return result
+
+    async def _dispatch(self, invocation: CommandInvocation) -> CommandResult:
+        name, args = invocation.name, invocation.args
+        if self.closed:
+            return self._error("Session is closed.")
+        if self._outside_macro() and name not in {"status", "info", "help", "disconnect", "quit"}:
+            return self._error("Macro is active; commands are locked.")
         result = CommandResult()
         if self.memory_active and name not in {"status", "info", "help", "disconnect", "quit"}:
             return self._error("Memory access is active; commands are locked.")
+        if name == "macro":
+            return await self._execute_macro(args)
         if name in {"memeset", "memget"}:
-            result = await self._execute_memory(name, parsed.argument)
+            result = await self._execute_memory(name, *args)
         elif name in {"direct", "buffer"}:
             if self.sending:
                 return self._error("Busy sending; mode changes are locked.")
@@ -877,6 +975,10 @@ class Session:
                 "                       Read a memory instance into a new .mif/.hex file.\n"
                 "  :log start <path>    Create a new JSONL log; quote paths with spaces.\n"
                 "  :log stop            Flush and close the log.\n"
+                "  :macro list          List explicitly loaded macro names.\n"
+                "  :macro show NAME     Show a macro definition and parameters.\n"
+                "  :macro run NAME [ARG ...]\n"
+                "                       Run validated steps sequentially, without retries.\n"
                 "  :! [shell command]   Run a command, or open an interactive shell.\n"
                 "  ::                   Send/insert a literal colon.\n"
                 "\n"
@@ -889,10 +991,13 @@ class Session:
                 "  Command: Enter executes; Tab completes; Up/Down browse history.\n"
                 "  Command Esc cancels and restores pending transmission input.\n"
                 "  Ctrl+D sends 04 in direct; ignored in buffer/command.\n"
-                "  Ctrl+C cancels memory access; otherwise quits outside the child shell.\n"
+                "  Ctrl+C cancels a macro or memory access; otherwise quits outside the child shell.\n"
+                "  Macro cancellation waits active work and cleanup; completed effects remain.\n"
+                "  Load macros once at startup with --macro-file PATH; no automatic execution.\n"
+                "  Keys and paste during a macro are discarded, except Ctrl+C cancellation.\n"
                 "\n"
                 "Status and shell\n"
-                "  Indicators: connection, mode, pending bytes, sending progress, view/log.\n"
+                "  Indicators: connection, mode, pending bytes, macro/memory/send progress, view/log.\n"
                 "  Shell requires :d first; return from the shell to resume editing.\n"
                 "  Memory access retains pending bytes and restores only an originally connected UART.\n"
                 f"  Selected shell: {self.shell or 'not selected'}."
@@ -904,22 +1009,27 @@ class Session:
                 )
             if self.state != "DISCONNECTED" or self._owns_transport:
                 return self._error(f"Shell requires DISCONNECTED (now {self.state}); use :d first.")
-            result = CommandResult(shell_requested=True, shell_command=parsed.argument or None)
+            result = CommandResult(shell_requested=True, shell_command=args[0] if args else None)
         elif name == "hex":
-            try:
-                payload = parse_hex(parsed.argument)
-            except ValueError as error:
-                return self._error(str(error))
             if self.buffer:
                 return self._error("HEX requires an empty pending text buffer.")
-            result = self._submit(payload, "hex")
+            completion = (
+                asyncio.get_running_loop().create_future()
+                if asyncio.current_task() is self._macro_task
+                else None
+            )
+            result = self._submit(invocation.payload, "hex", completion)
+            if result.ok and completion is not None:
+                delivered = await asyncio.shield(completion)
+                # The receipt proves delivery; idle only joins sender/failure cleanup.
+                await self.wait_idle()
+                result = CommandResult(ok=delivered)
         elif name == "view":
-            if parsed.argument not in {"text", "hex"}:
-                return self._error("Use :view text or :view hex.")
-            self.view = parsed.argument
+            self.view = args[0]
         elif name == "log":
             try:
-                action, path = parse_log(parsed.argument)
+                action = args[0]
+                path = args[1] if len(args) == 2 else None
                 if self.logger is None:
                     return self._error("Logging is unavailable.")
                 if action == "start":
@@ -928,11 +1038,109 @@ class Session:
                     result = await self._stop_log()
             except (OSError, ValueError) as error:
                 return self._error(f"Log command failed: {error}")
-        if result.ok and history_allowed(parsed):
-            self.history.append(line.strip().removeprefix(":").lstrip())
-            del self.history[:-100]
         self._changed()
         return result
+
+    async def _execute_macro(self, args: tuple[str, ...]) -> CommandResult:
+        action = args[0]
+        if action == "list":
+            self._notice(
+                "Macros: " + ", ".join(self.macros.names)
+                if self.macros.names
+                else "No macros loaded; use --macro-file PATH."
+            )
+            return CommandResult()
+        definition = self.macros.get(args[1])
+        if definition is None:
+            return self._error("Macro not found; select definitions with --macro-file PATH.")
+        if action == "show":
+            parameters = ", ".join(definition.parameters) or "none"
+            lines = [f"Macro {definition.name}; parameters: {parameters}"]
+            for index, step in enumerate(definition.steps, 1):
+                shown = [
+                    f"{{param={arg.name}}}" if isinstance(arg, ParameterReference) else repr(arg)
+                    for arg in step.args
+                ]
+                lines.append(f"  {index}. {step.command} {', '.join(shown)}")
+            self._notice("\n".join(lines))
+            return CommandResult()
+        if (
+            self.macro_active
+            or self._disconnect_requests
+            or self.memory_active
+            or self.sending
+            or self.context == "SHELL"
+        ):
+            return self._error("Macro cannot start while another operation is active.")
+        if (
+            self.state not in {"CONNECTED", "DISCONNECTED"}
+            or self._memory_owned
+            or (self._owns_transport != (self.state == "CONNECTED"))
+        ):
+            return self._error("Macro requires confirmed CONNECTED or DISCONNECTED ownership.")
+        try:
+            invocations = definition.bind(args[2:])
+        except ValueError as error:
+            return self._error(str(error))
+        self._macro_cancel_requested = False
+        task = asyncio.create_task(
+            self._run_macro(definition.name, invocations, self._transport_failures)
+        )
+        self._macro_task = task
+        self._changed()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if self._macro_task is task:
+                self.cancel_macro()
+            await self._join_macro(task)
+            raise
+        finally:
+            self._changed()
+
+    async def _run_macro(
+        self, name: str, invocations: tuple[CommandInvocation, ...], failures: int
+    ) -> CommandResult:
+        index = 1
+        command = invocations[0].name
+        try:
+            for index, invocation in enumerate(invocations, 1):
+                command = invocation.name
+                await asyncio.sleep(0)
+                if self.closed or self._macro_cancel_requested:
+                    return self._error(
+                        f"Macro {name} stopped at step {index} ({command}): cancelled."
+                    )
+                if self._transport_failures != failures:
+                    await self.wait_idle()
+                    return self._error(
+                        f"Macro {name} stopped at step {index} ({command}): transport failure."
+                    )
+                self._notice(f"Macro {name}: step {index}/{len(invocations)} ({command}).")
+                result = await self._dispatch(invocation)
+                await asyncio.sleep(0)
+                if self._transport_failures != failures:
+                    await self.wait_idle()
+                    return self._error(
+                        f"Macro {name} stopped at step {index} ({command}): transport failure."
+                    )
+                if not result.ok or self.closed or self._macro_cancel_requested:
+                    reason = (
+                        "cancelled"
+                        if self.closed or self._macro_cancel_requested
+                        else "command failed: " + self.last_error
+                    )
+                    return self._error(
+                        f"Macro {name} stopped at step {index} ({command}): {reason}."
+                    )
+            self._notice(f"Macro {name}: completed.")
+            return CommandResult()
+        except Exception as error:
+            return self._error(
+                f"Macro {name} stopped at step {index} ({command}): unexpected failure: {error}"
+            )
+        finally:
+            asyncio.get_running_loop().call_soon(self._changed)
 
     def _open_command(self) -> None:
         self.context = "COMMAND"
@@ -969,6 +1177,11 @@ class Session:
     async def key(self, name: str) -> CommandResult:
         if self.closed:
             return self._error("Session is closed.")
+        if self.macro_active:
+            if name == "ctrl-c":
+                self.cancel_macro()
+                return CommandResult()
+            return self._error("Macro is active; input was not applied.")
         if self.context == "SHELL":
             return CommandResult()
         if self.memory_active:
@@ -1072,7 +1285,7 @@ class Session:
                 self.command_cursor = len(self.command)
         elif name == "tab":
             prefix = self.command[: self.command_cursor]
-            completed, candidates = complete_command(prefix)
+            completed, candidates = complete_command(prefix, self.macros.names)
             if completed != prefix:
                 end = self.command_cursor
                 while end < len(self.command) and not self.command[end].isspace():
@@ -1128,6 +1341,8 @@ class Session:
     async def paste(self, text: str) -> CommandResult:
         if self.closed:
             return self._error("Session is closed.")
+        if self.macro_active:
+            return self._error("Macro is active; paste was not applied.")
         if self.memory_active:
             return self._error("Memory access is active; paste was not applied.")
         if self.context == "SHELL":
