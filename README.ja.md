@@ -22,11 +22,11 @@ uv tool install juart-cli
 
 pip を使う場合は、仮想環境の中で `python -m pip install juart-cli` を実行します。
 
-macOS では、先に 2 つのライブラリを入れます。
+macOS では、先に 2 つのライブラリを入れます。`macos` ドライバはバージョン 0.3.0 以降に入っています。
 
 ```bash
 brew install libftdi libusb
-uv tool install juart-cli
+uv tool install "juart-cli>=0.3.0"
 ```
 
 開発中のバージョンを使う場合は、どのプラットフォームでも `uv tool install git+https://github.com/snowykr/juart-cli` でリポジトリからインストールします。
