@@ -501,7 +501,10 @@ class Worker:
             self.sequence += 1
             self.high_water["rx"] = max(self.high_water["rx"], len(received))
             self._emit(0, "rx", sequence=self.sequence, data=received.hex())
-        if active is not None and active["accepted"] == len(active["data"]):
+        # Return progress promptly so the caller can renew its no-progress
+        # deadline and submit only the unaccepted suffix. Keep acceptance and
+        # RX ahead of the terminal record, including for partial writes.
+        if accepted:
             self._finish_write()
         return bool(accepted or received)
 
@@ -528,7 +531,12 @@ class Worker:
                     index = self.assembly.index(10) + 1
                     line = bytes(self.assembly[:index])
                     del self.assembly[:index]
-                    self._command(decode_frame(line))
+                    command = decode_frame(line)
+                    self._command(command)
+                    if command["op"] == "write":
+                        # A new request (including a confirmed suffix) need not
+                        # wait for the idle RX or zero-progress polling timer.
+                        next_poll = time.monotonic()
                     controls += 1
                 self.high_water["controls"] = max(self.high_water["controls"], controls)
                 if self.output and not output_registered:
@@ -585,10 +593,10 @@ class Worker:
                 if b"\n" in self.assembly:
                     continue
                 if self.link is not None and not self.closing and time.monotonic() >= next_poll:
-                    progressed = self._exchange()
-                    next_poll = time.monotonic() + (
-                        0 if self.active is not None and progressed else self.poll_interval
-                    )
+                    self._exchange()
+                    # Positive TX completes its request. Remaining active work
+                    # made no TX progress; idle RX and stalled TX both stay paced.
+                    next_poll = time.monotonic() + self.poll_interval
         finally:
             selector.close()
             if self.engine is not None:

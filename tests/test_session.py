@@ -1077,6 +1077,51 @@ async def test_confirmed_zero_failure_retains_editor_and_requires_explicit_retry
     assert session.buffer == ""
 
 
+async def test_partial_write_counts_resubmit_only_the_unaccepted_suffix(env):
+    session, transport = await connected_buffer(env, "abcd")
+    logger = env[4]
+    await session.execute(":log start ignored.jsonl")
+    transport.outcomes.extend([1, 0, 2, 1])
+
+    await session.key("enter")
+    await session.wait_idle()
+
+    assert transport.writes == [b"abcd", b"bcd", b"bcd", b"d"]
+    assert transport.written == b"abcd"
+    assert session.send_accepted == 4 and session.state == "CONNECTED"
+    assert session.buffer == ""
+    assert [record["data"] for record in logger.records if record["event"] == "tx"] == [
+        b"a".hex(),
+        b"bc".hex(),
+        b"d".hex(),
+    ]
+
+
+async def test_slow_steady_partial_progress_renews_session_write_deadline(env, monkeypatch):
+    session, transport = await connected_buffer(env, "abcd")
+    session.write_timeout = 0.3
+    transport.outcomes.extend([1] * 4)
+    write = transport.write
+    budgets = []
+
+    async def slow_write(data, timeout):
+        budgets.append(timeout)
+        await asyncio.sleep(0.12)
+        return await write(data, timeout)
+
+    monkeypatch.setattr(transport, "write", slow_write)
+    started = asyncio.get_running_loop().time()
+    await session.key("enter")
+    await asyncio.wait_for(session.wait_idle(), 2)
+
+    assert asyncio.get_running_loop().time() - started > session.write_timeout
+    assert len(budgets) == 4
+    assert transport.writes == [b"abcd", b"bcd", b"cd", b"d"]
+    assert transport.written == b"abcd"
+    assert session.send_accepted == 4 and session.state == "CONNECTED"
+    assert session.buffer == ""
+
+
 @pytest.mark.parametrize("uncertain", [False, True])
 async def test_partial_delivery_clears_buffer_and_exposes_copyable_snapshot(env, uncertain):
     session, transport = await connected_buffer(env)
@@ -1084,6 +1129,7 @@ async def test_partial_delivery_clears_buffer_and_exposes_copyable_snapshot(env,
     transport.outcomes.extend([2, TransportError("Failed", uncertain=uncertain)])
     await session.key("enter")
     await session.wait_idle()
+    assert transport.writes == [b"abc", b"c"]
     assert transport.written == b"ab"
     assert session.buffer == ""
     assert any("accepted 2/3" in message and "'abc'" in message for message in messages)

@@ -11,6 +11,10 @@ for prereleases). Release dates are the UTC date of publication.
 
 - `--macro-file` loads explicitly selected TOML command macros; `:macro list`, `:macro show`, and `:macro run` inspect and execute parameterized sequences with existing memory safety, delivery-aware sends, and cooperative cancellation. (#49)
 
+### Fixed
+
+- The macOS driver returns accepted write prefixes so a slow, progressing send receives a fresh timeout for its remaining bytes instead of timing out on the whole block. (#47)
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

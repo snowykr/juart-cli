@@ -16,6 +16,7 @@ from test_macos_engine import FIRST, Clock, FakeChain, FakeFtdi, node_record
 from juart.backends import _macos_atlantic as atlantic
 from juart.backends import _macos_jtag as jtag
 from juart.backends import _macos_usbblaster as usb
+from juart.backends import _macos_worker as worker_module
 from juart.backends._macos_worker import (
     CONTROL_LIMIT,
     CONTROL_RESERVE,
@@ -519,6 +520,114 @@ class RawScheduler:
         await asyncio.to_thread(self.thread.join, 1)
 
 
+@pytest.mark.parametrize("mode", ["suffix", "zero", "zero_rx", "idle_rx"])
+def test_run_admits_suffixes_immediately_but_paces_zero_progress_and_idle_rx(monkeypatch, mode):
+    clock = Clock()
+    commands = collections.deque()
+    frames = []
+    operations = {}
+    payload = b"abcdefg"
+    offset = 0
+
+    def send(operation, **fields):
+        request_id = len(operations) + 1
+        operations[request_id] = operation
+        commands.append(
+            (
+                json.dumps({"v": 1, "epoch": "a" * 32, "id": request_id, "op": operation, **fields})
+                + "\n"
+            ).encode()
+        )
+
+    class Peer(FinitePeer):
+        tx_fifo_size = 4
+
+        def __init__(self):
+            super().__init__(writable=True)
+            self.calls = []
+            self.native_bytes = bytearray()
+
+        def exchange(self, data, read_capacity):
+            self.calls.append((clock.now, data, read_capacity))
+            count = min(2, len(data)) if mode == "suffix" else 0
+            received = b"R" if mode in {"zero_rx", "idle_rx"} and read_capacity else b""
+            self.native_bytes.extend(data[:count])
+            if mode == "idle_rx" and len(self.calls) == 3:
+                send("close")
+            return count, received
+
+    class Selector:
+        def __init__(self):
+            self.registered = {}
+            self.turns = 0
+
+        def register(self, fd, event):
+            self.registered[fd] = event
+
+        def unregister(self, fd):
+            del self.registered[fd]
+
+        def select(self, timeout):
+            self.turns += 1
+            assert self.turns < 100, "scheduler busy-spun without advancing its polling clock"
+            if commands and 101 in self.registered:
+                return [(SimpleNamespace(fd=101), worker_module.selectors.EVENT_READ)]
+            if 102 in self.registered:
+                return [(SimpleNamespace(fd=102), worker_module.selectors.EVENT_WRITE)]
+            clock.now += timeout
+            return []
+
+        def close(self):
+            pass
+
+    def write(fd, data):
+        nonlocal offset
+        assert fd == 102
+        frame = json.loads(data)
+        frames.append(frame)
+        if frame["event"] == "terminal" and operations[frame["id"]] == "write":
+            if mode == "suffix":
+                assert frame["ok"] and frame["result"] > 0
+                offset += frame["result"]
+                if offset < len(payload):
+                    send("write", data=payload[offset:].hex(), timeout=1)
+                else:
+                    send("close")
+            else:
+                assert frame["error"]["code"] == "timeout"
+                assert frame["accepted"] == 0 and not frame["uncertain"]
+                send("close")
+        return len(data)
+
+    peer = Peer()
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(worker_module.selectors, "DefaultSelector", Selector)
+    monkeypatch.setattr(os, "set_blocking", lambda fd, blocking: None)
+    monkeypatch.setattr(os, "read", lambda fd, maximum: commands.popleft())
+    monkeypatch.setattr(os, "write", write)
+    worker = Worker(101, 102, engine_factory=lambda: peer, poll_interval=0.01)
+    send("connect", target=vars(Target()), timeout=1)
+    send("credit", count=3)
+    if mode != "idle_rx":
+        send("write", data=payload.hex(), timeout=1 if mode == "suffix" else 0.025)
+
+    worker.run()
+
+    if mode == "suffix":
+        assert offset == len(payload) and bytes(peer.native_bytes) == payload
+        assert [data for _, data, _ in peer.calls] == [
+            payload[start : start + peer.tx_fifo_size] for start in (0, 2, 4, 6)
+        ]
+        assert [when for when, _, _ in peer.calls] == [0] * 4
+    else:
+        assert [when for when, _, _ in peer.calls] == pytest.approx([0, 0.01, 0.02])
+        assert not peer.native_bytes
+        assert sum(frame["event"] == "rx" for frame in frames) == (
+            3 if mode in {"zero_rx", "idle_rx"} else 0
+        )
+    assert peer.closed and worker.closing
+
+
 async def test_actual_scheduler_output_backpressure_is_bounded_and_stops_native_entry():
     peer = FinitePeer(capacity=WINDOW)
     peer.fifo = collections.deque(b"x" * WINDOW)
@@ -752,7 +861,7 @@ def exchange_clock(monkeypatch):
             {
                 "v": 1,
                 "epoch": worker.epoch,
-                "id": 1,
+                "id": worker.last_id + 1,
                 "op": "write",
                 "data": data.hex(),
                 "timeout": timeout,
@@ -827,31 +936,98 @@ def test_short_request_deadline_still_fail_closes_composed_exchange(exchange_clo
     assert all(1 <= timeout <= 100 for _, _, timeout in state.fake.io_calls)
 
 
-def test_partial_acceptance_keeps_original_deadline_for_next_batch(exchange_clock):
+def test_partial_acceptance_finishes_after_progress_and_rx(exchange_clock):
     state = exchange_clock
+    state.worker.credit = 1
     state.write(b"ab", 0.2)
 
     assert state.worker._exchange()
+
     assert state.clock.now == pytest.approx(0.12)
-    assert state.worker.active["accepted"] == 1
-    assert state.worker.active["deadline"] == 0.2
+    assert state.deadlines == [0.2]
+    assert state.worker.link.calls == [(b"a", 1)]
+    progress, rx, terminal = state.frames()
+    assert progress["event"] == "accepted" and progress["accepted"] == 1
+    assert rx["event"] == "rx" and rx["data"] == b"R".hex()
+    assert state.worker.credit == 0 and state.worker.sequence == 1
+    assert terminal["event"] == "terminal" and terminal["ok"]
+    assert terminal["result"] == terminal["accepted"] == 1
+    assert not terminal["uncertain"] and terminal["id"] == progress["id"]
+    assert state.worker.active is None
+    assert not state.worker._exchange()  # No implicit retry of the pending suffix.
+    assert state.worker.link.calls == [(b"a", 1)]
     assert not state.worker.closing and state.cable._opened
+
+
+def test_slow_steady_progress_uses_a_new_deadline_for_each_suffix_request(exchange_clock):
+    state = exchange_clock
+    state.fake.read_plan = [b"r"] * 9
+    payload = b"abc"
+    accepted = 0
+    while accepted < len(payload):
+        state.write(payload[accepted:], 0.2)
+        assert state.worker._exchange()
+        assert state.worker.active is None
+        terminal = state.frames()[-1]
+        assert terminal["ok"] and not terminal["uncertain"]
+        accepted += terminal["result"]
+
+    assert accepted == len(payload)
+    assert state.clock.now == pytest.approx(0.36)
+    assert state.deadlines == pytest.approx([0.2, 0.32, 0.44])
+    assert state.worker.link.calls == [(b"a", 0), (b"b", 0), (b"c", 0)]
+    assert [frame["accepted"] for frame in state.frames()] == [1] * 6
+    assert not state.worker.closing and state.cable._opened
+
+
+@pytest.mark.parametrize("receive", [False, True])
+def test_zero_acceptance_keeps_deadline_even_with_rx(exchange_clock, receive):
+    state = exchange_clock
+    calls = []
+
+    def stalled(tx, read_capacity):
+        calls.append((tx, read_capacity))
+        state.clock.now += 0.08
+        return 0, b"R" if receive else b""
+
+    state.worker.link.exchange = stalled
+    state.worker.credit = 3 if receive else 0
+    state.write(b"ab", 0.2)
+    for _ in range(3):
+        assert bool(state.worker._exchange()) is receive
+        assert state.worker.active["deadline"] == 0.2
+        assert state.worker.active["accepted"] == 0
+    state.worker._exchange()
+
+    assert state.deadlines == [0.2] * 3
+    assert calls == [(b"a", 1 if receive else 0)] * 3
+    frames = state.frames()
+    expected_events = ["rx"] * (3 if receive else 0) + ["terminal"]
+    assert [frame["event"] for frame in frames] == expected_events
+    terminal = frames[-1]
+    assert not terminal["ok"] and terminal["error"]["code"] == "timeout"
+    assert terminal["accepted"] == 0 and not terminal["uncertain"]
+    assert state.worker.credit == 0
+    assert state.worker.active is None and not state.worker.closing
+
+
+def test_failure_on_suffix_does_not_replay_an_accepted_request(exchange_clock):
+    state = exchange_clock
+    state.write(b"ab", 0.2)
+    assert state.worker._exchange()
+    state.fake.read_plan = [-1]
+    state.write(b"b", 0.2)
 
     state.worker._exchange()
 
-    assert state.deadlines == [0.2, 0.2]
-    assert state.cable._deadline == 0.2
     assert state.worker.link.calls == [(b"a", 0), (b"b", 0)]
-    assert state.worker.link.completed < 6
-    assert all(1 <= timeout <= 100 for _, _, timeout in state.fake.io_calls)
-    progress, terminal, fault = state.frames()
-    assert progress["event"] == "accepted" and progress["accepted"] == 1
-    assert terminal["event"] == "terminal" and not terminal["ok"]
-    assert terminal["accepted"] == 1 and terminal["uncertain"]
-    assert "timed out" in terminal["error"]["message"]
-    assert fault["event"] == "fault" and fault["error"] == terminal["error"]
-    assert state.worker.active is None
-    assert state.worker.closing and not state.cable._opened
+    progress, completed, failed, fault = state.frames()
+    assert progress["accepted"] == completed["result"] == 1
+    assert completed["ok"] and not completed["uncertain"]
+    assert failed["id"] != completed["id"]
+    assert failed["accepted"] == 0 and failed["uncertain"] and not failed["ok"]
+    assert failed["error"] == fault["error"]
+    assert state.worker.active is None and state.worker.closing
     state.fake.ftdi_usb_close.assert_called_once()
     state.fake.ftdi_free.assert_called_once()
 

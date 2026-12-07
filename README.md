@@ -157,10 +157,12 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--hdl-dir HDL_DIR` | Directory with your own `memset.tcl` and `memget.tcl`. The default is the bundled scripts. |
 | `--macro-file PATH` | Load command macros from this TOML file once before connection; runs no macro automatically. |
 | `--connect-timeout SECONDS` | Time limit for a connect and for `--list-cables`, 0.1–60. The default is 3. |
-| `--write-timeout SECONDS` | Time a send may wait for the JTAG UART to accept data before it fails and the UART disconnects, 0.1–60. The default is 2. |
+| `--write-timeout SECONDS` | Time limit per write request, not for an entire block, 0.1–60. The default is 2. Expiry fails the send and disconnects the UART. |
 | `--memory-timeout SECONDS` | Time limit for one `:mset` or `:mget` run, 0.1–3600. The default is 120. |
 | `--copy-examples DIRECTORY` | Copy the bundled scripts and FPGA sources into a new directory, and exit. |
 | `--version`, `--help` | Print the version or the option summary, and exit. |
+
+The session submits chunks of at most 256 bytes. On macOS, each write returns after the first positive accepted prefix; the session retries only the remaining suffix with a fresh timeout. The timeout resets when accepted progress returns, not on zero acceptance or receive-only activity. Quartus returns after acceptance and flush, so its completion boundary differs.
 
 ## Documentation
 

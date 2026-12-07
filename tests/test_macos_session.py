@@ -10,8 +10,11 @@ from test_macos import (
     FAULT_KINDS,
     SESSION_FAULT_CASES,
     BoundaryHarness,
+    FinitePeer,
     WorkerHarness,
     boundary_observed_prefix,
+    boundary_request_offsets,
+    healthy_submissions,
     tagged_payload,
     wait_event,
 )
@@ -113,6 +116,59 @@ async def test_actual_session_full_ring_pending_tx_and_negative_controls(concurr
         await harness.__aexit__(None, None, None)
 
 
+async def test_actual_session_partial_counts_preserve_rx_and_never_replay_prefixes():
+    class ScriptedPeer(FinitePeer):
+        tx_fifo_size = 256
+
+        def __init__(self):
+            super().__init__(capacity=256)
+            self.counts = iter([1, 7, 2, 19, 3])
+            self.offers = []
+            self.native_bytes = bytearray()
+            self.fifo.extend(b"RX")
+
+        def exchange(self, data, read_capacity):
+            offered = data
+            if data:
+                self.offers.append(data)
+                data = data[: next(self.counts)]
+            count, received = super().exchange(data, read_capacity)
+            self.native_bytes.extend(offered[:count])
+            return count, received
+
+    peer = ScriptedPeer()
+    harness = WorkerHarness(peer)
+    received = bytearray()
+    records = []
+    logger = SimpleNamespace(emit=lambda event, **fields: records.append((event, fields)))
+    session = Session(harness.transport, concurrent_io=True, logger=logger, on_rx=received.extend)
+    payload = tagged_payload("suffixes", 32)
+    try:
+        await session.connect()
+        assert session._submit(payload, "direct").ok
+        await session.wait_idle()
+        async with asyncio.timeout(2):
+            while len(received) < len(payload) + 2:
+                await asyncio.sleep(0.001)
+
+        assert session.state == "CONNECTED" and session.send_accepted == len(payload)
+        assert peer.offers == [payload[offset:] for offset in (0, 1, 8, 10, 29)]
+        assert bytes(peer.native_bytes) == payload
+        assert received == b"RX" + payload
+        assert (
+            b"".join(bytes.fromhex(fields["data"]) for event, fields in records if event == "tx")
+            == payload
+        )
+        assert [
+            (fields["requested"], fields["accepted"], fields["uncertain"])
+            for event, fields in records
+            if event == "send_result"
+        ] == [(len(payload), len(payload), False)]
+    finally:
+        await session.shutdown()
+        await harness.__aexit__(None, None, None)
+
+
 async def exercise_session_boundary(boundary, prefix, kind, *, replay=False):
     harness = BoundaryHarness(boundary, prefix, replay=replay)
     gate = asyncio.Event()
@@ -145,11 +201,9 @@ async def exercise_session_boundary(boundary, prefix, kind, *, replay=False):
         async with asyncio.timeout(5):
             await session.wait_idle()
         observed = boundary_observed_prefix(boundary, prefix)
-        rpc_count = (
-            prefix // 256 + 1 if boundary == "before_native" else max(1, (prefix + 255) // 256)
-        )
-        chunks = [payload[offset : offset + 256] for offset in range(0, rpc_count * 256, 256)]
-        prior = (rpc_count - 1) * 256
+        offsets = boundary_request_offsets(boundary, prefix)
+        chunks = [payload[offset : offset + 256] for offset in offsets]
+        prior = offsets[-1]
         uncertain = observed - prior < len(chunks[-1])
         assert session.state == "DISCONNECTED"
         assert not session._owns_transport and not session.sending and not session._queue
@@ -158,7 +212,7 @@ async def exercise_session_boundary(boundary, prefix, kind, *, replay=False):
         harness.model.assert_epoch(
             old_epoch, chunks=chunks, accepted=payload[:prefix], observed=observed
         )
-        expected_tx = [payload[offset : offset + 256].hex() for offset in range(0, prior, 256)]
+        expected_tx = [payload[start:end].hex() for start, end in zip(offsets, offsets[1:])]
         if observed > prior:
             expected_tx.append(payload[prior:observed].hex())
         assert [fields["data"] for event, fields in records if event == "tx"] == expected_tx
@@ -171,11 +225,11 @@ async def exercise_session_boundary(boundary, prefix, kind, *, replay=False):
             f"accepted {observed}/{len(payload)}, uncertain={uncertain}" in notice
             for notice in notices
         )
-        # Exact submitted chunks plus the zero/False queued settlement prove
-        # that neither the current payload's later chunks nor the queued tag
-        # were charged to the uncertain in-flight suffix.
+        # Offers may overlap only in their unaccepted suffixes. Exact native
+        # bytes and per-request observations above prove no accepted replay;
+        # the queued tag has not been submitted at all.
         assert all(len(chunk) <= 256 for chunk in chunks)
-        assert len(b"".join(chunks)) <= len(payload)
+        assert b"".join(bytes.fromhex(data) for data in expected_tx) == payload[:observed]
         await harness.next_peer()
         await session.connect()
         assert session.state == "CONNECTED", session.last_error
@@ -187,9 +241,14 @@ async def exercise_session_boundary(boundary, prefix, kind, *, replay=False):
         async with asyncio.timeout(3):
             await session.wait_idle()
         assert session.state == "CONNECTED", session.last_error
-        assert [fields["data"] for event, fields in records[before_fresh:] if event == "tx"] == [
-            fresh.hex()
-        ]
+        assert (
+            b"".join(
+                bytes.fromhex(fields["data"])
+                for event, fields in records[before_fresh:]
+                if event == "tx"
+            )
+            == fresh
+        )
         assert [
             (fields["requested"], fields["accepted"], fields["uncertain"])
             for event, fields in records[before_fresh:]
@@ -210,7 +269,9 @@ async def exercise_session_boundary(boundary, prefix, kind, *, replay=False):
 @pytest.mark.parametrize("boundary,prefix", SESSION_FAULT_CASES)
 async def test_actual_session_boundary_fault_matrix(boundary, prefix, kind):
     model, epoch, fresh = await exercise_session_boundary(boundary, prefix, kind)
-    model.assert_epoch(epoch, chunks=[fresh], accepted=fresh, observed=len(fresh))
+    model.assert_epoch(
+        epoch, chunks=healthy_submissions(fresh, 256), accepted=fresh, observed=len(fresh)
+    )
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["fixed", "deliberately-replaying"])
@@ -219,13 +280,20 @@ async def test_actual_session_model_oracle_rejects_replaying_client(replay, kind
     model, epoch, fresh = await exercise_session_boundary("after_return", 65, kind, replay=replay)
     if replay:
         with pytest.raises(AssertionError, match="model TX provenance"):
-            model.assert_epoch(epoch, chunks=[fresh], accepted=fresh, observed=len(fresh))
+            model.assert_epoch(
+                epoch, chunks=healthy_submissions(fresh, 256), accepted=fresh, observed=len(fresh)
+            )
         # Session's logs alone cannot detect a client-side reconnect replay;
         # the independent native model observes the actual old-tag bytes.
-        assert model.accepted_bytes(epoch) == tagged_payload("old-session", 4097)[:256] + fresh
+        failed_offset = boundary_request_offsets("after_return", 65)[-1]
+        assert model.accepted_bytes(epoch) == (
+            tagged_payload("old-session", 4097)[failed_offset : failed_offset + 256] + fresh
+        )
         assert model.observed_count(epoch) == 256 + len(fresh)
     else:
-        model.assert_epoch(epoch, chunks=[fresh], accepted=fresh, observed=len(fresh))
+        model.assert_epoch(
+            epoch, chunks=healthy_submissions(fresh, 256), accepted=fresh, observed=len(fresh)
+        )
 
 
 async def test_actual_session_disconnect_settles_pending_write_without_replay():

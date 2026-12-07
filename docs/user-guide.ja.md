@@ -220,7 +220,7 @@ jtagconfig --debug
 | オプション | 制限する対象 | 範囲（秒） | 既定値 | 制限時間に達したとき |
 | --- | --- | --- | --- | --- |
 | `--connect-timeout SECONDS` | 1 回の接続。ケーブルの検出、ドライバの起動、JTAG UART のオープンを合わせた時間です。`--list-cables` にも適用されます。 | 0.1〜60 | 3 | `juart` は `Connection failed: ...` に続けてタイムアウトを示すメッセージを表示し、`disconnected` 状態のまま開き続けます。 |
-| `--write-timeout SECONDS` | ドライバの 1 回の書き込みに許される時間。`juart` は最大 256 バイトのブロック単位で送り、ブロックまたはその残りごとに 1 回書き込みます。書き込みが受け付けられたバイトとともに戻ると、計り直します。`quartus` ドライバの書き込みは、JTAG UART がブロックの一部または全部を受け付け、続くフラッシュが終わると戻ります。`macos` ドライバの書き込みは、ブロック全体が受け付けられると戻ります。 | 0.1〜60 | 2 | `juart` は `Send stopped: ...` の行（§6.1）と `Transport failed: ...` を表示し、UART は切断されます。 |
+| `--write-timeout SECONDS` | ドライバの 1 回の書き込みに許される時間。`juart` のセッションは、ドライバへの 1 回のリクエストで最大 256 バイトを送ります。`macos` ドライバの書き込みは、先頭から 1 バイト以上が受け付けられた最初のやり取りのあとで戻ります。書き込みが受け付けられたバイトとともに戻ると、セッションは未受け付けの残りだけを新しいリクエストで送り、制限時間を計り直します。TX バイトが 1 バイトも受け付けられない間は、RX のみのやり取りも含め、制限時間の計測が続きます。`quartus` ドライバの書き込みは、引き続き、JTAG UART がリクエストの一部または全部を受け付け、続くフラッシュが終わってから戻ります。 | 0.1〜60 | 2 | `juart` は `Send stopped: ...` の行（§6.1）と `Transport failed: ...` を表示し、UART は切断されます。 |
 | `--memory-timeout SECONDS` | `:mset` または `:mget` の 1 回の実行。 | 0.1〜3600 | 120 | 転送が止まり、Windows と Linux では `Memory command failed: Quartus memory operation timed out.`、macOS では `Memory command failed: Memory tool operation timed out.` と表示されます。 |
 
 範囲はどちらのドライバでも同じです。範囲外の値や、数値でない値を指定すると、使い方のエラーになり、ステータス 2 で終了します。

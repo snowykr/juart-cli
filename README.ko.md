@@ -157,10 +157,12 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--hdl-dir HDL_DIR` | 직접 만든 `memset.tcl`과 `memget.tcl`이 있는 디렉터리. 기본값은 번들 스크립트입니다. |
 | `--macro-file PATH` | 연결 전에 이 TOML 파일에서 명령 매크로를 한 번 읽습니다. 매크로를 자동으로 실행하지 않습니다. |
 | `--connect-timeout SECONDS` | 연결과 `--list-cables`의 제한 시간. 0.1~60. 기본값은 3입니다. |
-| `--write-timeout SECONDS` | 전송이 JTAG UART가 데이터를 받아들이기를 기다리는 시간. 이 시간이 지나면 전송은 실패하고 UART 연결이 끊깁니다. 0.1~60. 기본값은 2입니다. |
+| `--write-timeout SECONDS` | 블록 전체가 아닌 쓰기 요청별 제한 시간. 0.1~60. 기본값은 2입니다. 시간이 지나면 전송은 실패하고 UART 연결이 끊깁니다. |
 | `--memory-timeout SECONDS` | `:mset` 또는 `:mget` 한 번의 제한 시간. 0.1~3600. 기본값은 120입니다. |
 | `--copy-examples DIRECTORY` | 번들 스크립트와 FPGA 소스를 새 디렉터리에 복사하고 종료합니다. |
 | `--version`, `--help` | 버전 또는 옵션 요약을 출력하고 종료합니다. |
+
+세션은 최대 256바이트씩 쓰기를 요청합니다. macOS에서는 앞부분이 1바이트 이상 받아들여지는 즉시 쓰기가 반환되고, 세션은 남은 뒷부분만 새 제한 시간으로 재시도합니다. 제한 시간은 받아들인 바이트가 있다는 결과가 반환될 때 초기화되며, 받아들인 바이트가 없거나 수신만으로는 갱신되지 않습니다. Quartus는 데이터를 받아들이고 플러시한 뒤 반환하므로 완료 시점이 다릅니다.
 
 ## 문서
 
