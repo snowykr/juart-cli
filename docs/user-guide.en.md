@@ -299,7 +299,7 @@ In the text view, `juart` prints received data line by line, however the bytes a
 | Transmission mode | `direct` (at start) or `buffer` |
 | Input context | `TRANSMIT`, `COMMAND` or `SHELL` |
 | Pending bytes | Bytes held in the `buffer` mode editor, 0–4096 |
-| Progress, shown while busy | `[sending <accepted>/<requested>]` during a write; `[memory busy; Ctrl+C cancels; input discarded]` during a memory command |
+| Progress, shown while busy | `[sending <accepted>/<requested>]` during a write; `[memory busy; Ctrl+C cancels; input discarded]` during a memory command; macro activity and cancellation/input-discard notices during a macro (§5.5) |
 | Log | `log on` or `log off` |
 | Receive view | `view text` or `view hex` |
 
@@ -315,20 +315,21 @@ Press `:` in either mode to open the command line.
 | `:s` / `:status` | Print the connection state, mode, pending bytes, view, log, shell and last error. |
 | `:i` / `:info` | Print the driver, cable, device, instance and state, then the driver's details as `metadata.<name>`, one `key: value` per line. |
 | `:h` / `:help` | Print the command and key summary. |
-| `:q` / `:quit`, `Ctrl+C` | Disconnect, stop the log and exit. Unsent `buffer` input is discarded with a notice of its byte count. During a memory command, `Ctrl+C` cancels that command and `juart` keeps running. |
+| `:q` / `:quit`, `Ctrl+C` | Disconnect, stop the log and exit. Unsent `buffer` input is discarded with a notice of its byte count. During a memory command or macro, `Ctrl+C` requests cancellation and `juart` keeps running (§5.4–5.5). |
 | `:direct`, `:buffer` | Switch the transmission mode. `:direct` needs an empty editor: send the line with `Enter` or clear it with `Esc` first. |
 | `:hex <pairs>` | Send 1–4096 bytes given as two-digit hex pairs separated by spaces. Nothing is appended. The `buffer` editor must be empty. |
 | `:view text`, `:view hex` | Choose how received bytes appear. `text` shows printable ASCII, Tab, CR and LF as they are and every other byte as `\xNN`. `hex` shows uppercase pairs. |
 | `:mset <instance> <file>` / `:memset <instance> <file>` | Write an existing `.mif` or `.hex` file into a memory instance (§5.4). `:memeset` is also accepted. |
 | `:mget <instance> <file>` / `:memget <instance> <file>` | Read a memory instance into a new `.mif` or `.hex` file (§5.4). |
 | `:log start <path>` | Start a JSONL log in a new file and print `Logging to <absolute path>.` Quote a path that contains spaces. A leading `~` stands for your home directory. |
+| `:macro list`, `:macro show NAME`, `:macro run NAME [ARG ...]` | Inspect or deliberately run macros loaded with `--macro-file` (§5.5). |
 | `:log stop` | Close the log and print the last written sequence number. Without a running log it prints `Logging is not active.` |
 | `:! <command>`, `:!` | Run one shell command, or open an interactive shell. The session must be disconnected. |
 | Any other name | `juart` prints `Unknown command: <name>. Use :help for available commands.` |
 | `::` | Send a literal `:` in `direct` mode; insert it in `buffer` mode. |
 | `Esc` | On the command line: cancel. In `buffer` mode: clear the editor. |
 | `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End` | Edit the `buffer` line or the command line. In `direct` mode `Backspace` sends `0x08`. |
-| `Tab`, `Up`, `Down` on the command line | Complete a command name; recall one of the last 100 commands. `:!`, `:hex`, `:log` and the memory commands are kept out of the history. |
+| `Tab`, `Up`, `Down` on the command line | Complete a command name; recall one of the last 100 commands. `:!`, `:hex`, `:log`, `:macro` and the memory commands are kept out of the history. |
 
 ### 4.3 Bytes Sent in `direct` and `buffer` Modes
 
@@ -477,6 +478,79 @@ On macOS, `juart` parses input files and writes dumps itself, following Quartus:
 - An instance whose full dump could exceed 64 MiB is refused before any transfer: for example more than 1,398,098 words of 32 bits, or more than 3,947,573 words of 1 bit.
 - Memory nodes of SLD version 1 and 2 are supported; current Quartus generates version 2. A version 0 node is refused with a message to rebuild the design with a current Quartus.
 - On the DE0-CV the driver reads about 5,000 32-bit words per second and writes about 8,500.
+
+### 5.5 Command Macros
+
+Macros run a named sequence of existing commands with positional parameters. Load a TOML file explicitly when starting an ordinary interactive session:
+
+```bash
+juart --macro-file macros.toml
+```
+
+`juart` reads and validates the file once, before connecting. It does not search for macro files, run macros at startup or reload changes. Restart with `--macro-file` after editing the file. The option cannot be combined with discovery or example-copy modes.
+
+**Define and deliberately run a memory write**
+
+Save this as `macros.toml`:
+
+```toml
+version = 1
+
+[macros.load_memory]
+parameters = ["memory", "file"]
+steps = [
+  { command = "mset", args = [{ param = "memory" }, { param = "file" }] },
+  { command = "status", args = [] },
+]
+```
+
+Prepare an existing valid `images/update.mif` for the intended memory instance (§5.4). After launching with the file, inspect the definition, then run it only when you intend to change the board's memory:
+
+```text
+:macro list
+:macro show load_memory
+:macro run load_memory DMEM "images/update.mif"
+```
+
+`list` lists loaded macro names; `show NAME` displays its parameters and steps, including literal arguments; `run NAME [ARG ...]` binds arguments in the order declared by `parameters`. Supply exactly that many arguments. `Tab` completes macro subcommands and names. Loading, listing and showing definitions do not execute their steps.
+
+For Windows, the equivalent invocation is:
+
+```text
+:macro run load_memory DMEM 'C:\FPGA images\update.mif'
+```
+
+Invocation arguments support single or double quotes around a whole token. Backslashes stay literal; there are no backslash escapes or concatenated quoted/unquoted fragments. In TOML, use single-quoted literal strings for Windows paths, such as `'C:\FPGA images\update.mif'`, or escape backslashes in double-quoted strings. Relative paths, including paths inside a macro, start at the **process working directory**, not the macro file's directory. Existing command-specific path rules still apply (§5.4).
+
+**Schema and supported operations**
+
+The root has exactly `version = 1` and `macros`. Each `[macros.NAME]` has exactly `parameters` (an array of names, or `[]`) and `steps`. Each step has exactly `command` (a literal command name without `:`) and `args` (an array). Each argument is a literal string or exactly `{ param = "name" }`, which replaces the entire argument with one bound string. Arguments are validated and dispatched as typed command arguments, not joined into command text.
+
+| Step command | `args` examples |
+| --- | --- |
+| `connect`, `disconnect`, `reconnect`, `status`, `info`, `help`, `direct`, `buffer` | `[]` |
+| `view` | `["text"]` or `["hex"]` |
+| `hex` | `["61 62 63 0d"]` (one string of 1–4096 byte pairs) |
+| `log` | `["start", "logs/run.jsonl"]` or `["stop"]` |
+| `mset` / `memset` / `memeset` | `["DMEM", "images/update.mif"]` |
+| `mget` / `memget` | `["DMEM", "dumps/after.mif"]` |
+
+Existing aliases such as `c` and `s` are normalized. Normal command requirements remain: for example, `hex` needs a connected UART and an empty pending editor, `log start` needs a new output file, and `mget` needs a new `.mif` or `.hex` destination in an existing directory.
+
+- The UTF-8 TOML file is at most **256 KiB**, with at most **64 macros**, **1–64 steps per macro**, and **16 parameters per macro**. Each literal or supplied argument string is at most **16 KiB in UTF-8** and contains no NUL, CR or LF.
+- Macro and parameter names match `[a-z][a-z0-9_-]{0,31}`. Parameter names are unique, every declared parameter is used, and every reference names a declared parameter.
+- Unknown fields, wrong types, invalid commands and invalid argument shapes are rejected. Use strings for values, not TOML numbers or booleans.
+- Shell (`!`), quit (`quit`/`q`) and nested macro steps are forbidden. There is no command-name substitution, string templating, environment expansion, shell interpolation, looping, sleeping, retrying or receive matching. Shell-looking argument text stays data.
+
+**Execution, failure and cancellation**
+
+Every step is bound and statically validated **before any step has effects**. An invalid later step therefore prevents earlier steps from running. Filesystem checks and backend preparation occur just before each step: a successful earlier `mget` may create the input for a later `mset`. Static validation is not a promise that files, connection state or hardware will remain usable.
+
+Steps run sequentially through the existing handlers. Memory steps keep §5.4's ownership, target pinning, staging, cleanup and UART restoration safeguards; the macro does not bypass the safe memory transaction. A `hex` step waits for actual transport submission completion, not just enqueue success; it does not wait for an FPGA reply. The next step starts only after the current step and its required cleanup succeed. Command, transport, cleanup or cancellation failure stops the sequence. There is **no rollback, automatic retry or replay of accepted bytes**; completed effects remain, and an interrupted write may be partial.
+
+While a macro runs, conflicting work is refused, queued and new keyboard/paste input is discarded, and RX and status remain responsive. `Ctrl+C` requests **cooperative cancellation**, not exit: the current non-memory action may finish, but no next step starts. A memory action retains its cancellation and cleanup guarantees; wait for cleanup before starting other work. Repeated `Ctrl+C` requests are safe. Discarded input is never replayed. The pending `buffer` draft and cursor are preserved; shutdown waits for cleanup and does not reconnect the UART after a memory action.
+
+Progress and completion identify the macro, step index and command, not argument values. Macro invocations are excluded from command history. This does not hide literal values explicitly displayed by `:macro show` or the normal output of the commands it runs.
 
 ---
 

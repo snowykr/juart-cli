@@ -13,6 +13,7 @@ from juart import memory as memory_module
 from juart import session as session_module
 from juart.backends import quartus
 from juart.backends.base import Target, TransportError
+from juart.macros import parse_macros
 from juart.session import Session
 
 
@@ -217,6 +218,471 @@ async def memory_env():
     if transport.rx_cleanup_gate is not None:
         transport.rx_cleanup_gate.set()
     await session.shutdown()
+
+
+def _macro_registry(*steps, parameters=()):
+    return parse_macros(
+        "version = 1\n[macros.example]\n"
+        f"parameters = {list(parameters)!r}\nsteps = [{', '.join(steps)}]\n"
+    )
+
+
+async def test_macro_hex_waits_for_receipt_before_next_step(env):
+    session, transport, messages, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61 62"]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    transport.write_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute(":macro run example"))
+    try:
+        await asyncio.wait_for(transport.write_entered.wait(), 1)
+        assert session.macro_active and session.view == "text" and not task.done()
+        assert (await session.execute(":status")).ok
+        assert (await session.execute(":info")).ok
+        assert "macro active" in session.status()
+        assert not (await session.execute(":view hex")).ok
+        assert not (await session.key("a")).ok
+        assert not (await session.paste("buffer")).ok
+        assert not session._submit(b"external", "direct").ok
+        assert not (await session.execute(":reconnect")).ok
+        await session.connect()
+        assert len(transport.targets) == 1
+        assert not (await session.execute(":macro run example")).ok
+        assert session.view == "text"
+        transport.write_gate.set()
+        assert (await asyncio.wait_for(task, 1)).ok
+        assert transport.written == b"ab" and session.view == "hex"
+        assert not session.macro_active
+        assert not any("macro" in line for line in session.history)
+        assert any("step 1/2 (hex)" in message for message in messages)
+    finally:
+        transport.write_gate.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TransportError("zero", accepted=0),
+        TransportError("partial", accepted=1),
+        TransportError("uncertain", uncertain=True),
+        TransportError("accepted but failed", accepted=2),
+    ],
+)
+async def test_macro_hex_failure_receipt_stops_sequence_and_joins_release(env, failure):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61 62"]}', '{command="view", args=["hex"]}'
+    )
+    transport.outcomes.append(failure)
+    await session.connect()
+    result = await asyncio.wait_for(session.execute(":macro run example"), 1)
+    assert not result.ok and session.view == "text"
+    assert session.state == "DISCONNECTED" and transport.released
+    assert transport.writes == [b"ab"]
+    assert not session.macro_active
+    assert "step 1 (hex)" in session.last_error
+
+
+async def test_macro_queued_hex_cancellation_resolves_receipt(env):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61"]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    original_submit = session._submit
+
+    def submit(data, kind, completion=None):
+        result = original_submit(data, kind, completion)
+        session._cancel_queue()
+        return result
+
+    session._submit = submit
+    assert not (await asyncio.wait_for(session.execute(":macro run example"), 1)).ok
+    assert transport.writes == [] and session.view == "text"
+    assert not session.macro_active
+
+
+async def test_macro_failed_hex_waits_unconfirmed_release_before_returning(env):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61"]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    transport.outcomes.append(TransportError("write failed"))
+    transport.close_error = RuntimeError("close failed")
+    assert not (await asyncio.wait_for(session.execute(":macro run example"), 1)).ok
+    assert transport.close_calls == 1 and session.state == "ERROR"
+    assert session._owns_transport and session.view == "text"
+    assert not (await session.execute(":macro run example")).ok
+
+
+async def test_macro_later_static_failure_prevents_first_step(env):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="connect", args=[]}',
+        '{command="view", args=[{param="view"}]}',
+        parameters=("view",),
+    )
+    assert not (await session.execute(":macro run example invalid")).ok
+    assert not transport.targets and session.state == "DISCONNECTED"
+    assert "step 2" in session.last_error
+
+
+async def test_macro_lists_and_shows_only_on_explicit_request(env):
+    session, _, messages, *_ = env
+    assert (await session.execute(":macro list")).ok
+    assert "--macro-file" in messages[-1]
+    assert not (await session.execute(":macro show missing")).ok
+    assert not (await session.execute(":macro run missing")).ok
+    session.macros = _macro_registry('{command="log", args=["start", "secret-log"]}')
+    assert (await session.execute(":macro list")).ok
+    assert "example" in messages[-1] and "secret-log" not in messages[-1]
+    assert (await session.execute(":macro show example")).ok
+    assert "secret-log" in messages[-1]
+    assert session.history == []
+
+
+async def test_macro_hex_cooperative_cancellation_waits_active_delivery(env):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61 62"]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    transport.write_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute(":macro run example"))
+    try:
+        await asyncio.wait_for(transport.write_entered.wait(), 1)
+        assert (await session.key("ctrl-c")).ok
+        session.cancel_macro()
+        assert not task.done() and not session.closed
+        transport.write_gate.set()
+        assert not (await asyncio.wait_for(task, 1)).ok
+        assert session.view == "text" and transport.written == b"ab"
+        assert session.state == "CONNECTED" and not session.macro_active
+        assert (await session.key("x")).ok
+        await session.wait_idle()
+        assert transport.written == b"abx"
+    finally:
+        transport.write_gate.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("action", ["disconnect", "shutdown"])
+async def test_external_lifecycle_joins_macro_hex_without_self_join(env, action):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61 62"]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    transport.write_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute(":macro run example"))
+    lifecycle = None
+    try:
+        await asyncio.wait_for(transport.write_entered.wait(), 1)
+        lifecycle = asyncio.create_task(getattr(session, action)())
+        await asyncio.sleep(0)
+        assert not lifecycle.done() and session.macro_active
+        transport.write_gate.set()
+        await asyncio.wait_for(lifecycle, 1)
+        assert not (await task).ok
+        assert session.state == "DISCONNECTED" and not session.macro_active
+        assert session.view == "text" and session.closed == (action == "shutdown")
+    finally:
+        transport.write_gate.set()
+        await asyncio.gather(task, *([lifecycle] if lifecycle else []), return_exceptions=True)
+
+
+async def test_queued_external_connect_rechecks_macro_after_lifecycle_lock(env):
+    session, transport, _, _, logger, _ = env
+    session.macros = _macro_registry(
+        '{command="log", args=["start", "macro.jsonl"]}',
+        '{command="view", args=["hex"]}',
+    )
+    log_entered = asyncio.Event()
+    log_gate = asyncio.Event()
+    original_start = logger.start
+
+    async def start(path):
+        log_entered.set()
+        await log_gate.wait()
+        await original_start(path)
+
+    logger.start = start
+    await session._lifecycle_lock.acquire()
+    connect = asyncio.create_task(session.connect())
+    macro = None
+    lock_held = True
+    try:
+        await asyncio.sleep(0)
+        assert not connect.done() and session.state == "DISCONNECTED"
+        macro = asyncio.create_task(session.execute(":macro run example"))
+        await asyncio.wait_for(log_entered.wait(), 1)
+        assert session.macro_active and not macro.done()
+        session._lifecycle_lock.release()
+        lock_held = False
+        await asyncio.wait_for(connect, 1)
+        assert not transport.targets and not session._owns_transport
+        assert session.state == "DISCONNECTED" and session.macro_active
+        assert session.last_error == "Macro is active; UART connect is locked."
+        log_gate.set()
+        assert (await asyncio.wait_for(macro, 1)).ok
+        assert session.view == "hex" and not transport.targets
+    finally:
+        if lock_held:
+            session._lifecycle_lock.release()
+        log_gate.set()
+        await asyncio.gather(connect, *([macro] if macro else []), return_exceptions=True)
+
+
+async def test_pending_external_disconnect_blocks_macro_before_state_transition(env):
+    session = env[0]
+    session.macros = _macro_registry('{command="view", args=["hex"]}')
+    await session.connect()
+    await session._lifecycle_lock.acquire()
+    task = asyncio.create_task(session.disconnect())
+    try:
+        await asyncio.sleep(0)
+        assert session.state == "CONNECTED" and session._disconnect_requests == 1
+        assert not (await session.execute(":macro run example")).ok
+        assert not session.macro_active and session.view == "text"
+    finally:
+        session._lifecycle_lock.release()
+        await asyncio.wait_for(task, 1)
+    assert session._disconnect_requests == 0
+
+
+async def test_cancelled_external_disconnect_still_joins_macro_and_releases(env):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="hex", args=["61"]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    transport.write_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute(":macro run example"))
+    disconnect = None
+    try:
+        await asyncio.wait_for(transport.write_entered.wait(), 1)
+        disconnect = asyncio.create_task(session.disconnect())
+        await asyncio.sleep(0)
+        disconnect.cancel()
+        transport.write_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(disconnect, 1)
+        assert not (await task).ok
+        assert transport.released and session.state == "DISCONNECTED"
+        assert session.view == "text" and not session.macro_active
+    finally:
+        transport.write_gate.set()
+        await asyncio.gather(task, *([disconnect] if disconnect else []), return_exceptions=True)
+
+
+async def test_macro_internal_lifecycle_commands_do_not_cancel_or_join_runner(env):
+    session, transport, *_ = env
+    session.macros = _macro_registry(
+        '{command="connect", args=[]}',
+        '{command="disconnect", args=[]}',
+        '{command="connect", args=[]}',
+        '{command="reconnect", args=[]}',
+        '{command="view", args=["hex"]}',
+    )
+    assert (await asyncio.wait_for(session.execute(":macro run example"), 1)).ok
+    assert len(transport.targets) == 3 and session.view == "hex"
+    assert session.state == "CONNECTED" and not session.macro_active
+
+
+async def test_macro_observes_rx_failure_even_after_automatic_disconnect(env):
+    session, transport, messages, *_ = env
+    session.macros = _macro_registry(
+        '{command="status", args=[]}', '{command="view", args=["hex"]}'
+    )
+    await session.connect()
+    original_dispatch = session._dispatch
+
+    async def dispatch(invocation):
+        result = await original_dispatch(invocation)
+        if invocation.name == "status":
+            session._transport_failure(TransportError("RX failed"), session._generation)
+            await session.wait_idle()
+            assert session.state == "DISCONNECTED"
+        return result
+
+    session._dispatch = dispatch
+    assert not (await session.execute(":macro run example")).ok
+    assert session.view == "text" and transport.released
+    assert any("RX failed" in message for message in messages)
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_macro_memory_steps_have_separate_complete_transactions(memory_env, connected):
+    session, transport, memory, messages = memory_env
+    session.macros = _macro_registry(
+        '{command="mset", args=[{param="memory"}, {param="input"}]}',
+        '{command="mget", args=[{param="memory"}, "output.hex"]}',
+        '{command="view", args=["hex"]}',
+        parameters=("memory", "input"),
+    )
+    session.buffer = "pending"
+    session.cursor = 3
+    session.mode = "buffer"
+    if connected:
+        await session.connect()
+    target = session.target
+    transport.events.clear()
+    original_prepare = memory.prepare
+    original_discard = memory.discard
+
+    def prepare(operation, instance, filename):
+        assert len(memory.discarded) == len(memory.requests)
+        return original_prepare(operation, instance, filename)
+
+    def discard(request):
+        transport.events.append("memory.discard")
+        original_discard(request)
+
+    memory.prepare = prepare
+    memory.discard = discard
+    result = await session.execute(r""":macro run example "RAM 0" 'C:\images\$(touch nope).hex' """)
+    assert result.ok and session.view == "hex"
+    assert memory.requests == [
+        ("memeset", "RAM 0", r"C:\images\$(touch nope).hex"),
+        ("memget", "RAM 0", "output.hex"),
+    ]
+    assert memory.discarded == memory.requests
+    cycle = (
+        ["memory.prepare"]
+        + (["uart.close"] if connected else [])
+        + ["memory.run", "memory.close"]
+        + (["uart.connect"] if connected else [])
+        + ["memory.discard"]
+    )
+    assert transport.events == cycle * 2
+    assert memory.targets == [target, target] and session.target == target
+    assert session.buffer == "pending" and session.cursor == 3 and session.mode == "buffer"
+    assert session.state == ("CONNECTED" if connected else "DISCONNECTED")
+    progress = [message for message in messages if message.startswith("Macro example:")]
+    assert not any("touch nope" in message or "RAM 0" in message for message in progress)
+
+
+async def test_macro_memory_preparation_is_just_in_time(memory_env, tmp_path):
+    session, _, memory, _ = memory_env
+    generated = tmp_path / "generated.hex"
+    session.macros = _macro_registry(
+        '{command="memget", args=["ram", {param="file"}]}',
+        '{command="mset", args=["ram", {param="file"}]}',
+        parameters=("file",),
+    )
+    original_prepare = memory.prepare
+    original_run = memory.run
+
+    def prepare(operation, instance, filename):
+        if operation == "memeset":
+            assert generated.read_text() == "produced by the first step"
+            assert len(memory.discarded) == 1
+        return original_prepare(operation, instance, filename)
+
+    async def run(request, target, notify):
+        await original_run(request, target, notify)
+        if request[0] == "memget":
+            generated.write_text("produced by the first step")
+
+    memory.prepare = prepare
+    memory.run = run
+    assert not generated.exists()
+    assert (await session.execute(f':macro run example "{generated}"')).ok
+    assert len(memory.discarded) == 2
+
+
+@pytest.mark.parametrize("stage", ["prepare", "run", "close", "discard", "restore"])
+async def test_macro_memory_failure_prevents_following_step(memory_env, stage):
+    session, transport, memory, _ = memory_env
+    session.macros = _macro_registry(
+        '{command="mset", args=["ram", "input.hex"]}',
+        '{command="view", args=["hex"]}',
+    )
+    await session.connect()
+    if stage == "restore":
+        transport.connect_error = RuntimeError("restore failed")
+    elif stage == "discard":
+
+        def discard(request):
+            raise OSError("discard failed")
+
+        memory.discard = discard
+    else:
+        setattr(memory, f"{stage}_error", RuntimeError(f"{stage} failed"))
+    assert not (await asyncio.wait_for(session.execute(":macro run example"), 1)).ok
+    assert session.view == "text" and not session.macro_active
+    if stage == "prepare":
+        assert transport.close_calls == 0 and session.state == "CONNECTED"
+    transport.connect_error = None
+
+
+@pytest.mark.parametrize("action", ["cancel", "disconnect", "shutdown", "caller-cancel"])
+async def test_macro_memory_cancellation_joins_protected_cleanup(memory_env, action):
+    session, transport, memory, _ = memory_env
+    session.macros = _macro_registry(
+        '{command="mset", args=["ram", "input.hex"]}',
+        '{command="view", args=["hex"]}',
+    )
+    await session.connect()
+    memory.run_gate = asyncio.Event()
+    memory.close_gate = asyncio.Event()
+    task = asyncio.create_task(session.execute(":macro run example"))
+    lifecycle = None
+    try:
+        await asyncio.wait_for(memory.run_entered.wait(), 1)
+        if action == "cancel":
+            session.cancel_macro()
+            session.cancel_macro()
+        elif action == "caller-cancel":
+            task.cancel()
+        else:
+            lifecycle = asyncio.create_task(getattr(session, action)())
+        await asyncio.wait_for(memory.close_entered.wait(), 1)
+        assert session.macro_active and session.memory_active and not task.done()
+        assert not (await session.key("x")).ok
+        session.cancel_macro()
+        memory.close_gate.set()
+        if lifecycle is not None:
+            await asyncio.wait_for(lifecycle, 1)
+        if action == "caller-cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        else:
+            assert not (await asyncio.wait_for(task, 1)).ok
+        assert memory.discarded == memory.requests
+        assert not memory.busy and session.view == "text" and not session.macro_active
+        restored = action in {"cancel", "caller-cancel"}
+        assert session.state == ("CONNECTED" if restored else "DISCONNECTED")
+        assert len(transport.targets) == (2 if restored else 1)
+    finally:
+        memory.run_gate.set()
+        memory.close_gate.set()
+        await asyncio.gather(task, *([lifecycle] if lifecycle else []), return_exceptions=True)
+
+
+async def test_macro_refuses_busy_or_unconfirmed_start_and_preserves_pending(memory_env):
+    session, transport, memory, _ = memory_env
+    session.macros = _macro_registry('{command="view", args=["hex"]}')
+    session.buffer = "pending"
+    session.cursor = 2
+    for state, owns, memory_busy, context in [
+        ("CONNECTING", True, False, "TRANSMIT"),
+        ("DISCONNECTED", True, False, "TRANSMIT"),
+        ("DISCONNECTED", False, True, "TRANSMIT"),
+        ("DISCONNECTED", False, False, "SHELL"),
+    ]:
+        session.state, session._owns_transport = state, owns
+        memory.busy, session.context = memory_busy, context
+        assert not (await session.execute(":macro run example")).ok
+    session.state = "DISCONNECTED"
+    session._owns_transport = memory.busy = False
+    session.context = "TRANSMIT"
+    assert (await session.execute(":macro run example")).ok
+    assert session.buffer == "pending" and session.cursor == 2
+    assert not transport.targets
 
 
 class MemoryLogger:

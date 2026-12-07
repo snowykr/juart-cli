@@ -1,5 +1,7 @@
 """Package entry point and non-interactive device discovery commands."""
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import os
@@ -8,8 +10,12 @@ import shutil
 import signal
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from juart import __version__
+
+if TYPE_CHECKING:
+    from juart.macros import MacroRegistry
 
 
 def _index(value: str, minimum: int, maximum: int | None) -> int:
@@ -63,7 +69,7 @@ def seconds(maximum: float):
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         prog="juart",
-        description="JTAG UART terminal: :direct, :buffer, :help, :disconnect, :quit",
+        description="JTAG UART terminal: :direct, :buffer, :macro, :help, :disconnect, :quit",
         epilog=(
             "examples:\n"
             "  juart --list-cables\n"
@@ -79,19 +85,24 @@ def parser() -> argparse.ArgumentParser:
         default="auto",
         help="backend: auto selects macos on macOS and quartus on Windows/Linux (default: auto)",
     )
-    discovery = result.add_mutually_exclusive_group()
-    discovery.add_argument(
+    mode = result.add_mutually_exclusive_group()
+    mode.add_argument(
         "--list-drivers",
         action="store_true",
         help="print each driver and whether it is available, then exit",
     )
-    discovery.add_argument(
+    mode.add_argument(
         "--list-cables", action="store_true", help="print the detected JTAG cables, then exit"
     )
-    discovery.add_argument(
+    mode.add_argument(
         "--copy-examples",
         metavar="DIRECTORY",
         help="copy bundled scripts and FPGA examples to a new directory without Quartus",
+    )
+    mode.add_argument(
+        "--macro-file",
+        metavar="PATH",
+        help="load command macros from TOML without running them; use :macro list/show/run",
     )
     result.add_argument("--cable", help="exact cable identifier reported by --list-cables")
     result.add_argument(
@@ -158,7 +169,13 @@ def resolve_driver(driver: str, system: str | None = None) -> str:
 
 
 def create_session(
-    transport, target, memory, *, concurrent_io: bool, write_timeout: float = WRITE_TIMEOUT
+    transport,
+    target,
+    memory,
+    *,
+    concurrent_io: bool,
+    write_timeout: float = WRITE_TIMEOUT,
+    macros: MacroRegistry | None = None,
 ):
     """Build a session whose logger reports its own failures as session notices."""
     from juart.logging import JsonLogger
@@ -177,11 +194,18 @@ def create_session(
         memory=memory,
         write_timeout=write_timeout,
         concurrent_io=concurrent_io,
+        macros=macros,
     )
     return session
 
 
 async def run(args: argparse.Namespace) -> int:
+    macros = None
+    if args.macro_file is not None:
+        from juart.macros import load_macros
+
+        macros = load_macros(args.macro_file)
+
     if args.copy_examples is not None:
         source = (Path(__file__).resolve().parent / "examples").resolve()
         destination = Path(args.copy_examples).expanduser().resolve()
@@ -247,6 +271,7 @@ async def run(args: argparse.Namespace) -> int:
         ),
         concurrent_io=driver == "macos",
         write_timeout=args.write_timeout,
+        macros=macros,
     )
     return await run_terminal(session, shell=args.shell)
 

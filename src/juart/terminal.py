@@ -161,7 +161,9 @@ class _Terminal:
         logging = "on" if logger is not None and logger.active else "off"
         pending = len(session.buffer)
         sending = ""
-        if session.memory_active:
+        if session.macro_active:
+            sending = " [macro busy; Ctrl+C cancels; input discarded]"
+        elif session.memory_active:
             sending = " [memory busy; Ctrl+C cancels; input discarded]"
         elif session.sending:
             sending = f" [sending {session.send_accepted}/{session.send_requested}]"
@@ -230,15 +232,23 @@ class _Terminal:
     def changed(self) -> None:
         if self.session.view != "text" or self.session.state != "CONNECTED":
             self.flush_rx()
-        if self.session.memory_active:
+        if self.session.macro_active or self.session.memory_active:
             # Input already queued with the command must not become UART data later.
+            cancel = False
             while not self.input_queue.empty():
                 operation, value = self.input_queue.get_nowait()
-                if operation == "key" and value == "ctrl-c":
-                    self.session.cancel_memory()
+                cancel = cancel or (operation == "key" and value == "ctrl-c")
+            # Cancellation can notify another change; drain first to avoid reentry.
+            if cancel:
+                self.enqueue("key", "ctrl-c")
         self.app.invalidate()
 
     def enqueue(self, operation: str, value: str) -> None:
+        if self.session.macro_active:
+            # The dispatcher may be awaiting :macro run; cancellation cannot queue.
+            if operation == "key" and value == "ctrl-c":
+                self.session.cancel_macro()
+            return
         if self.session.memory_active:
             if operation == "key" and value == "ctrl-c":
                 self.session.cancel_memory()
@@ -455,6 +465,13 @@ class _Terminal:
             # Only `:!` needs a shell; it reports the problem when it is used.
             pass
         self.notify("Type : to enter a command - :h shows help, :q quits.")
+        if self.session.macros.names:
+            self.notify(
+                f"Loaded {len(self.session.macros.names)} macro(s). "
+                "Use :macro list, :macro show NAME or :macro run NAME [ARG ...]."
+            )
+        else:
+            self.notify("Load command macros with --macro-file PATH; :macro list shows them.")
         if self.auto_connect:
             self.input_queue.put_nowait(("connect", ""))
         self.tasks = [

@@ -85,7 +85,7 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 | `:s` / `:status` | Show the connection state, mode, pending bytes, view, log, shell and last error. |
 | `:i` / `:info` | Show the driver, cable, device, instance, state and driver details, one `key: value` per line. |
 | `:h` / `:help` | Show the command and key summary. |
-| `:q` / `:quit` | Disconnect and exit. `Ctrl+C` does the same; during a memory command it cancels that command. |
+| `:q` / `:quit` | Disconnect and exit. `Ctrl+C` does the same except during a memory command or macro, when it requests cancellation. |
 | `:direct` | Send each key at once (the start-up mode). `Enter` sends `0x0D`, `Tab` `0x09`, `Backspace` `0x08` and `Ctrl+D` `0x04`. |
 | `:buffer` | Edit a line of up to 4096 bytes. `Enter` sends exactly those bytes, with no CR or LF added. |
 | `:hex <pairs>` | Send 1–4096 bytes given as two-digit hex pairs, for example `:hex 61 62 0d`. |
@@ -93,6 +93,7 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 | `:mset <instance> <file>` / `:memset` | Write a `.mif` or `.hex` file into a memory instance. `:memeset` is also accepted. |
 | `:mget <instance> <file>` / `:memget` | Read a memory instance into a new `.mif` or `.hex` file. |
 | `:log start <path>`, `:log stop` | Record the session in a new JSONL file; stop the recording. |
+| `:macro list`, `:macro show <name>`, `:macro run <name> [arg ...]` | List loaded macros, show a definition, or run it with arguments. |
 | `:! [command]` | Run a shell command, or open a shell, while disconnected. |
 | `::` | Send a literal `:` (in `buffer` mode, insert it). |
 
@@ -104,6 +105,12 @@ Press `:` to open the command line. `Tab` completes a command name, `Up` and `Do
 ```
 
 `DMEM` is the 256-word, 32-bit memory instance of the bundled `echo_memory` design. `:mget` reads the instance into a new file and refuses an existing one; `:mset` writes a file into the instance. `juart` releases the JTAG UART for the transfer and reconnects afterwards. Windows and Linux run the transfer with Quartus `quartus_stp`; the macOS driver runs it itself. Memory commands use the session's cable, and the FPGA must be the only device in that cable's chain; a session without a selected cable needs exactly one cable attached. One transfer may take up to 120 seconds, or the time set with `--memory-timeout`. Section 5.4 of the [user guide](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) covers file rules and limits.
+
+## Command Macros
+
+Named macros run parameterized sequences of existing commands, including `:mset` and `:mget`, one step at a time. Select a TOML file explicitly with `juart --macro-file macros.toml`; it loads once before connection, with no automatic discovery, reload or execution. Steps use literal arguments or whole-argument parameter references, not shell commands or arbitrary UART text.
+
+Execution stops on failure. `Ctrl+C` requests cooperative cancellation: the current action may finish, but no next step starts. Completed effects are not rolled back. See [user guide §5.5](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md#55-command-macros) for the schema and an example.
 
 ## Shell Handoff and Logging
 
@@ -148,6 +155,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--quartus-root QUARTUS_ROOT` | Quartus installation directory on Windows and Linux; overrides `QUARTUS_ROOTDIR`. Without either, `juart` finds the installation through `jtagconfig` or `quartus_stp` on `PATH`. |
 | `--shell SHELL` | Shell for `:!`. The default is `COMSPEC` on Windows and `SHELL` elsewhere. Windows takes `cmd`, PowerShell or a POSIX shell; macOS and Linux take any shell. |
 | `--hdl-dir HDL_DIR` | Directory with your own `memset.tcl` and `memget.tcl`. The default is the bundled scripts. |
+| `--macro-file PATH` | Load command macros from this TOML file once before connection; runs no macro automatically. |
 | `--connect-timeout SECONDS` | Time limit for a connect and for `--list-cables`, 0.1–60. The default is 3. |
 | `--write-timeout SECONDS` | Time a send may wait for the JTAG UART to accept data before it fails and the UART disconnects, 0.1–60. The default is 2. |
 | `--memory-timeout SECONDS` | Time limit for one `:mset` or `:mget` run, 0.1–3600. The default is 120. |

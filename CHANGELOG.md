@@ -7,6 +7,10 @@ for prereleases). Release dates are the UTC date of publication.
 
 ## [Unreleased]
 
+### Added
+
+- `--macro-file` loads explicitly selected TOML command macros; `:macro list`, `:macro show`, and `:macro run` inspect and execute parameterized sequences with existing memory safety, delivery-aware sends, and cooperative cancellation. (#49)
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

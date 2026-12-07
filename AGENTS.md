@@ -22,6 +22,7 @@
 ## Branches, CI and releases
 
 - Work on a branch named `feat/…`, `fix/…`, `refactor/…`, `docs/…`, `ci/…`, `chore/…` or `release/X.Y.Z`, and open the pull request against `main`. `main` changes only through pull requests, and they are squash-merged.
+- Merge after the required CI checks pass and parang reports an APPROVED verdict for the current head. Administrator bypass is permitted when repository rules block the merge. Fix non-blocking review findings or track them in follow-up issues; a finding-free review is not required. Never bypass failing required checks.
 - `.github/workflows/ci.yml` runs `Pytest (<os>, Python <version>)`, `build` (actionlint, Ruff, version validation, wheel and sdist, Twine) and `install (<os>)` (pip and uv installs of the built packages). Actions are pinned by commit SHA and uv by version.
 - `.github/rulesets/main.json` lists CI job names as required status checks. Rename a job or change a matrix entry only together with the ruleset.
 - `ci.yml` is also called by `release.yml` ("Prepare release") and `publish.yml` ("Publish release"). A change to CI changes what gates a release.

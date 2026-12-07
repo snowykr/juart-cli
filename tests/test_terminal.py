@@ -3,7 +3,7 @@
 import asyncio
 import re
 import signal
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 import pytest
 from prompt_toolkit.application import get_app
@@ -12,7 +12,9 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from juart import terminal
+from juart.commands import CommandResult
 from juart.logging import JsonLogger
+from juart.macros import MacroDefinition, MacroRegistry, MacroStep
 from juart.session import Session
 from juart.terminal import RxLines, _Terminal, render_rx, run_terminal
 
@@ -82,9 +84,9 @@ async def eventually(condition, timeout=3):
 
 
 @asynccontextmanager
-async def running(*, auto_connect=False, transport=None):
-    transport = transport or MemoryTransport()
-    session = Session(transport, write_timeout=0.2)
+async def running(*, auto_connect=False, transport=None, session=None):
+    transport = transport or (session.transport if session is not None else MemoryTransport())
+    session = session or Session(transport, write_timeout=0.2)
     output = RecordingOutput()
     with create_pipe_input() as pipe:
         ui = _Terminal(session, shell=None, input=pipe, output=output, auto_connect=auto_connect)
@@ -108,6 +110,221 @@ async def running(*, auto_connect=False, transport=None):
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+
+class GatedMacroSession(Session):
+    """Keep command dispatch blocked through separately gated cancellation cleanup."""
+
+    def __init__(self, transport):
+        super().__init__(
+            transport,
+            macros=MacroRegistry((MacroDefinition("gated", (), (MacroStep("info", ()),)),)),
+        )
+        self.busy = False
+        self.started = asyncio.Event()
+        self.cancel_requested = asyncio.Event()
+        self.cleanup_started = asyncio.Event()
+        self.cleanup_release = asyncio.Event()
+        self.cleanup_finished = asyncio.Event()
+        self.cancel_calls = 0
+        self.input_calls = []
+        self.shutdown_started = asyncio.Event()
+
+    @property
+    def macro_active(self):
+        return self.busy
+
+    def cancel_macro(self):
+        if self.busy:
+            self.cancel_calls += 1
+            self.cancel_requested.set()
+            self._changed()
+
+    async def key(self, name):
+        self.input_calls.append(("key", name))
+        return await super().key(name)
+
+    async def paste(self, text):
+        self.input_calls.append(("paste", text))
+        return await super().paste(text)
+
+    async def execute(self, line):
+        if line.lstrip(":") != "macro run gated":
+            return await super().execute(line)
+        self.busy = True
+        self.started.set()
+        self._changed()
+        try:
+            await self.cancel_requested.wait()
+        finally:
+            self.cleanup_started.set()
+            await self.cleanup_release.wait()
+            self.busy = False
+            self.cleanup_finished.set()
+            self._changed()
+        return CommandResult()
+
+    async def shutdown(self):
+        self.shutdown_started.set()
+        if self.started.is_set():
+            assert self.cleanup_finished.is_set()
+        await super().shutdown()
+
+
+@asynccontextmanager
+async def running_macro(session, *, auto_connect=False):
+    async with running(session=session, auto_connect=auto_connect) as state:
+        try:
+            yield state
+        finally:
+            session.cleanup_release.set()
+
+
+@pytest.mark.parametrize("interrupt", ["key", "signal"])
+async def test_macro_cancellation_bypasses_blocked_dispatch_and_discards_input(
+    monkeypatch, interrupt
+):
+    session = GatedMacroSession(MemoryTransport())
+    shell_calls = []
+
+    async def unexpected_shell(*args):
+        shell_calls.append(args)
+        pytest.fail("macro input invoked a shell")
+
+    monkeypatch.setattr(terminal, "run_shell", unexpected_shell)
+    try:
+        async with running_macro(session, auto_connect=True) as (ui, pipe, transport, _):
+            pipe.send_text(":buffer\rabc\x1b[D")
+            await eventually(lambda: session.buffer == "abc" and session.cursor == 2)
+            # A single terminal read queues these bytes before :macro run begins.
+            pipe.send_text(":macro run gated\rQUEUED\x1b[200~queued paste\x1b[201~")
+            await asyncio.wait_for(session.started.wait(), 2)
+            calls = list(session.input_calls)
+            assert ui.input_queue.empty()
+            assert "[macro busy; Ctrl+C cancels; input discarded]" in ui.status()
+            pipe.send_text("NEW:! forbidden\r\x04\x1b[200~new paste\x1b[201~")
+            # Probe queue draining independently of the terminal parser's batching.
+            ui.input_queue.put_nowait(("key", "queued"))
+            ui.input_queue.put_nowait(("paste", "queued paste"))
+            ui.changed()
+            assert ui.input_queue.empty()
+            if interrupt == "key":
+                pipe.send_text("\x03")
+            else:
+                ui.app.key_processor.send_sigint()
+            await asyncio.wait_for(session.cleanup_started.wait(), 2)
+            assert session.cancel_calls == 1
+            assert not ui.tasks[0].done()
+            assert not ui.app.is_done
+            # Repeated cancellation and paste during cleanup must not quit or leak.
+            pipe.send_text("\x03\x03\x1b[200~late paste\x1b[201~")
+            await eventually(lambda: session.cancel_calls == 3)
+            assert session.input_calls == calls
+            assert (session.mode, session.buffer, session.cursor) == ("buffer", "abc", 2)
+            assert transport.written == b"" and not session.closed
+            session.cleanup_release.set()
+            await eventually(lambda: not session.macro_active)
+            assert "macro busy" not in ui.status()
+            assert not ui.tasks[0].done() and not ui.app.is_done
+            pipe.send_text("X")
+            await eventually(lambda: session.buffer == "abXc")
+            assert transport.written == b"" and shell_calls == []
+    finally:
+        session.cleanup_release.set()
+
+
+@pytest.mark.parametrize("interrupts", [1, 1500])
+async def test_macro_queued_ctrl_c_cancels_without_entering_session_key(interrupts):
+    session = GatedMacroSession(MemoryTransport())
+    try:
+        async with running_macro(session) as (ui, pipe, _, _):
+            for key in ":macro run gated":
+                ui.enqueue("key", key)
+            ui.enqueue("key", "enter")
+            for _ in range(interrupts):
+                ui.enqueue("key", "ctrl-c")
+            ui.enqueue("paste", "discarded")
+            await asyncio.wait_for(session.cleanup_started.wait(), 2)
+            assert session.cancel_calls == 1
+            assert ("key", "ctrl-c") not in session.input_calls
+            assert ui.input_queue.empty()
+            assert not ui.tasks[0].done() and not ui.app.is_done
+            session.cleanup_release.set()
+            await eventually(lambda: not session.macro_active)
+    finally:
+        session.cleanup_release.set()
+
+
+@pytest.mark.parametrize("exit_method", ["eof", "application", "cancel"])
+async def test_terminal_shutdown_joins_macro_cleanup_and_restores_terminal(
+    monkeypatch, exit_method
+):
+    transport = MemoryTransport()
+    session = GatedMacroSession(transport)
+    previous = (session.notify, session.on_rx, session.on_change)
+    raw = False
+    with create_pipe_input() as pipe:
+        original_raw_mode = pipe.raw_mode
+
+        @contextmanager
+        def raw_mode():
+            nonlocal raw
+            with original_raw_mode():
+                raw = True
+                try:
+                    yield
+                finally:
+                    raw = False
+
+        monkeypatch.setattr(pipe, "raw_mode", raw_mode)
+        ui = _Terminal(session, shell=None, input=pipe, output=RecordingOutput(), auto_connect=True)
+        task = asyncio.create_task(ui.run())
+        try:
+            await eventually(lambda: session.state == "CONNECTED")
+            pipe.send_text(":buffer\rretained:macro run gated\r")
+            await asyncio.wait_for(session.started.wait(), 2)
+            assert raw and session.buffer == "retained"
+            if exit_method == "eof":
+                pipe.close()
+            elif exit_method == "application":
+                ui.app.exit(result=0)
+            else:
+                task.cancel()
+            await asyncio.wait_for(session.cleanup_started.wait(), 2)
+            assert session.closed and session.macro_active
+            assert not task.done() and not session.shutdown_started.is_set()
+            assert not raw and not ui.app._running_in_terminal
+            assert transport.close_calls == 0
+            session.cleanup_release.set()
+            if exit_method == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+            else:
+                assert await asyncio.wait_for(task, 3) == 0
+            assert session.cleanup_finished.is_set() and session.shutdown_started.is_set()
+            assert session.closed and not session.macro_active
+            assert transport.close_calls == 1 and not transport.connected
+            assert not raw and all(worker.done() for worker in ui.tasks)
+            assert (session.notify, session.on_rx, session.on_change) == previous
+        finally:
+            session.cleanup_release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.shutdown()
+
+
+async def test_macro_startup_discoverability_does_not_execute_and_help_lists_commands():
+    session = GatedMacroSession(MemoryTransport())
+    async with running_macro(session) as (ui, pipe, transport, output):
+        await eventually(lambda: "Loaded 1 macro(s)." in output.text)
+        assert ":macro list, :macro show NAME or :macro run NAME [ARG ...]." in output.text
+        assert not session.started.is_set() and not session.macro_active
+        assert transport.written == b""
+        output.parts.clear()
+        pipe.send_text(":h\r")
+        await eventually(lambda: ":macro list" in output.text and ":macro show" in output.text)
+        assert ":macro run" in output.text
 
 
 class GatedMemoryTool:
@@ -962,6 +1179,7 @@ async def test_first_screen_shows_a_command_hint_and_the_connected_target():
         connected = "[juart] Connected: cable bench, device 1, instance 0."
         await eventually(lambda: connected in output.text)
         assert output.text.count(hint) == 1
+        assert "Load command macros with --macro-file PATH; :macro list shows them." in output.text
         assert output.text.index(hint) < output.text.index(connected)
         pipe.send_text(":nope\r")
         await eventually(lambda: "[juart] Unknown command: nope." in output.text)
