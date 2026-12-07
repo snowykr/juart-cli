@@ -7,6 +7,10 @@ for prereleases). Release dates are the UTC date of publication.
 
 ## [Unreleased]
 
+### Fixed
+
+- The macOS driver returns accepted write prefixes so a slow, progressing send receives a fresh timeout for its remaining bytes instead of timing out on the whole block. (#47)
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

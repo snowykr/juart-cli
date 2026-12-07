@@ -149,10 +149,12 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--shell SHELL` | `:!` で使うシェル。既定は Windows では `COMSPEC`、それ以外では `SHELL` です。Windows では `cmd`、PowerShell、POSIX シェルを、macOS と Linux では任意のシェルを指定できます。 |
 | `--hdl-dir HDL_DIR` | 自作の `memset.tcl` と `memget.tcl` を置いたディレクトリ。既定は同梱のスクリプトです。 |
 | `--connect-timeout SECONDS` | 接続と `--list-cables` の制限時間。0.1〜60。既定は 3 です。 |
-| `--write-timeout SECONDS` | 送信が、JTAG UART によるデータの受け付けを待つ時間。これを過ぎると送信は失敗し、UART は切断されます。0.1〜60。既定は 2 です。 |
+| `--write-timeout SECONDS` | ブロック全体ではなく、書き込み要求ごとの制限時間。0.1〜60。既定は 2 です。期限を過ぎると送信は失敗し、UART は切断されます。 |
 | `--memory-timeout SECONDS` | `:mset` または `:mget` 1 回の制限時間。0.1〜3600。既定は 120 です。 |
 | `--copy-examples DIRECTORY` | 同梱のスクリプトと FPGA ソースを新しいディレクトリにコピーして終了します。 |
 | `--version`, `--help` | バージョンまたはオプション一覧を表示して終了します。 |
+
+セッションは最大 256 バイトずつ書き込みを要求します。macOS では、先頭から 1 バイト以上が受け付けられた時点で書き込みが戻り、セッションは残りの部分だけを新しい制限時間で再試行します。制限時間は受け付けの進捗が返ったときにリセットされ、受け付けが 0 バイトの場合や受信だけでは更新されません。Quartus は受け付けとフラッシュの後に戻るため、完了とする時点が異なります。
 
 ## ドキュメント
 
