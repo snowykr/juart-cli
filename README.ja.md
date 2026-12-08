@@ -64,7 +64,7 @@ juart
 
 Windows と Linux では、`juart` は `PATH` 上の `jtagconfig` または `quartus_stp` から Quartus を見つけます。`QUARTUS_ROOTDIR` や `--quartus-root` でインストール先を直接指定することもでき、その場合は指定が優先されます。
 
-`--list-cables` はケーブルの識別子を 1 行に 1 つずつ表示します。`juart` は起動すると、まず `[juart] Type : to enter a command - :h shows help, :q quits.` と表示します。ケーブル、FPGA、JTAG UART がそれぞれ 1 つだけならすぐに接続し、`[juart] Connected: cable <cable>, device 1, instance 0.` と表示して、ステータス行が `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]` になります。複数ある場合は、見つかったケーブルや JTAG UART の一覧が表示されるので、`--cable`、`--device`、`--instance` でターゲットを指定します。
+`--list-cables` はケーブルの識別子を 1 行に 1 つずつ表示します。`juart` は起動すると、`[juart] Type : to enter a command - :h shows help, :q quits.` と `[juart] Load command macros with --macro-file PATH; :macro list shows them.`（`--macro-file` を指定した場合は読み込んだマクロ数）を表示します。ケーブル、FPGA、JTAG UART がそれぞれ 1 つだけならすぐに接続し、`[juart] Connected: cable <cable>, device 1, instance 0.` と表示して、ステータス行が `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]` になります。複数ある場合は、見つかったケーブルや JTAG UART の一覧が表示されるので、`--cable`、`--device`、`--instance` でターゲットを指定します。
 
 | 入力 | 結果 |
 | --- | --- |
@@ -75,19 +75,19 @@ Windows と Linux では、`juart` は `PATH` 上の `jtagconfig` または `qua
 
 ## コマンド
 
-`:` を押すとコマンド行が開きます。`Tab` でコマンド名を補完し、`Up` と `Down` で以前のコマンドを呼び出し、`Esc` で取り消します。
+`:` を押すとコマンド行が開きます。`Tab` でコマンド名、`:view` と `:log` の引数、`:macro` のサブコマンドとマクロ名を補完し、`Up` と `Down` で以前のコマンドを呼び出し、`Esc` で取り消します。
 
-コマンドの入力と貼り付けでは、表示可能な Unicode 文字を正規化せずに受け付けるため、マクロやパスの引数に日本語・韓国語を使えます。貼り付け内のタブは受け付けますが、CR/LF とその他の制御文字は拒否します。Unicode 対応はコマンドのみです。UART の `direct`・`buffer` モードのテキスト入力は引き続き ASCII に限られ、`:hex` は明示したバイトを送信します。
+コマンドの入力と貼り付けは、非 ASCII のファイル名やマクロ引数を含む印字可能な Unicode を正規化せずに受け付け、貼り付けた Tab も許可します。CR、LF とその他の制御文字は拒否します。`direct` と `buffer` モードの UART テキスト入力は印字可能な ASCII と Tab を受け付け、`:hex` は任意のバイト値を送信します。
 
 | コマンド | 動作 |
 | --- | --- |
 | `:c` / `:connect` | 選択した JTAG UART に接続します。 |
 | `:d` / `:disconnect` | JTAG UART を解放します。`juart` は開いたままで、未送信の入力も残ります。 |
 | `:r` / `:reconnect` | 切断してから接続し直します。 |
-| `:s` / `:status` | 接続状態、モード、未送信バイト数、表示形式、ログ、シェル、直近のエラーを表示します。 |
+| `:s` / `:status` | 接続状態、モード、入力コンテキスト、未送信バイト数、進行状況、表示形式、ログ、シェル、直近のエラーを表示します。 |
 | `:i` / `:info` | ドライバ、ケーブル、デバイス、インスタンス、状態、ドライバの詳細を、1 行に `key: value` を 1 つずつ表示します。 |
 | `:h` / `:help` | コマンドとキー操作の一覧を表示します。 |
-| `:q` / `:quit` | 切断して終了します。`Ctrl+C` も同じ動作ですが、メモリコマンドやマクロの実行中はキャンセルを要求します。 |
+| `:q` / `:quit` | 切断して終了します。`Ctrl+C` も同じ動作ですが、メモリコマンドやマクロの実行中は中止を要求します。 |
 | `:direct` | キーを押すたびにすぐ送信します（起動時のモード）。`Enter` は `0x0D`、`Tab` は `0x09`、`Backspace` は `0x08`、`Ctrl+D` は `0x04` を送ります。 |
 | `:buffer` | 最大 4096 バイトの 1 行を編集します。`Enter` は編集したバイトだけを送り、CR や LF は付けません。 |
 | `:hex <pairs>` | 2 桁の 16 進数で書いた 1〜4096 バイトを送信します。例: `:hex 61 62 0d` |
@@ -95,7 +95,7 @@ Windows と Linux では、`juart` は `PATH` 上の `jtagconfig` または `qua
 | `:mset <instance> <file>` / `:memset` | `.mif` または `.hex` ファイルをメモリインスタンスに書き込みます。`:memeset` も使えます。 |
 | `:mget <instance> <file>` / `:memget` | メモリインスタンスを新しい `.mif` または `.hex` ファイルに読み出します。 |
 | `:log start <path>`, `:log stop` | セッションを新しい JSONL ファイルに記録します。`:log stop` で記録を止めます。 |
-| `:macro list`, `:macro show <name>`, `:macro run <name> [arg ...]` | 読み込んだマクロの一覧、定義の表示、引数を渡した実行を行います。 |
+| `:macro list`, `:macro show <name>`, `:macro run <name> [arg ...]` | 読み込んだマクロの一覧や定義を表示し、または引数を渡して実行します。 |
 | `:! [command]` | 切断中にシェルコマンドを実行するか、シェルを開きます。 |
 | `::` | `:` そのものを送信します（`buffer` モードでは挿入します）。 |
 
@@ -110,11 +110,11 @@ Windows と Linux では、`juart` は `PATH` 上の `jtagconfig` または `qua
 
 ## コマンドマクロ
 
-マクロと Unicode コマンド入力にはバージョン 0.4.0 以降が必要です。0.4.0 の公開前は、前述の開発版の手順でリポジトリからインストールしてください。
+コマンドマクロと Unicode コマンド入力は、バージョン 0.4.0 以降に入っています。
 
-名前付きマクロは、`:mset` や `:mget` を含む既存コマンドを、パラメータを渡して 1 ステップずつ順に実行します。`juart --macro-file macros.toml` で TOML ファイルを明示的に選びます。接続前に 1 回だけ読み込み、自動検出、再読み込み、自動実行はしません。ステップの引数は文字列リテラルか引数全体を置き換えるパラメータ参照で、シェルコマンドや任意の UART テキストは使えません。
+名前付きマクロは、`:hex`、`:mset`、`:mget` を含む既存コマンドを、パラメータを渡して 1 ステップずつ順に実行します。`juart --macro-file macros.toml` で TOML ファイルを指定すると、`juart` は接続前に 1 回だけ読み込んで検証し、`:macro run` が呼ばれたときだけマクロを実行します。ステップの引数は文字列リテラルか引数全体を置き換えるパラメータ参照で、`:!`、`:quit`、入れ子の `:macro` ステップは使えません。
 
-失敗すると実行を止めます。`Ctrl+C` は協調的なキャンセルを要求します。実行中の処理が完了することはありますが、次のステップは開始しません。完了済みの処理の影響は元に戻りません。形式と例は[ユーザーガイド 5.5 節](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md#55-コマンドマクロ)にあります。
+失敗したステップがあるとマクロはそこで止まり、完了済みのステップの効果はそのまま残ります。実行中のマクロは `Ctrl+C` で中止できます。実行中のメモリ転送は中止され、それ以外の実行中のステップは現在の処理を完了し、次のステップは開始しません。TOML のスキーマと例は[ユーザーガイド](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.ja.md)の 5.5 節にあります。
 
 ## シェル連携とログ
 
@@ -159,14 +159,14 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--quartus-root QUARTUS_ROOT` | Windows と Linux での Quartus のインストール先。`QUARTUS_ROOTDIR` より優先されます。どちらも指定がなければ、`PATH` 上の `jtagconfig` または `quartus_stp` からインストール先を見つけます。 |
 | `--shell SHELL` | `:!` で使うシェル。既定は Windows では `COMSPEC`、それ以外では `SHELL` です。Windows では `cmd`、PowerShell、POSIX シェルを、macOS と Linux では任意のシェルを指定できます。 |
 | `--hdl-dir HDL_DIR` | 自作の `memset.tcl` と `memget.tcl` を置いたディレクトリ。既定は同梱のスクリプトです。 |
-| `--macro-file PATH` | この TOML ファイルから接続前に 1 回だけコマンドマクロを読み込みます。マクロは自動実行しません。 |
+| `--macro-file PATH` | 接続前にこの TOML ファイルからコマンドマクロを 1 回読み込みます。`--list-cables`、`--list-drivers`、`--copy-examples` とは併用できません。 |
 | `--connect-timeout SECONDS` | 接続と `--list-cables` の制限時間。0.1〜60。既定は 3 です。 |
-| `--write-timeout SECONDS` | ブロック全体ではなく、書き込み要求ごとの制限時間。0.1〜60。既定は 2 です。期限を過ぎると送信は失敗し、UART は切断されます。 |
+| `--write-timeout SECONDS` | 送信時に JTAG UART がデータを受け付けるのを待つ制限時間。0.1〜60。既定は 2 です。制限時間に達すると送信は止まり、UART は切断されます。 |
 | `--memory-timeout SECONDS` | `:mset` または `:mget` 1 回の制限時間。0.1〜3600。既定は 120 です。 |
 | `--copy-examples DIRECTORY` | 同梱のスクリプトと FPGA ソースを新しいディレクトリにコピーして終了します。 |
 | `--version`, `--help` | バージョンまたはオプション一覧を表示して終了します。 |
 
-セッションは最大 256 バイトずつ書き込みを要求します。macOS では、先頭から 1 バイト以上が受け付けられた時点で書き込みが戻り、セッションは残りの部分だけを新しい制限時間で再試行します。制限時間は受け付けの進捗が返ったときにリセットされ、受け付けが 0 バイトの場合や受信だけでは更新されません。Quartus は受け付けとフラッシュの後に戻るため、完了とする時点が異なります。
+`juart` は、ドライバへの 1 回の書き込みで最大 256 バイトを送ります。JTAG UART が 1 バイト以上を受け付けるたびに、`juart` は残りのバイトに対して `--write-timeout` を計り直します。受け付けが 0 バイトのときや、受信データだけでは制限時間は変わりません。macOS では 1 バイト以上が受け付けられるとすぐに書き込みが戻り、`quartus` ドライバは受け付けたバイトをフラッシュしてから戻ります。
 
 ## ドキュメント
 

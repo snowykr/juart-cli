@@ -10,6 +10,7 @@ for prereleases). Release dates are the UTC date of publication.
 ### Changed
 
 - The connection guides explain when to reload an FPGA design after USB power loss and how to retry JTAG UART discovery. (#55)
+- The READMEs, user guides and repository guidelines describe the 0.4.0 startup notices, status badges, command completion, log error codes, memory limits and macro rules across English, Japanese and Korean.
 
 ## [0.4.0] - 2026-12-07
 

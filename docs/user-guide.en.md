@@ -49,7 +49,7 @@ To run from a source checkout instead, see §8.1.
 
 **Windows and Linux** run the scripts with `quartus_stp` from the Quartus installation that `juart` uses (§2.1).
 
-**macOS** runs the scripts inside `juart`, with the Tcl interpreter that Python provides through tkinter. A uv-managed Python includes Tcl; Homebrew Python gains it from the matching `python-tk` formula. The command below checks the `python3` on `PATH`; `juart` checks its own Python each time a memory command starts.
+**macOS** runs the scripts inside `juart`, with the Tcl interpreter that Python provides through tkinter. A uv-managed Python includes Tcl; Homebrew Python gains it from the matching `python-tk` formula. The command below checks the `python3` on `PATH`; `juart` checks its own Python when the first memory command of a session starts.
 
 ```bash
 python3 -c "import tkinter; tkinter.Tcl()"
@@ -187,7 +187,7 @@ juart --cable "USB-Blaster [USB-0]" --device 1 --instance 0
 - `--device`: the position of the FPGA in the JTAG chain, starting at 1. The default is the only device with a JTAG UART.
 - `--instance`: the JTAG UART instance number, 0–255. The default is the only instance.
 
-A value outside these ranges, such as `--device 0` or `--instance 256`, is a usage error: `juart` prints the reason and exits with status 2. On Windows and Linux, a failure that `jtagconfig` reports for another cable leaves the connection to the cable named with `--cable` unaffected.
+A value outside these ranges, such as `--device 0` or `--instance 256`, or combining any two of `--list-drivers`, `--list-cables`, `--copy-examples` and `--macro-file`, is a usage error: `juart` prints the reason and exits with status 2. Starting an interactive session when standard input or output is not a terminal also exits with status 2. On Windows and Linux, a failure that `jtagconfig` reports for another cable leaves the connection to the cable named with `--cable` unaffected.
 
 On macOS a cable identifier has the form `usbblaster:<pid>:<bus>:<address>:<serial>`: the USB product ID as four hex digits, the USB bus and address in decimal, and the serial number as the hex of its UTF-8 bytes, or `-` when the cable reports none. Replugging a cable can change its bus and address, so copy the identifier from a fresh `--list-cables`. An identifier that matches no current cable gives `Cable <identifier> is not connected; run --list-cables and select a current ID.`
 
@@ -205,7 +205,7 @@ jtagconfig --debug
 
 ### 2.3 Startup and Worker Processes
 
-- **First lines**: `juart` prints `Type : to enter a command - :h shows help, :q quits.` and connects. A successful connect prints `Connected: cable <cable>, device <device>, instance <instance>.` with the target it selected.
+- **First lines**: `juart` prints `Type : to enter a command - :h shows help, :q quits.`, then `Load command macros with --macro-file PATH; :macro list shows them.` (or `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].` when `--macro-file` loaded macros), and connects. A successful connect prints `Connected: cable <cable>, device <device>, instance <instance>.` with the target it selected.
 - **No board at start**: `juart` prints `Connection failed: ...` with the cause and stays open in the `disconnected` state. Fix the cause and connect with `:c`.
 - **Worker processes**: each driver loads its native libraries in a separate worker process, and the terminal process loads none. The UART workers run in a session of their own (on Windows, a process group of their own), so `Ctrl+C` and, on macOS and Linux, a closed terminal window reach `juart` and not the worker; `juart` then releases the JTAG UART in order. The memory tools and `jtagconfig` run in the terminal's process group, so those signals reach them, and any process a memory script started, together with `juart`.
 - **One session at a time**: one `juart` process per OS account holds the hardware, from cable discovery until its worker has exited. A second session reports that the hardware is in use; `:d` and `:q` work in that second session as usual.
@@ -220,7 +220,7 @@ jtagconfig --debug
 | Option | What it limits | Range in seconds | Default | When the limit is reached |
 | --- | --- | --- | --- | --- |
 | `--connect-timeout SECONDS` | One connect: cable discovery, driver start and opening the JTAG UART together. Also `--list-cables`. | 0.1–60 | 3 | `juart` prints `Connection failed: ...` with a message that names the timeout, and stays open in the `disconnected` state. |
-| `--write-timeout SECONDS` | The time one write by the driver may take. The `juart` session sends at most 256 bytes per driver request. A `macos` write returns after the first exchange that accepts one or more leading bytes. When a write returns with accepted bytes, the session sends only the unaccepted suffix in a fresh request and restarts the deadline. The deadline continues when no TX bytes are accepted, including RX-only exchanges. A `quartus` write still returns only after the JTAG UART has accepted part or all of the request and the subsequent flush has finished. | 0.1–60 | 2 | `juart` prints a `Send stopped: ...` line (§6.1) and `Transport failed: ...`, and the UART disconnects. |
+| `--write-timeout SECONDS` | The time a send may wait for the JTAG UART to accept data. `juart` submits at most 256 bytes per driver write. A `macos` write returns after the first USB exchange that accepts one or more leading bytes. Whenever a write returns with accepted bytes, `juart` submits the remaining bytes in a fresh write and restarts the deadline. The deadline continues while zero bytes are accepted, including exchanges that only receive data. A `quartus` write returns after the JTAG UART accepts part or all of the write and the subsequent flush finishes (or immediately when zero bytes are accepted). | 0.1–60 | 2 | `juart` prints a `Send stopped: ...` line (§6.1) and `Transport failed: ...`, and the UART disconnects. |
 | `--memory-timeout SECONDS` | One `:mset` or `:mget` run. | 0.1–3600 | 120 | The transfer stops and `juart` prints `Memory command failed: Quartus memory operation timed out.` on Windows and Linux, or `Memory command failed: Memory tool operation timed out.` on macOS. |
 
 The ranges are the same for both drivers. A value outside its range, or one that is not a number, is a usage error with exit status 2.
@@ -231,7 +231,7 @@ The ranges are the same for both drivers. A value outside its range, or one that
 
 `:!` uses the shell given with `--shell`, or `COMSPEC` on Windows and `SHELL` elsewhere. `juart` passes a command to `cmd`, `powershell`, `pwsh`, `sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh` and `tcsh` with that shell's own command option. On macOS and Linux any other shell works too: `:!` alone opens that shell, and `:! <command>` runs the command through `/bin/sh -c`. On Windows the shell is `cmd`, PowerShell or one of the POSIX shells above.
 
-`juart` looks for the shell when `:!` is first used. A missing or unusable shell gives `Shell unavailable: ...`, and the message names `--shell` as the way to select another.
+`juart` resolves the shell at startup so `:status` and `:help` can show it, and reports a missing or unusable shell when `:!` is used: it prints `Shell unavailable: ...` and names `--shell` as the way to select another.
 
 ### 3.1 Native Windows (PowerShell, CMD, Git Bash)
 
@@ -285,7 +285,7 @@ Choose one of two setups:
 
 ### 4.1 Status Line
 
-The status line sits above the input line and shows the live session state. Received data scrolls above it as `[RX]` lines, and messages from `juart` as `[juart]` lines.
+The status line sits above the input line (`TX>` in transmit context, `:` in command context) and shows the live session state. Received data scrolls above it as `[RX]` lines, and messages from `juart` as `[juart]` lines.
 
 In the text view, `juart` prints received data line by line, however the bytes arrive: CR, LF and CRLF each end one line. Text without a line end, such as a prompt, appears after 0.1 seconds without new data, when it reaches 4096 bytes, before any `[juart]` message, and when the view or the connection state changes. The hex view prints one row of byte pairs for each read.
 
@@ -299,20 +299,20 @@ In the text view, `juart` prints received data line by line, however the bytes a
 | Transmission mode | `direct` (at start) or `buffer` |
 | Input context | `TRANSMIT`, `COMMAND` or `SHELL` |
 | Pending bytes | Bytes held in the `buffer` mode editor, 0–4096 |
-| Progress, shown while busy | `[sending <accepted>/<requested>]` during a write; `[memory busy; Ctrl+C cancels; input discarded]` during a memory command; macro activity and cancellation/input-discard notices during a macro (§5.5) |
+| Progress, shown while busy | `[sending <accepted>/<requested>]` during a write; `[memory busy; Ctrl+C cancels; input discarded]` during a memory command; `[macro busy; Ctrl+C cancels; input discarded]` during a macro (§5.5) |
 | Log | `log on` or `log off` |
 | Receive view | `view text` or `view hex` |
 
 ### 4.2 Commands and Keys
 
-Press `:` in either mode to open the command line. Commands accept typed or pasted printable Unicode, including filenames, without Unicode normalization. Printable means Python's `str.isprintable()`: controls, nonprintable characters, surrogates and Unicode line/paragraph separators are rejected. Pasted Tab characters are also accepted and remain literal; pressing `Tab` still completes commands. Quoting and literal backslashes keep their existing meaning (§5.5). This does not enable UTF-8 UART transmission: `direct` and `buffer` data entry remains ASCII (§4.3).
+Press `:` in either mode to open the command line. Commands accept typed or pasted printable Unicode, including filenames, without Unicode normalization. Printable characters follow Python's `str.isprintable()`; control characters, nonprintable characters, surrogates and Unicode line or paragraph separators are rejected. Pasted Tab characters are inserted literally, while pressing `Tab` runs command completion. In `direct` and `buffer` modes, UART input accepts printable ASCII and Tab (§4.3).
 
 | Command or key | Action |
 | --- | --- |
 | `:c` / `:connect` | Connect to the selected JTAG UART. |
 | `:d` / `:disconnect` | Release the JTAG UART. `juart` stays open and keeps unsent input. |
 | `:r` / `:reconnect` | Disconnect, then connect. |
-| `:s` / `:status` | Print the connection state, mode, pending bytes, view, log, shell and last error. |
+| `:s` / `:status` | Print the connection state, mode, input context, pending bytes, progress, view, log, shell and last error. |
 | `:i` / `:info` | Print the driver, cable, device, instance and state, then the driver's details as `metadata.<name>`, one `key: value` per line. |
 | `:h` / `:help` | Print the command and key summary. |
 | `:q` / `:quit`, `Ctrl+C` | Disconnect, stop the log and exit. Unsent `buffer` input is discarded with a notice of its byte count. During a memory command or macro, `Ctrl+C` requests cancellation and `juart` keeps running (§5.4–5.5). |
@@ -322,14 +322,14 @@ Press `:` in either mode to open the command line. Commands accept typed or past
 | `:mset <instance> <file>` / `:memset <instance> <file>` | Write an existing `.mif` or `.hex` file into a memory instance (§5.4). `:memeset` is also accepted. |
 | `:mget <instance> <file>` / `:memget <instance> <file>` | Read a memory instance into a new `.mif` or `.hex` file (§5.4). |
 | `:log start <path>` | Start a JSONL log in a new file and print `Logging to <absolute path>.` Quote a path that contains spaces. A leading `~` stands for your home directory. |
-| `:macro list`, `:macro show NAME`, `:macro run NAME [ARG ...]` | Inspect or deliberately run macros loaded with `--macro-file` (§5.5). |
 | `:log stop` | Close the log and print the last written sequence number. Without a running log it prints `Logging is not active.` |
+| `:macro list`, `:macro show <name>`, `:macro run <name> [arg ...]` | List macros loaded with `--macro-file`, show a definition, or run a macro with arguments (§5.5). |
 | `:! <command>`, `:!` | Run one shell command, or open an interactive shell. The session must be disconnected. |
 | Any other name | `juart` prints `Unknown command: <name>. Use :help for available commands.` |
 | `::` | Send a literal `:` in `direct` mode; insert it in `buffer` mode. |
 | `Esc` | On the command line: cancel. In `buffer` mode: clear the editor. |
 | `Backspace`, `Delete`, `Left`, `Right`, `Home`, `End` | Edit the `buffer` line or the command line. In `direct` mode `Backspace` sends `0x08`. |
-| `Tab`, `Up`, `Down` on the command line | Complete a command name; recall one of the last 100 commands. `:!`, `:hex`, `:log`, `:macro` and the memory commands are kept out of the history. |
+| `Tab`, `Up`, `Down` on the command line | Complete command names, `:view` and `:log` arguments, and `:macro` subcommands and names (printing `Completions: ...` when several match); recall one of the last 100 successful commands. `:!`, `:hex`, `:log`, `:macro`, memory commands and failed commands are kept out of the history. |
 
 ### 4.3 Bytes Sent in `direct` and `buffer` Modes
 
@@ -342,10 +342,10 @@ Press `:` in either mode to open the command line. Commands accept typed or past
 | `Ctrl+D` | Sends `0x04`. | Ignored. |
 | CR or LF on demand | `Enter` sends CR; `:hex 0a` sends LF. | `:hex 0d` or `:hex 0a`, with an empty editor. |
 | Non-ASCII text outside the command line | Rejected; not encoded as UTF-8. | Rejected; not encoded as UTF-8. |
-| Pasted single line of printable text and Tab | ASCII/Tab in transmit context; printable Unicode/Tab in command context (§4.2). | ASCII/Tab in transmit context; printable Unicode/Tab in command context (§4.2). |
-| Paste with a character invalid in its effective context | Rejected as a whole before any bytes are sent or editor/context changes occur. | Rejected as a whole before any bytes are sent or editor/context changes occur. |
+| Pasted single line of printable text and Tab | ASCII and Tab in transmit context; printable Unicode and Tab in command context (§4.2). | ASCII and Tab in transmit context; printable Unicode and Tab in command context (§4.2). |
+| Paste with a character invalid in its effective context | Rejected as a whole before any bytes are sent or editor or context changes occur. | Rejected as a whole before any bytes are sent or editor or context changes occur. |
 
-The entire paste is checked first, including context changes caused by `:` and `::`. For example, pasting `:macro run load_memory DMEM "images/更新.mif"` opens a command and accepts the filename; pasting `::更新` returns to transmit context and is rejected in full. CR, LF, other controls (except pasted Tab), nonprintable characters, surrogates and Unicode line/paragraph separators are rejected.
+`juart` checks the entire paste first, including context changes caused by `:` and `::`. For example, pasting `:macro run load_memory DMEM "images/更新.mif"` opens a command and accepts the filename, whereas pasting `::更新` returns to transmit context and rejects the whole paste.
 
 - Text typed in `buffer` mode while disconnected stays in the editor. After `:c`, press `Enter` to send it.
 - While a `buffer` or `:hex` write is in progress, `juart` refuses editing, new submissions and mode changes with a `Busy sending; ...` message. They work again when the write has finished.
@@ -441,7 +441,7 @@ The log keeps recording while a `:!` shell runs, including when `Ctrl+C` is pres
 - The instance name matches exactly one memory instance, and names are case-sensitive. The characters `*`, `?`, `[`, `]` and `\` are refused. When no instance or more than one has the name, the message lists the instances found as `index: name (depth x width)`.
 - The file name ends in lowercase `.mif` or `.hex`. Quote a path that contains spaces. A leading `~` stands for your home directory. Relative paths start at the directory where `juart` was launched; Windows Python takes Windows paths.
 - `:mset` reads an existing file. `juart` copies it before the transfer starts, so later edits to the file leave the running command unchanged.
-- `:mget` writes a new file in an existing directory and refuses an existing file. The destination file system must support hard links, as NTFS, ext4 and APFS do. `juart` checks this before it releases the UART, by creating and removing two files named `.juart-memory-<random>` in the directory. On Linux and macOS the new file is readable and writable by its owner only (mode 0600).
+- `:mget` writes a new file in an existing directory and refuses an existing file. The destination file system must support hard links, as NTFS, ext4 and APFS do. `juart` checks this before it releases the UART, by creating and removing `.juart-memory-<random>.probe` and `.juart-memory-<random>.probe-link` in the directory. On Linux and macOS the new file is readable and writable by its owner only (mode 0600).
 - No write is in progress when the command starts.
 
 **What happens to the UART**
@@ -476,7 +476,7 @@ On macOS, `juart` parses input files and writes dumps itself, following Quartus:
 - MIF `WIDTH` and `DEPTH` are required, and `WIDTH` must equal the instance width. A file with a smaller `DEPTH` leaves the remaining words 0; a file with a larger `DEPTH` supplies the first words.
 - Addresses the file leaves out are 0, a later assignment replaces an earlier one, and `[a..b] : v0 v1;` repeats the value list across the range.
 - Intel HEX keeps the low `WIDTH` bits of each word and ignores words beyond the depth. For widths that are multiples of 8, a record can hold several words. A line of a `.hex` file has at most 521 characters, the length of the longest Intel HEX record.
-- For other widths, a HEX data record holds one word; a record with more is refused.
+- For other widths, a HEX data record holds one word; a record with more is refused. Intel HEX supports word widths up to 2,040 bits; wider instances (up to 4,095 bits) use `.mif`.
 - Input files are at most 64 MiB, for instances of up to 16,777,216 words and 4,095 bits. A file whose assignments write more than 67,108,864 words in total is refused, as is a MIF range with more values than addresses.
 - An instance whose full dump could exceed 64 MiB is refused before any transfer: for example more than 1,398,098 words of 32 bits, or more than 3,947,573 words of 1 bit.
 - Memory nodes of SLD version 1 and 2 are supported; current Quartus generates version 2. A version 0 node is refused with a message to rebuild the design with a current Quartus.
@@ -484,17 +484,17 @@ On macOS, `juart` parses input files and writes dumps itself, following Quartus:
 
 ### 5.5 Command Macros
 
-Macros and Unicode command input require **0.4.0 or later**. Before 0.4.0 is published, use the repository/development install in §1.2.
+Command macros and Unicode command input are part of version 0.4.0 and later.
 
-Macros run a named sequence of existing commands with positional parameters. Load a TOML file explicitly when starting an ordinary interactive session:
+A macro runs a named sequence of commands with positional parameters. Pass a TOML file when starting an interactive session:
 
 ```bash
 juart --macro-file macros.toml
 ```
 
-`juart` reads and validates the file once, before connecting. It does not search for macro files, run macros at startup or reload changes. Restart with `--macro-file` after editing the file. The option cannot be combined with discovery or example-copy modes.
+`juart` reads and validates the file once before connecting, prints `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].`, and runs macros only when `:macro run` is entered. Restart `juart` with `--macro-file` after editing the file. `--macro-file` cannot be combined with `--list-drivers`, `--list-cables` or `--copy-examples`.
 
-**Define and deliberately run a memory write**
+**Define and run a memory write**
 
 Save this as `macros.toml`:
 
@@ -509,7 +509,7 @@ steps = [
 ]
 ```
 
-Prepare an existing valid `images/更新.mif` for the intended memory instance (§5.4). After launching with the file, inspect the definition, then run it only when you intend to change the board's memory:
+Prepare an existing valid `images/更新.mif` for the target memory instance (§5.4). After starting `juart` with the macro file, inspect the definition and run it when you want to write the board's memory:
 
 ```text
 :macro list
@@ -517,7 +517,7 @@ Prepare an existing valid `images/更新.mif` for the intended memory instance (
 :macro run load_memory DMEM "images/更新.mif"
 ```
 
-`list` lists loaded macro names; `show NAME` displays its parameters and steps, including literal arguments; `run NAME [ARG ...]` binds arguments in the order declared by `parameters`. Supply exactly that many arguments. `Tab` completes macro subcommands and names. Loading, listing and showing definitions do not execute their steps.
+`:macro list` lists loaded macro names; `:macro show <name>` prints its parameters and steps with normalized command names (`mset` and `memset` appear as `memeset`, and parameter slots as `{param=<name>}`); `:macro run <name> [arg ...]` binds arguments in the order listed in `parameters`. Pass the exact number of declared parameters. `Tab` completes `:macro` subcommands and macro names.
 
 For Windows, the equivalent invocation is:
 
@@ -525,11 +525,11 @@ For Windows, the equivalent invocation is:
 :macro run load_memory DMEM 'C:\FPGA images\更新.mif'
 ```
 
-Invocation arguments support single or double quotes around a whole token. Backslashes stay literal; there are no backslash escapes or concatenated quoted/unquoted fragments. In TOML, use single-quoted literal strings for Windows paths, such as `'C:\FPGA images\更新.mif'`, or escape backslashes in double-quoted strings. Relative paths, including paths inside a macro, start at the **process working directory**, not the macro file's directory. Existing command-specific path rules still apply (§5.4).
+On the command line, single or double quotes may wrap a whole argument; backslashes stay literal, without backslash escapes or adjacent quoted fragments. In TOML, write Windows paths as single-quoted literal strings such as `'C:\FPGA images\更新.mif'`, or escape backslashes in double-quoted strings. Relative paths, including paths inside a macro, start at the directory where `juart` was launched, not the macro file's directory, and follow each command's path rules (§5.4).
 
-**Schema and supported operations**
+**Schema and supported commands**
 
-The root has exactly `version = 1` and `macros`. Each `[macros.NAME]` has exactly `parameters` (an array of names, or `[]`) and `steps`. Each step has exactly `command` (a literal command name without `:`) and `args` (an array). Each argument is a literal string or exactly `{ param = "name" }`, which replaces the entire argument with one bound string. Arguments are validated and dispatched as typed command arguments, not joined into command text.
+The TOML root table contains only `version = 1` and `macros`. Each `[macros.<name>]` table contains only `parameters` (an array of parameter names, or `[]`) and `steps` (an array of step tables). Each step table contains only `command` (a command name without `:`) and `args` (an array). Each item of `args` is either a literal string or `{ param = "<name>" }`, which supplies one bound string as the whole argument without reparsing spaces or quotes.
 
 | Step command | `args` examples |
 | --- | --- |
@@ -540,28 +540,28 @@ The root has exactly `version = 1` and `macros`. Each `[macros.NAME]` has exactl
 | `mset` / `memset` / `memeset` | `["DMEM", "images/update.mif"]` |
 | `mget` / `memget` | `["DMEM", "dumps/after.mif"]` |
 
-Existing aliases such as `c` and `s` are normalized. Normal command requirements remain: for example, `hex` needs a connected UART and an empty pending editor, `log start` needs a new output file, and `mget` needs a new `.mif` or `.hex` destination in an existing directory.
+Aliases such as `c`, `s`, `mset` and `memset` normalize to their canonical command names (`connect`, `status`, `memeset`). Each step checks the same conditions as the interactive command: for example, `hex` needs a connected UART and an empty `buffer` editor, `log start` needs a new output file, and `mget` needs a new `.mif` or `.hex` destination in an existing directory.
 
-- The UTF-8 TOML file is at most **256 KiB**, with at most **64 macros**, **1–64 steps per macro**, and **16 parameters per macro**. Each literal or supplied argument string is at most **16 KiB in UTF-8** and contains no NUL, CR or LF.
-- Macro and parameter names match `[a-z][a-z0-9_-]{0,31}`. Parameter names are unique, every declared parameter is used, and every reference names a declared parameter.
-- Unknown fields, wrong types, invalid commands and invalid argument shapes are rejected. Use strings for values, not TOML numbers or booleans.
-- Shell (`!`), quit (`quit`/`q`) and nested macro steps are forbidden. There is no command-name substitution, string templating, environment expansion, shell interpolation, looping, sleeping, retrying or receive matching. Shell-looking argument text stays data.
+- The UTF-8 TOML file is at most 256 KiB and defines up to 64 macros. Each macro has 1–64 steps and up to 16 parameters. Each literal or supplied argument string is at most 16 KiB in UTF-8 and contains no NUL, CR or LF.
+- Macro and parameter names match `[a-z][a-z0-9_-]{0,31}`. Parameter names are unique, every declared parameter is used at least once, and every reference names a declared parameter.
+- Unknown fields, wrong types, unknown commands and wrong argument counts are rejected. Write argument values as TOML strings, not numbers or booleans.
+- Steps use the commands in the table above; shell (`!`), quit (`quit` or `q`) and nested `macro` steps are rejected. Command names are fixed strings, parameter references replace whole arguments, and steps run once in order without loops, waits or receive matching.
 
 **Execution, failure and cancellation**
 
-Every step is bound and statically validated **before any step has effects**. An invalid later step therefore prevents earlier steps from running. Filesystem checks and backend preparation occur just before each step: a successful earlier `mget` may create the input for a later `mset`. Static validation is not a promise that files, connection state or hardware will remain usable.
+When `:macro run` starts, `juart` binds all parameters and validates every step's arguments before running step 1, so an invalid argument in a later step stops the macro before any step runs. File and hardware checks run just before each step, so an earlier `mget` step can create the input file for a later `mset` step.
 
-Steps run sequentially through the existing handlers. Memory steps keep §5.4's ownership, target pinning, staging, cleanup and UART restoration safeguards; the macro does not bypass the safe memory transaction. A `hex` step waits for actual transport submission completion, not just enqueue success; it does not wait for an FPGA reply. The next step starts only after the current step and its required cleanup succeed. Command, transport, cleanup or cancellation failure stops the sequence. There is **no rollback, automatic retry or replay of accepted bytes**; completed effects remain, and an interrupted write may be partial.
+Steps run one after another. Memory steps use the same hardware lease, guard checks, file staging, cleanup and UART reconnect rules as interactive `:mset` and `:mget` (§5.4). A `hex` step waits until the driver has accepted all of its bytes before the next step starts; it does not wait for received bytes from the FPGA. If a step, transport operation or cleanup fails, the macro stops at that step: completed steps stay in effect, accepted bytes are not resent, and an interrupted `:mset` may have written part of the file.
 
-While a macro runs, conflicting work is refused, queued and new keyboard/paste input is discarded, and RX and status remain responsive. `Ctrl+C` requests **cooperative cancellation**, not exit: the current non-memory action may finish, but no next step starts. A memory action retains its cancellation and cleanup guarantees; wait for cleanup before starting other work. Repeated `Ctrl+C` requests are safe. Discarded input is never replayed. The pending `buffer` draft and cursor are preserved; shutdown waits for cleanup and does not reconnect the UART after a memory action.
+While a macro runs, the status line shows `[macro busy; Ctrl+C cancels; input discarded]`, received data continues to appear, and keys and pastes other than `Ctrl+C` are discarded. `Ctrl+C` cancels the macro instead of quitting `juart`: an active memory transfer is cancelled and cleaned up, any other active step finishes its current operation, and no further step starts. The `buffer` draft and cursor stay in place. A termination signal (§2.3) waits for cleanup and leaves the UART disconnected.
 
-Progress and completion identify the macro, step index and command, not argument values. Macro invocations are excluded from command history. This does not hide literal values explicitly displayed by `:macro show` or the normal output of the commands it runs.
+`juart` prints `Macro <name>: step <i>/<n> (<command>).` as each step starts, and `Macro <name>: completed.` or `Macro <name> stopped at step <i> (<command>): <reason>.` when the run ends; these notices omit argument values. `:macro` commands are kept out of command history.
 
 ---
 
 ## 6. Troubleshooting
 
-### 6.1 Send Failures
+### 6.1 Send and Input Errors
 
 | Message | What `juart` did | What to do |
 | --- | --- | --- |
@@ -615,9 +615,9 @@ In the log (§5.2), the `state` record written after a failure carries a `code` 
 | `contention` | Another program holds the cable or the JTAG UART. |
 | `library` | A native library or tool is missing or does not load. |
 | `server` | The Quartus JTAG server does not answer (`quartus` driver only). |
-| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time. |
+| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time (a write that accepts no bytes on the `quartus` driver logs `stalled`; an unanswered driver write deadline logs `write_timeout`). |
 
-Other codes name the step that failed, such as `discovery` (the `jtagconfig` scan), `installation` (no usable Quartus directory), `worker` (the worker process ended) and `release` (a release that is not confirmed).
+Other codes name the step that failed, such as `discovery` (the `jtagconfig` scan), `installation` (no usable Quartus directory), `worker` (the worker process ended), `release` (hardware ownership busy, blocked by an interrupted memory journal, or untrusted state directory), and `release_failed` or `memory_release_failed` (a release that could not be confirmed).
 
 ### 6.3 Logging Errors
 
@@ -642,6 +642,7 @@ Other codes name the step that failed, such as `discovery` (the `jtagconfig` sca
 | `Cannot publish memory dump to ...` | The memory was read, and the output file could not be created under its name. | Choose a new file name and run `:mget` again. |
 | `... has unsupported node version 0; supported versions are 1 and 2 ...` (macOS) | The design contains a version 0 memory node. | Rebuild the design with a current Quartus. |
 | `HEX line N: line has ... characters; the longest Intel HEX record has 521` (macOS) | A line of the `.hex` input file is longer than an Intel HEX record. | Correct the file. |
+| `Intel HEX cannot hold W-bit words (limit 2040); use .mif` (macOS) | The memory instance is wider than 2,040 bits, the widest word an Intel HEX record can hold. | Use a `.mif` file instead. |
 
 ---
 
@@ -661,6 +662,7 @@ Other codes name the step that failed, such as `discovery` (the `jtagconfig` sca
 - The macOS driver reads one SLD hub per device. Nodes behind a nested hub are not scanned.
 - On macOS, the driver looks for JTAG UART nodes and passes over every other SLD node in the design, such as Nios II and Nios V debug modules, In-System Sources and Probes, in-system memory and Signal Tap. A device without an SLD hub, such as an FPGA that is not configured, holds no JTAG UART and is passed over as well.
 - On macOS, the scan covers every device in the chain; with `--device` it covers that device only. A device whose SLD hub cannot be read stops the connect with `Incomplete UART scan at device N: ...`.
+- On Windows and Linux, automatic target selection requires every device in the chain to return node records from `jtagconfig --nodes`; when another device returns none, select the target explicitly with `--device` and `--instance`.
 - On every platform, a JTAG UART sits directly under its device's SLD hub and has an instance number of its own on that device. Two JTAG UARTs with the same instance number on one device are refused.
 - Memory commands use the session's cable and need one device in its chain (§5.4).
 - One `juart` session per OS account uses the hardware at a time.
@@ -714,7 +716,7 @@ python3 -m venv .venv
 | `JUART_RUN_MACOS_MEMORY=1` | On macOS, enables `tests/test_macos_memory_hardware.py`, the memory round trip on a real board (§8.4). |
 | `JUART_MACOS_MEMORY_INSTANCE` | Memory instance name for that test. Required. |
 | `JUART_MEMORY_GOLDENS` | Directory of memory dumps written by Quartus. `tests/test_memfile.py` compares its own output with these files. |
-| `JUART_TEST_WHEEL`, `JUART_TEST_SDIST` | Absolute paths of a wheel and a source archive from one `uv build`. `tests/test_installed_package.py` installs each into a temporary environment and checks the installed package. |
+| `JUART_TEST_WHEEL`, `JUART_TEST_SDIST` | Absolute paths of a wheel and a source archive from one `uv build`. `tests/test_installed_package.py` installs each into a temporary environment with `UV_OFFLINE=1`; pass a pre-seeded uv cache in `JUART_TEST_UV_CACHE_SEED` or set `UV_OFFLINE=0` so Hatchling is available when building the sdist. |
 | `JUART_RUN_MACOS_LOADER=1` | On macOS, loads the two Homebrew libraries from their real paths in a child process. No USB access. Used by `tests/test_macos_native.py` and `tests/test_installed_package.py`. |
 | `JUART_RUN_MACOS_FIXTURES=1` | On macOS, compiles small test libraries with `clang` and checks how `tests/test_macos_native.py` reports libraries that fail to load. |
 

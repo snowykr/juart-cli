@@ -64,7 +64,7 @@ juart
 
 On Windows and Linux, `juart` finds Quartus through `jtagconfig` or `quartus_stp` on `PATH`. `QUARTUS_ROOTDIR` or `--quartus-root` names the installation directly and takes priority.
 
-`--list-cables` prints one identifier per cable. `juart` starts with the line `[juart] Type : to enter a command - :h shows help, :q quits.` With one cable, one FPGA and one JTAG UART it connects at once, prints `[juart] Connected: cable <cable>, device 1, instance 0.`, and the status line reads `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`. With more than one, `juart` lists the cables or JTAG UARTs it found; select the target with `--cable`, `--device` and `--instance`.
+`--list-cables` prints one identifier per cable. `juart` starts with `[juart] Type : to enter a command - :h shows help, :q quits.` and `[juart] Load command macros with --macro-file PATH; :macro list shows them.` (or the loaded macro count when `--macro-file` is used). With one cable, one FPGA and one JTAG UART it connects at once, prints `[juart] Connected: cable <cable>, device 1, instance 0.`, and the status line reads `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`. With more than one, `juart` lists the cables or JTAG UARTs it found; select the target with `--cable`, `--device` and `--instance`.
 
 | Type | Result |
 | --- | --- |
@@ -75,16 +75,16 @@ On Windows and Linux, `juart` finds Quartus through `jtagconfig` or `quartus_stp
 
 ## Commands
 
-Press `:` to open the command line. `Tab` completes a command name, `Up` and `Down` recall earlier commands, and `Esc` cancels.
+Press `:` to open the command line. `Tab` completes command names, `:view` and `:log` arguments, and `:macro` subcommands and names; `Up` and `Down` recall earlier commands, and `Esc` cancels.
 
-Command entry and paste accept printable Unicode without normalization, including Japanese/Korean macro and path arguments. Pasted tabs are allowed; CR/LF and other control characters are rejected. Unicode support is command-only: UART text input in `direct` and `buffer` modes remains ASCII, and `:hex` sends explicitly specified bytes.
+Command typing and paste accept printable Unicode without normalization, including non-ASCII filenames and macro arguments, plus pasted Tab characters; CR, LF and other control characters are rejected. In `direct` and `buffer` modes, UART text input accepts printable ASCII and Tab, and `:hex` sends arbitrary byte values.
 
 | Command | Action |
 | --- | --- |
 | `:c` / `:connect` | Connect to the selected JTAG UART. |
 | `:d` / `:disconnect` | Release the JTAG UART. `juart` stays open and keeps unsent input. |
 | `:r` / `:reconnect` | Disconnect, then connect. |
-| `:s` / `:status` | Show the connection state, mode, pending bytes, view, log, shell and last error. |
+| `:s` / `:status` | Show the connection state, mode, input context, pending bytes, progress, view, log, shell and last error. |
 | `:i` / `:info` | Show the driver, cable, device, instance, state and driver details, one `key: value` per line. |
 | `:h` / `:help` | Show the command and key summary. |
 | `:q` / `:quit` | Disconnect and exit. `Ctrl+C` does the same except during a memory command or macro, when it requests cancellation. |
@@ -110,11 +110,11 @@ Command entry and paste accept printable Unicode without normalization, includin
 
 ## Command Macros
 
-Macros and Unicode command input require version 0.4.0 or later. Before 0.4.0 is published, use the repository/development installation described above.
+Command macros and Unicode command input are part of version 0.4.0 and later.
 
-Named macros run parameterized sequences of existing commands, including `:mset` and `:mget`, one step at a time. Select a TOML file explicitly with `juart --macro-file macros.toml`; it loads once before connection, with no automatic discovery, reload or execution. Steps use literal arguments or whole-argument parameter references, not shell commands or arbitrary UART text.
+Named macros run parameterized sequences of existing commands, including `:hex`, `:mset` and `:mget`, one step at a time. Pass a TOML file with `juart --macro-file macros.toml`; `juart` loads and validates it once before connecting, and runs macros only through `:macro run`. Steps take literal string arguments or whole-argument parameter references; `:!`, `:quit` and nested `:macro` steps are excluded.
 
-Execution stops on failure. `Ctrl+C` requests cooperative cancellation: the current action may finish, but no next step starts. Completed effects are not rolled back. See [user guide §5.5](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md#55-command-macros) for the schema and an example.
+A failed step stops the macro, and completed steps stay in effect. `Ctrl+C` cancels a running macro: an active memory transfer is cancelled, any other active step finishes its current operation, and no further step starts. Section 5.5 of the [user guide](https://github.com/snowykr/juart-cli/blob/main/docs/user-guide.en.md) gives the TOML schema and an example.
 
 ## Shell Handoff and Logging
 
@@ -159,14 +159,14 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--quartus-root QUARTUS_ROOT` | Quartus installation directory on Windows and Linux; overrides `QUARTUS_ROOTDIR`. Without either, `juart` finds the installation through `jtagconfig` or `quartus_stp` on `PATH`. |
 | `--shell SHELL` | Shell for `:!`. The default is `COMSPEC` on Windows and `SHELL` elsewhere. Windows takes `cmd`, PowerShell or a POSIX shell; macOS and Linux take any shell. |
 | `--hdl-dir HDL_DIR` | Directory with your own `memset.tcl` and `memget.tcl`. The default is the bundled scripts. |
-| `--macro-file PATH` | Load command macros from this TOML file once before connection; runs no macro automatically. |
+| `--macro-file PATH` | Load command macros from a TOML file once before connecting. Cannot be combined with `--list-cables`, `--list-drivers` or `--copy-examples`. |
 | `--connect-timeout SECONDS` | Time limit for a connect and for `--list-cables`, 0.1–60. The default is 3. |
-| `--write-timeout SECONDS` | Time limit per write request, not for an entire block, 0.1–60. The default is 2. Expiry fails the send and disconnects the UART. |
+| `--write-timeout SECONDS` | Time a send may wait for the JTAG UART to accept data, 0.1–60. The default is 2. Reaching the limit stops the send and disconnects the UART. |
 | `--memory-timeout SECONDS` | Time limit for one `:mset` or `:mget` run, 0.1–3600. The default is 120. |
 | `--copy-examples DIRECTORY` | Copy the bundled scripts and FPGA sources into a new directory, and exit. |
 | `--version`, `--help` | Print the version or the option summary, and exit. |
 
-The session submits chunks of at most 256 bytes. On macOS, each write returns after the first positive accepted prefix; the session retries only the remaining suffix with a fresh timeout. The timeout resets when accepted progress returns, not on zero acceptance or receive-only activity. Quartus returns after acceptance and flush, so its completion boundary differs.
+`juart` submits at most 256 bytes per driver write. Whenever the JTAG UART accepts at least one byte, `juart` resets `--write-timeout` for the remaining bytes; zero accepted bytes and received data leave the deadline unchanged. On macOS each write returns as soon as one or more bytes are accepted, while the `quartus` driver flushes any accepted bytes before returning.
 
 ## Documentation
 

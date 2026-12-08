@@ -3,7 +3,7 @@
 ## Layout and checks
 
 - juart-cli is a Python 3.12+ package managed with [uv](https://docs.astral.sh/uv/). `pyproject.toml` and `uv.lock` define the build (Hatchling), the dependencies and the tool settings.
-- `src/juart/` is the package: `cli.py` (entry point `juart`), `terminal.py`, `session.py`, `commands.py`, `memory.py`, and `backends/` (`quartus.py` for Windows and Linux, `macos.py` for macOS). `src/juart/examples/` holds the bundled Tcl scripts and FPGA test designs that ship in the wheel.
+- `src/juart/` is the package: `cli.py` (entry point `juart`), `terminal.py`, `session.py`, `commands.py`, `macros.py`, `memory.py`, `logging.py`, `shell.py`, and `backends/` (`quartus.py` for Windows and Linux, `macos.py` for macOS). `src/juart/examples/` holds the bundled Tcl scripts and FPGA test designs that ship in the wheel.
 - `tests/` is the pytest suite. By default it uses fakes and needs no board, cable or Quartus installation.
 - `docs/` holds the user guides. `.github/workflows/` holds CI and the release workflows, and `.github/rulesets/main.json` records the protection of `main`.
 - Run these from the repository root before every commit:
@@ -32,7 +32,7 @@
 ## Hardware safety
 
 - Hosted CI never runs physical FPGA tests; `ci.yml` sets `JUART_RUN_HARDWARE=0`.
-- Tests that touch a board or native libraries are opt-in through `JUART_RUN_*` environment variables (`JUART_RUN_HARDWARE`, `JUART_RUN_MACOS_MEMORY`, `JUART_RUN_MACOS_LOADER`, `JUART_RUN_MACOS_FIXTURES`). Leave them unset unless the task is a hardware run.
+- Tests that touch a board or native libraries are opt-in through `JUART_RUN_*` environment variables (`JUART_RUN_HARDWARE`, `JUART_RUN_QUARTUS_MEMORY`, `JUART_RUN_MACOS_MEMORY`, `JUART_RUN_MACOS_LOADER`, `JUART_RUN_MACOS_FIXTURES`). Leave them unset unless the task is a hardware run.
 - Ask the board owner before any step that needs the board, including `juart --list-cables`, connecting, programming and the opt-in tests. Name the exact command and wait for the answer.
 - Test designs are loaded into SRAM only. Nothing is written to configuration flash.
 - Vendor tool output, vendor help text and vendor HDL are never committed. Describe a vendor result in your own words, and keep captured output outside the repository.
