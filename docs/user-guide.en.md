@@ -205,7 +205,7 @@ jtagconfig --debug
 
 ### 2.3 Startup and Worker Processes
 
-- **First lines**: `juart` prints `Type : to enter a command - :h shows help, :q quits.`, then `Load command macros with --macro-file PATH; :macro list shows them.` (or `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].` when `--macro-file` loaded macros), and connects. A successful connect prints `Connected: cable <cable>, device <device>, instance <instance>.` with the target it selected.
+- **First lines**: `juart` prints `Type : to enter a command - :h shows help, :q quits.`, then `Load command macros with --macro-file PATH; :macro list shows them.` (or `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].` when `--macro-file` loads at least one macro), and connects. A successful connect prints `Connected: cable <cable>, device <device>, instance <instance>.` with the target it selected.
 - **No board at start**: `juart` prints `Connection failed: ...` with the cause and stays open in the `disconnected` state. Fix the cause and connect with `:c`.
 - **Worker processes**: each driver loads its native libraries in a separate worker process, and the terminal process loads none. The UART workers run in a session of their own (on Windows, a process group of their own), so `Ctrl+C` and, on macOS and Linux, a closed terminal window reach `juart` and not the worker; `juart` then releases the JTAG UART in order. The memory tools and `jtagconfig` run in the terminal's process group, so those signals reach them, and any process a memory script started, together with `juart`.
 - **One session at a time**: one `juart` process per OS account holds the hardware, from cable discovery until its worker has exited. A second session reports that the hardware is in use; `:d` and `:q` work in that second session as usual.
@@ -492,7 +492,7 @@ A macro runs a named sequence of commands with positional parameters. Pass a TOM
 juart --macro-file macros.toml
 ```
 
-`juart` reads and validates the file once before connecting, prints `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].`, and runs macros only when `:macro run` is entered. Restart `juart` with `--macro-file` after editing the file. `--macro-file` cannot be combined with `--list-drivers`, `--list-cables` or `--copy-examples`.
+`juart` reads and validates the file once before connecting, prints `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].` when the file defines at least one macro (or the default `--macro-file` hint when `macros` is empty), and runs macros only when `:macro run` is entered. Restart `juart` with `--macro-file` after editing the file. `--macro-file` cannot be combined with `--list-drivers`, `--list-cables` or `--copy-examples`.
 
 **Define and run a memory write**
 
@@ -555,7 +555,7 @@ Steps run one after another. Memory steps use the same hardware lease, guard che
 
 While a macro runs, the status line shows `[macro busy; Ctrl+C cancels; input discarded]`, received data continues to appear, and keys and pastes other than `Ctrl+C` are discarded. `Ctrl+C` cancels the macro instead of quitting `juart`: an active memory transfer is cancelled and cleaned up, any other active step finishes its current operation, and no further step starts. The `buffer` draft and cursor stay in place. A termination signal (§2.3) waits for cleanup and leaves the UART disconnected.
 
-`juart` prints `Macro <name>: step <i>/<n> (<command>).` as each step starts, and `Macro <name>: completed.` or `Macro <name> stopped at step <i> (<command>): <reason>.` when the run ends; these notices omit argument values. `:macro` commands are kept out of command history.
+`juart` prints `Macro <name>: step <i>/<n> (<command>).` as each step starts, and `Macro <name>: completed.` or `Macro <name> stopped at step <i> (<command>): <reason>.` when the run ends. The fixed step-start and completion notices omit argument values; on failure, `<reason>` includes the failing command's error message, which may contain argument-derived values such as file paths. `:macro` commands are kept out of command history.
 
 ---
 
@@ -615,7 +615,7 @@ In the log (§5.2), the `state` record written after a failure carries a `code` 
 | `contention` | Another program holds the cable or the JTAG UART. |
 | `library` | A native library or tool is missing or does not load. |
 | `server` | The Quartus JTAG server does not answer (`quartus` driver only). |
-| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time (a write that accepts no bytes on the `quartus` driver logs `stalled`; an unanswered driver write deadline logs `write_timeout`). |
+| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time. A write that makes no progress logs `stalled`, a raw session write timeout logs `write_timeout`, and on `quartus` a write deadline that interrupts an in-flight worker call can log `cancelled` (or `release` if worker cleanup fails). |
 
 Other codes name the step that failed, such as `discovery` (the `jtagconfig` scan), `installation` (no usable Quartus directory), `worker` (the worker process ended), `release` (hardware ownership busy, blocked by an interrupted memory journal, or untrusted state directory), and `release_failed` or `memory_release_failed` (a release that could not be confirmed).
 

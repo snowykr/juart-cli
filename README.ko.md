@@ -64,7 +64,7 @@ juart
 
 Windows와 Linux에서 `juart`는 `PATH`에 있는 `jtagconfig`나 `quartus_stp`를 통해 Quartus를 찾습니다. `QUARTUS_ROOTDIR`나 `--quartus-root`로 설치 디렉터리를 직접 지정할 수도 있으며, 지정한 값이 우선합니다.
 
-`--list-cables`는 케이블 식별자를 한 줄에 하나씩 출력합니다. `juart`는 시작하면 `[juart] Type : to enter a command - :h shows help, :q quits.`와 `[juart] Load command macros with --macro-file PATH; :macro list shows them.`(`--macro-file`을 지정했으면 불러온 매크로 수)을 출력합니다. 케이블, FPGA, JTAG UART가 각각 하나뿐이면 바로 연결해서 `[juart] Connected: cable <cable>, device 1, instance 0.`을 출력하고, 상태 줄에 `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`가 표시됩니다. 여러 개라면 찾은 케이블이나 JTAG UART 목록을 보여 주므로, `--cable`, `--device`, `--instance`로 대상을 지정합니다.
+`--list-cables`는 케이블 식별자를 한 줄에 하나씩 출력합니다. `juart`는 시작하면 `[juart] Type : to enter a command - :h shows help, :q quits.`와 `[juart] Load command macros with --macro-file PATH; :macro list shows them.`(`--macro-file`로 매크로를 1개 이상 불러왔으면 불러온 매크로 수)을 출력합니다. 케이블, FPGA, JTAG UART가 각각 하나뿐이면 바로 연결해서 `[juart] Connected: cable <cable>, device 1, instance 0.`을 출력하고, 상태 줄에 `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`가 표시됩니다. 여러 개라면 찾은 케이블이나 JTAG UART 목록을 보여 주므로, `--cable`, `--device`, `--instance`로 대상을 지정합니다.
 
 | 입력 | 결과 |
 | --- | --- |

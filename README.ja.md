@@ -64,7 +64,7 @@ juart
 
 Windows と Linux では、`juart` は `PATH` 上の `jtagconfig` または `quartus_stp` から Quartus を見つけます。`QUARTUS_ROOTDIR` や `--quartus-root` でインストール先を直接指定することもでき、その場合は指定が優先されます。
 
-`--list-cables` はケーブルの識別子を 1 行に 1 つずつ表示します。`juart` は起動すると、`[juart] Type : to enter a command - :h shows help, :q quits.` と `[juart] Load command macros with --macro-file PATH; :macro list shows them.`（`--macro-file` を指定した場合は読み込んだマクロ数）を表示します。ケーブル、FPGA、JTAG UART がそれぞれ 1 つだけならすぐに接続し、`[juart] Connected: cable <cable>, device 1, instance 0.` と表示して、ステータス行が `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]` になります。複数ある場合は、見つかったケーブルや JTAG UART の一覧が表示されるので、`--cable`、`--device`、`--instance` でターゲットを指定します。
+`--list-cables` はケーブルの識別子を 1 行に 1 つずつ表示します。`juart` は起動すると、`[juart] Type : to enter a command - :h shows help, :q quits.` と `[juart] Load command macros with --macro-file PATH; :macro list shows them.`（`--macro-file` で 1 個以上のマクロを読み込んだ場合は読み込んだマクロ数）を表示します。ケーブル、FPGA、JTAG UART がそれぞれ 1 つだけならすぐに接続し、`[juart] Connected: cable <cable>, device 1, instance 0.` と表示して、ステータス行が `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]` になります。複数ある場合は、見つかったケーブルや JTAG UART の一覧が表示されるので、`--cable`、`--device`、`--instance` でターゲットを指定します。
 
 | 入力 | 結果 |
 | --- | --- |

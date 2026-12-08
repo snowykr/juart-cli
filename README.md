@@ -64,7 +64,7 @@ juart
 
 On Windows and Linux, `juart` finds Quartus through `jtagconfig` or `quartus_stp` on `PATH`. `QUARTUS_ROOTDIR` or `--quartus-root` names the installation directly and takes priority.
 
-`--list-cables` prints one identifier per cable. `juart` starts with `[juart] Type : to enter a command - :h shows help, :q quits.` and `[juart] Load command macros with --macro-file PATH; :macro list shows them.` (or the loaded macro count when `--macro-file` is used). With one cable, one FPGA and one JTAG UART it connects at once, prints `[juart] Connected: cable <cable>, device 1, instance 0.`, and the status line reads `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`. With more than one, `juart` lists the cables or JTAG UARTs it found; select the target with `--cable`, `--device` and `--instance`.
+`--list-cables` prints one identifier per cable. `juart` starts with `[juart] Type : to enter a command - :h shows help, :q quits.` and `[juart] Load command macros with --macro-file PATH; :macro list shows them.` (or the loaded macro count when `--macro-file` loads at least one macro). With one cable, one FPGA and one JTAG UART it connects at once, prints `[juart] Connected: cable <cable>, device 1, instance 0.`, and the status line reads `[connected] [direct] [TRANSMIT] [pending 0 bytes] [log off] [view text]`. With more than one, `juart` lists the cables or JTAG UARTs it found; select the target with `--cable`, `--device` and `--instance`.
 
 | Type | Result |
 | --- | --- |

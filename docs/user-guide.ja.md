@@ -205,7 +205,7 @@ jtagconfig --debug
 
 ### 2.3 起動時の動作とワーカープロセス
 
-- **最初の表示**: `juart` は `Type : to enter a command - :h shows help, :q quits.` を表示し、続けて `Load command macros with --macro-file PATH; :macro list shows them.`（`--macro-file` でマクロを読み込んだ場合は `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].`）を表示してから接続します。接続に成功すると、選ばれたターゲットが `Connected: cable <cable>, device <device>, instance <instance>.` と表示されます。
+- **最初の表示**: `juart` は `Type : to enter a command - :h shows help, :q quits.` を表示し、続けて `Load command macros with --macro-file PATH; :macro list shows them.`（`--macro-file` で 1 個以上のマクロを読み込んだ場合は `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].`）を表示してから接続します。接続に成功すると、選ばれたターゲットが `Connected: cable <cable>, device <device>, instance <instance>.` と表示されます。
 - **起動時にボードがない場合**: `juart` は `Connection failed: ...` に続けて原因を表示し、`disconnected` 状態のまま開き続けます。原因を取り除いてから `:c` で接続します。
 - **ワーカープロセス**: 各ドライバは、ネイティブライブラリを別のワーカープロセスで読み込みます。ターミナル側のプロセスは読み込みません。UART ワーカーは、独立したセッション（Windows では独立したプロセスグループ）で動きます。そのため、`Ctrl+C` はワーカーではなく `juart` に届きます。macOS と Linux では、ターミナルのウィンドウを閉じたときも同じです。`juart` はそれを受けて、JTAG UART を順に解放します。メモリ用のツールと `jtagconfig` は、ターミナルのプロセスグループで動きます。そのため、これらのシグナルは `juart` と一緒に、メモリ用のツール、`jtagconfig`、メモリスクリプトが起動したプロセスにも届きます。
 - **同時に 1 セッション**: OS アカウントごとに 1 つの `juart` プロセスが、ケーブルの検出からワーカーの終了までハードウェアを保持します。2 つ目のセッションには、ハードウェアが使用中であることが表示されます。その 2 つ目のセッションでも、`:d` と `:q` は通常どおり使えます。
@@ -492,7 +492,7 @@ macOS では、`juart` 自身が Quartus の仕様に合わせて入力ファイ
 juart --macro-file macros.toml
 ```
 
-`juart` は接続前にファイルを一度だけ読み込んで検証し、`Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].` と表示します。マクロは `:macro run` を入力したときだけ実行されます。ファイルを編集したら `--macro-file` を付けて `juart` を起動し直します。`--macro-file` は `--list-drivers`、`--list-cables`、`--copy-examples` と併用できません。
+`juart` は接続前にファイルを一度だけ読み込んで検証し、ファイルにマクロが 1 個以上定義されていれば `Loaded N macro(s). Use :macro list, :macro show NAME or :macro run NAME [ARG ...].` を（`macros` が空のときは既定の `--macro-file` の案内を）表示します。マクロは `:macro run` を入力したときだけ実行されます。ファイルを編集したら `--macro-file` を付けて `juart` を起動し直します。`--macro-file` は `--list-drivers`、`--list-cables`、`--copy-examples` と併用できません。
 
 **メモリ書き込みの定義と実行**
 
@@ -555,7 +555,7 @@ TOML のルートテーブルに指定できるのは `version = 1` と `macros`
 
 マクロの実行中はステータス行に `[macro busy; Ctrl+C cancels; input discarded]` と表示され、受信データは引き続き表示され、`Ctrl+C` 以外のキー入力と貼り付けは破棄されます。`Ctrl+C` は `juart` を終了せずマクロを中止します。実行中のメモリ転送は中止して後処理を行い、それ以外の実行中のステップは現在の処理を完了し、次のステップは開始しません。`buffer` の下書きとカーソル位置は保持されます。終了シグナル（§2.3）は後処理を待ち、UART を切断したままにします。
 
-`juart` は各ステップの開始時に `Macro <name>: step <i>/<n> (<command>).` を、終了時に `Macro <name>: completed.` または `Macro <name> stopped at step <i> (<command>): <reason>.` を表示します。これらの通知には引数の値を含めません。`:macro` コマンドはコマンド履歴に残りません。
+`juart` は各ステップの開始時に `Macro <name>: step <i>/<n> (<command>).` を、終了時に `Macro <name>: completed.` または `Macro <name> stopped at step <i> (<command>): <reason>.` を表示します。固定のステップ開始通知と完了通知には引数の値を含めませんが、失敗時の `<reason>` には失敗したコマンドのエラーメッセージが含まれるため、ファイルパスなど引数に由来する値が現れることがあります。`:macro` コマンドはコマンド履歴に残りません。
 
 ---
 
@@ -615,7 +615,7 @@ TOML のルートテーブルに指定できるのは `version = 1` と `macros`
 | `contention` | ほかのプログラムがケーブルまたは JTAG UART を使っています。 |
 | `library` | ネイティブライブラリやツールがないか、読み込めません。 |
 | `server` | Quartus の JTAG サーバーが応答しません（`quartus` ドライバのみ）。 |
-| `timeout` | §2.4 の制限時間に達したか、ドライバが時間内に応答しませんでした（`quartus` ドライバで 1 バイトも受け付けられない書き込みは `stalled`、応答のないドライバ書き込み期限切れは `write_timeout` を記録します）。 |
+| `timeout` | §2.4 の制限時間に達したか、ドライバが時間内に応答しませんでした。書き込みに進展がない場合は `stalled`、セッション側の生の書き込みタイムアウトは `write_timeout` を記録し、`quartus` で実行中のワーカー呼び出しを書き込み期限が中断した場合は `cancelled`（ワーカーの後処理に失敗した場合は `release`）を記録することがあります。 |
 
 このほかの `code` は、失敗した処理を表します。`discovery`（`jtagconfig` によるスキャン）、`installation`（使える Quartus のディレクトリがない）、`worker`（ワーカープロセスが終了した）、`release`（ハードウェアが使用中、中断したメモリジャーナルによるブロック、または信頼できない状態ディレクトリ）、`release_failed` や `memory_release_failed`（解放を確認できなかった）などです。
 
