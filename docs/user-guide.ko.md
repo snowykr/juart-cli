@@ -615,7 +615,7 @@ TOML 루트 테이블에는 `version = 1`과 `macros`만 둡니다. 각 `[macros
 | `contention` | 다른 프로그램이 케이블이나 JTAG UART를 쓰고 있습니다. |
 | `library` | 네이티브 라이브러리나 도구가 없거나 로드할 수 없습니다. |
 | `server` | Quartus JTAG 서버가 응답하지 않습니다(`quartus` 드라이버만 해당). |
-| `timeout` | §2.4의 제한 시간에 도달했거나 드라이버가 제시간에 응답하지 않았습니다. 쓰기에 진전이 없으면 `stalled`, 세션의 직접 쓰기 타임아웃은 `write_timeout`을 기록하며, `quartus`에서 진행 중인 워커 호출을 쓰기 제한 시간이 중단하면 `cancelled`(워커 정리에 실패하면 `release`)를 기록할 수 있습니다. |
+| `timeout` | §2.4의 제한 시간에 도달했거나 드라이버가 제시간에 응답하지 않았습니다(받아들인 바이트 없이 워커 제한 시간이 만료된 `macos` 쓰기 포함). 드라이버 쓰기가 바이트를 받아들이지 못한 채 돌아와 세션 제한 시간에 도달하면 `stalled`, 세션의 직접 쓰기 타임아웃은 `write_timeout`을 기록하며, `quartus`에서 진행 중인 워커 호출을 쓰기 제한 시간이 중단하면 `cancelled`(워커 정리에 실패하면 `release`)를 기록할 수 있습니다. |
 
 그 밖의 `code`는 실패한 단계를 나타냅니다. `discovery`(`jtagconfig` 스캔), `installation`(쓸 수 있는 Quartus 디렉터리가 없음), `worker`(워커 프로세스가 종료됨), `release`(하드웨어가 사용 중이거나, 중단된 메모리 저널이 막고 있거나, 상태 디렉터리를 신뢰할 수 없음), `release_failed`나 `memory_release_failed`(해제를 확인하지 못함) 등입니다.
 

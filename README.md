@@ -166,7 +166,7 @@ quartus_pgm -c "USB-Blaster [USB-0]" -m JTAG -o "p;build/echo/output_files/echo.
 | `--copy-examples DIRECTORY` | Copy the bundled scripts and FPGA sources into a new directory, and exit. |
 | `--version`, `--help` | Print the version or the option summary, and exit. |
 
-`juart` submits at most 256 bytes per driver write. Whenever the JTAG UART accepts at least one byte, `juart` resets `--write-timeout` for the remaining bytes; zero accepted bytes and received data leave the deadline unchanged. On macOS each write returns as soon as one or more bytes are accepted, while the `quartus` driver flushes any accepted bytes before returning.
+`juart` submits at most 256 bytes per driver write. When a driver write returns with at least one accepted byte, `juart` resets `--write-timeout` for the remaining bytes; zero accepted bytes and received data leave the deadline unchanged. On macOS a write returns as soon as one or more bytes are accepted, while the `quartus` driver flushes any accepted bytes before returning, so flushing counts against the current deadline.
 
 ## Documentation
 

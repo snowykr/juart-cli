@@ -615,7 +615,7 @@ In the log (§5.2), the `state` record written after a failure carries a `code` 
 | `contention` | Another program holds the cable or the JTAG UART. |
 | `library` | A native library or tool is missing or does not load. |
 | `server` | The Quartus JTAG server does not answer (`quartus` driver only). |
-| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time. A write that makes no progress logs `stalled`, a raw session write timeout logs `write_timeout`, and on `quartus` a write deadline that interrupts an in-flight worker call can log `cancelled` (or `release` if worker cleanup fails). |
+| `timeout` | A limit of §2.4 was reached, or the driver did not answer in time (including a `macos` write whose worker deadline expires with no accepted bytes). When driver writes return without accepting any bytes until the session deadline expires, the session logs `stalled`; a raw session write timeout logs `write_timeout`; and on `quartus` a write deadline that interrupts an in-flight worker call can log `cancelled` (or `release` if worker cleanup fails). |
 
 Other codes name the step that failed, such as `discovery` (the `jtagconfig` scan), `installation` (no usable Quartus directory), `worker` (the worker process ended), `release` (hardware ownership busy, blocked by an interrupted memory journal, or untrusted state directory), and `release_failed` or `memory_release_failed` (a release that could not be confirmed).
 
